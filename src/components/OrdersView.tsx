@@ -16,7 +16,11 @@ import type {OrderItem} from '../types';
 interface OrdersViewProps {
   authToken: string;
   orders: OrderItem[];
-  onOrdersSynced: (orders: OrderItem[], newBalanceSyp: number) => void;
+  onOrdersSynced: (
+    orders: OrderItem[],
+    newBalanceSyp: number,
+    refundedCount?: number,
+  ) => void;
   notice?: string | null;
   onDismissNotice?: () => void;
 }
@@ -78,7 +82,7 @@ export function OrdersView({
     setSyncError(null);
     try {
       const res = await syncProcessingOrders(authToken);
-      onOrdersSynced(res.orders, res.balanceSyp);
+      onOrdersSynced(res.orders, res.balanceSyp, res.refundedCount);
     } catch (err) {
       setSyncError(
         err instanceof Error ? err.message : 'تعذر التحقق من حالة الطلبات',
@@ -227,6 +231,11 @@ export function OrdersView({
                         <StatusIcon className="w-3 h-3 shrink-0" aria-hidden="true" />
                         <span>{statusInfo.label}</span>
                       </span>
+                      {order.status === 'rejected' && order.refunded && (
+                        <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          تم إرجاع المبلغ للرصيد
+                        </span>
+                      )}
                     </div>
                   </div>
 

@@ -37,6 +37,7 @@ export interface OrderItem {
   qty: number;
   amountSyp: number;
   status: 'processing' | 'completed' | 'rejected' | string;
+  refunded?: boolean;
   digitalCode: string | null;
   dynamicFields: Record<string, string>;
   createdAt: string;
@@ -51,6 +52,7 @@ export interface CreateOrderResponse {
 export interface SyncOrdersResponse {
   checkedCount: number;
   updatedCount: number;
+  refundedCount?: number;
   balanceSyp: number;
   orders: OrderItem[];
 }
@@ -299,4 +301,20 @@ export interface AdminOrdersResponse {
   orders: AdminOrderItem[];
   query: string;
   isSearch: boolean;
+}
+
+export interface AdminMerchantAccount {
+  name: string;
+  email: string;
+  balance: number;
+  emailVerified: boolean;
+  identityVerified: boolean;
+  totalCompletedOrders: number;
+  totalSpending: number;
+}
+
+export interface AdminMerchantAccountResponse {
+  error: boolean;
+  user: AdminMerchantAccount;
+  fetchedAt: string;
 }

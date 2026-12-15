@@ -903,7 +903,7 @@ export default function App() {
               orders={orders}
               notice={orderNotice}
               onDismissNotice={() => setOrderNotice(null)}
-              onOrdersSynced={(syncedOrders, newBalanceSyp) => {
+              onOrdersSynced={(syncedOrders, newBalanceSyp, refundedCount) => {
                 setOrders(syncedOrders);
                 setUser((prev) => {
                   if (!prev || prev.balanceSyp === newBalanceSyp) return prev;
@@ -911,6 +911,12 @@ export default function App() {
                   writeCachedUser(nextUser);
                   return nextUser;
                 });
+                if (refundedCount && refundedCount > 0) {
+                  setOrderNotice(
+                    'تم رفض طلب وإرجاع المبلغ بالكامل إلى رصيدك.',
+                  );
+                  void loadAccountData(authToken);
+                }
               }}
             />
           ) : (

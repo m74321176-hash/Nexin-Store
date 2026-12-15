@@ -381,17 +381,30 @@ function normalizeOrderStatus(
     val === 'success' ||
     val === 'delivered' ||
     val === 'approved' ||
-    val === 'done'
+    val === 'done' ||
+    val === 'مكتمل' ||
+    val === 'مكتملة'
   ) {
     return 'completed';
   }
   if (
     val === 'rejected' ||
+    val === 'declined' ||
     val === 'failed' ||
+    val === 'fail' ||
     val === 'cancelled' ||
     val === 'canceled' ||
+    val === 'cancel' ||
     val === 'refunded' ||
-    val === 'error'
+    val === 'refund' ||
+    val === 'returned' ||
+    val === 'expired' ||
+    val === 'error' ||
+    val === 'مرفوض' ||
+    val === 'مرفوضة' ||
+    val === 'ملغي' ||
+    val === 'ملغى' ||
+    val === 'فشل'
   ) {
     return 'rejected';
   }
@@ -425,6 +438,7 @@ function mapOrderRow(row: Record<string, unknown>) {
     qty: Number(row.qty ?? 1),
     amountSyp: Number(row.amount_syp ?? 0),
     status: normalizeOrderStatus(row.status),
+    refunded: Boolean(row.refunded),
     digitalCode:
       typeof row.digital_code === 'string' && row.digital_code.trim().length > 0
         ? row.digital_code.trim()
@@ -2049,82 +2063,102 @@ async function startServer() {
           ? `${serviceName} — ${packageName}`
           : packageName || serviceName;
 
-      const finalized = await withTransaction(async (client) => {
-        const isImmediatelyRejected = initialStatus === 'rejected';
-        let finalBalance = reserveResult.balanceAfterReserve;
+      let finalized: {
+        order: ReturnType<typeof mapOrderRow>;
+        balanceSyp: number;
+        isImmediatelyRejected: boolean;
+      };
+      try {
+        finalized = await withTransaction(async (client) => {
+          const isImmediatelyRejected = initialStatus === 'rejected';
+          let finalBalance = reserveResult.balanceAfterReserve;
 
-        if (isImmediatelyRejected) {
-          const refundedRes = await client.query(
-            `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
-            [totalCostSyp, userId],
+          if (isImmediatelyRejected) {
+            await client.query(
+              `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+              [userId],
+            );
+            const refundedRes = await client.query(
+              `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
+              [totalCostSyp, userId],
+            );
+            finalBalance = roundSypAmount(
+              Number(refundedRes.rows[0].balance_syp ?? finalBalance),
+              10,
+            );
+          }
+
+          let nsOrderNumber = generateNsOrderNumber();
+          for (let attempt = 0; attempt < 5; attempt += 1) {
+            const dupCheck = await client.query(
+              `SELECT 1 FROM orders WHERE ns_order_number = $1 LIMIT 1`,
+              [nsOrderNumber],
+            );
+            if (dupCheck.rows.length === 0) break;
+            nsOrderNumber = generateNsOrderNumber();
+          }
+
+          const insertedOrder = await client.query(
+            `
+            INSERT INTO orders (
+              user_id, order_number, ns_order_number, title, service_name, package_name,
+              product_id, section_id, qty, amount_syp, status,
+              dynamic_fields, digital_code, refunded
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
+            RETURNING *
+            `,
+            [
+              userId,
+              scOrderNumber,
+              nsOrderNumber,
+              title,
+              serviceName,
+              packageName,
+              productId,
+              String(pkgRow.section_id ?? ''),
+              qtyRaw,
+              totalCostSyp,
+              initialStatus,
+              JSON.stringify(cleanDynamicFields),
+              digitalCode,
+              isImmediatelyRejected,
+            ],
           );
-          finalBalance = Number(refundedRes.rows[0].balance_syp ?? finalBalance);
-        }
 
-        let nsOrderNumber = generateNsOrderNumber();
-        for (let attempt = 0; attempt < 5; attempt += 1) {
-          const dupCheck = await client.query(
-            `SELECT 1 FROM orders WHERE ns_order_number = $1 LIMIT 1`,
-            [nsOrderNumber],
-          );
-          if (dupCheck.rows.length === 0) break;
-          nsOrderNumber = generateNsOrderNumber();
-        }
-
-        const insertedOrder = await client.query(
-          `
-          INSERT INTO orders (
-            user_id, order_number, ns_order_number, title, service_name, package_name,
-            product_id, section_id, qty, amount_syp, status,
-            dynamic_fields, digital_code, refunded
-          )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
-          RETURNING *
-          `,
-          [
-            userId,
-            scOrderNumber,
-            nsOrderNumber,
-            title,
-            serviceName,
-            packageName,
-            productId,
-            String(pkgRow.section_id ?? ''),
-            qtyRaw,
-            totalCostSyp,
-            initialStatus,
-            JSON.stringify(cleanDynamicFields),
-            digitalCode,
-            isImmediatelyRejected,
-          ],
-        );
-
-        await client.query(
-          `
-          INSERT INTO transactions (user_id, amount_syp, type, note)
-          VALUES ($1, $2, 'order', $3)
-          `,
-          [userId, -totalCostSyp, `طلب ${title} (${nsOrderNumber})`],
-        );
-
-        if (isImmediatelyRejected) {
           await client.query(
             `
             INSERT INTO transactions (user_id, amount_syp, type, note)
-            VALUES ($1, $2, 'refund', $3)
+            VALUES ($1, $2, 'order', $3)
             `,
-            [userId, totalCostSyp, `استرجاع رصيد طلب مرفوض (${nsOrderNumber})`],
+            [userId, -totalCostSyp, `طلب ${title} (${nsOrderNumber})`],
           );
-        }
 
-        return {
-          order: mapOrderRow(insertedOrder.rows[0]),
-          balanceSyp: finalBalance,
-        };
-      });
+          if (isImmediatelyRejected) {
+            await client.query(
+              `
+              INSERT INTO transactions (user_id, amount_syp, type, note)
+              VALUES ($1, $2, 'refund', $3)
+              `,
+              [userId, totalCostSyp, `استرجاع رصيد طلب مرفوض (${nsOrderNumber})`],
+            );
+          }
+
+          return {
+            order: mapOrderRow(insertedOrder.rows[0]),
+            balanceSyp: finalBalance,
+            isImmediatelyRejected,
+          };
+        });
+      } catch (persistErr) {
+        await refundReservedBalance();
+        throw persistErr;
+      }
 
       res.status(201).json({
-        message: `تم استلام طلب ${packageName} برقم ${finalized.order.orderNumber} وإرساله للتنفيذ بنجاح`,
+        message: finalized.isImmediatelyRejected
+          ? `تم رفض طلب ${packageName} (${finalized.order.orderNumber}) من المزود وتم إرجاع المبلغ إلى رصيدك`
+          : `تم استلام طلب ${packageName} برقم ${finalized.order.orderNumber} وإرساله للتنفيذ بنجاح`,
         order: finalized.order,
         balanceSyp: finalized.balanceSyp,
       });
@@ -2153,8 +2187,14 @@ async function startServer() {
         );
 
         let updatedCount = 0;
+        let refundedCount = 0;
         const processingRows = processingRes.rows;
         const checkedCount = processingRows.length;
+
+        const upstreamMap = new Map<
+          string,
+          {status: 'processing' | 'completed' | 'rejected'; code: string | null}
+        >();
 
         if (checkedCount > 0) {
           const {baseUrl, apiKey} = getScConfig();
@@ -2167,11 +2207,6 @@ async function startServer() {
             for (let i = 0; i < orderIds.length; i += 30) {
               chunks.push(orderIds.slice(i, i + 30));
             }
-
-            const upstreamMap = new Map<
-              string,
-              {status: 'processing' | 'completed' | 'rejected'; code: string | null}
-            >();
 
             for (const chunk of chunks) {
               const joinedIds = chunk.map(encodeURIComponent).join(',');
@@ -2207,123 +2242,195 @@ async function startServer() {
                     : [];
 
                 for (const item of list) {
-                  if (!item || typeof item !== 'object' || item.error === true) {
+                  if (!item || typeof item !== 'object') {
                     continue;
                   }
                   const oid = String(item.orderId ?? '').trim();
                   if (!oid) continue;
+                  const hasExplicitStatus =
+                    typeof item.status === 'string' &&
+                    item.status.trim().length > 0;
+                  if (item.error === true && !hasExplicitStatus) {
+                    continue;
+                  }
                   const nextStatus = normalizeOrderStatus(item.status);
                   const nextCode =
                     typeof item.code === 'string' && item.code.trim().length > 0
                       ? item.code.trim()
                       : null;
-                  upstreamMap.set(oid, {status: nextStatus, code: nextCode});
+                  upstreamMap.set(oid.toLowerCase(), {
+                    status: nextStatus,
+                    code: nextCode,
+                  });
                 }
               } catch (syncErr) {
                 console.warn('Order status check chunk failed:', syncErr);
               }
             }
-
-            if (upstreamMap.size > 0) {
-              await withTransaction(async (client) => {
-                for (const [scOrderNumber, info] of upstreamMap.entries()) {
-                  const lockedRes = await client.query(
-                    `
-                    SELECT id, ns_order_number, title, amount_syp, status, digital_code, refunded
-                    FROM orders
-                    WHERE user_id = $1 AND order_number = $2
-                    FOR UPDATE
-                    `,
-                    [userId, scOrderNumber],
-                  );
-
-                  if (lockedRes.rows.length === 0) continue;
-                  const row = lockedRes.rows[0];
-                  const currentStatus = normalizeOrderStatus(row.status);
-                  if (currentStatus !== 'processing') continue;
-
-                  const displayOrderNumber =
-                    String(row.ns_order_number ?? '').trim() || `#${row.id}`;
-
-                  const currentCode =
-                    typeof row.digital_code === 'string' &&
-                    row.digital_code.trim().length > 0
-                      ? row.digital_code.trim()
-                      : null;
-
-                  if (
-                    info.status === 'processing' &&
-                    (!info.code || info.code === currentCode)
-                  ) {
-                    continue;
-                  }
-
-                  const shouldRefund =
-                    info.status === 'rejected' && !Boolean(row.refunded);
-                  const amountSyp = Number(row.amount_syp ?? 0);
-
-                  await client.query(
-                    `
-                    UPDATE orders
-                    SET
-                      status = $1,
-                      digital_code = COALESCE($2, digital_code),
-                      refunded = CASE WHEN $3 THEN TRUE ELSE refunded END,
-                      updated_at = NOW()
-                    WHERE id = $4
-                    `,
-                    [info.status, info.code, shouldRefund, row.id],
-                  );
-
-                  if (shouldRefund && amountSyp > 0) {
-                    await client.query(
-                      `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
-                      [amountSyp, userId],
-                    );
-                    await client.query(
-                      `
-                      INSERT INTO transactions (user_id, amount_syp, type, note)
-                      VALUES ($1, $2, 'refund', $3)
-                      `,
-                      [
-                        userId,
-                        amountSyp,
-                        `استرجاع رصيد طلب مرفوض (${displayOrderNumber})`,
-                      ],
-                    );
-                    await client.query(
-                      `
-                      INSERT INTO notifications (user_id, title, body)
-                      VALUES ($1, $2, $3)
-                      `,
-                      [
-                        userId,
-                        'تم رفض الطلب وإرجاع الرصيد',
-                        `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${formatSypAmount(amountSyp)} SYP إلى رصيدك.`,
-                      ],
-                    );
-                  } else if (info.status === 'completed') {
-                    await client.query(
-                      `
-                      INSERT INTO notifications (user_id, title, body)
-                      VALUES ($1, $2, $3)
-                      `,
-                      [
-                        userId,
-                        'اكتمل تنفيذ الطلب',
-                        info.code
-                          ? `اكتمل طلب ${row.title} (${displayOrderNumber}) وتم تسليم الكود الرقمي.`
-                          : `تم تنفيذ طلب ${row.title} (${displayOrderNumber}) بنجاح.`,
-                      ],
-                    );
-                  }
-
-                  updatedCount += 1;
-                }
-              });
-            }
           }
         }
+
+        await withTransaction(async (client) => {
+          if (upstreamMap.size > 0) {
+            for (const [scOrderLower, info] of upstreamMap.entries()) {
+              const lockedRes = await client.query(
+                `
+                SELECT id, ns_order_number, title, amount_syp, status, digital_code, refunded
+                FROM orders
+                WHERE user_id = $1 AND LOWER(order_number) = $2
+                FOR UPDATE
+                `,
+                [userId, scOrderLower],
+              );
+
+              for (const row of lockedRes.rows) {
+                const currentStatus = normalizeOrderStatus(row.status);
+                if (currentStatus !== 'processing') continue;
+
+                const displayOrderNumber =
+                  String(row.ns_order_number ?? '').trim() || `#${row.id}`;
+
+                const currentCode =
+                  typeof row.digital_code === 'string' &&
+                  row.digital_code.trim().length > 0
+                    ? row.digital_code.trim()
+                    : null;
+
+                if (
+                  info.status === 'processing' &&
+                  (!info.code || info.code === currentCode)
+                ) {
+                  continue;
+                }
+
+                const shouldRefund =
+                  info.status === 'rejected' && !Boolean(row.refunded);
+                const amountSyp = roundSypAmount(
+                  Number(row.amount_syp ?? 0),
+                  10,
+                );
+
+                await client.query(
+                  `
+                  UPDATE orders
+                  SET
+                    status = $1,
+                    digital_code = COALESCE($2, digital_code),
+                    refunded = CASE WHEN $3 THEN TRUE ELSE refunded END,
+                    updated_at = NOW()
+                  WHERE id = $4
+                  `,
+                  [info.status, info.code, shouldRefund, row.id],
+                );
+
+                if (shouldRefund && amountSyp > 0) {
+                  await client.query(
+                    `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+                    [userId],
+                  );
+                  await client.query(
+                    `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
+                    [amountSyp, userId],
+                  );
+                  await client.query(
+                    `
+                    INSERT INTO transactions (user_id, amount_syp, type, note)
+                    VALUES ($1, $2, 'refund', $3)
+                    `,
+                    [
+                      userId,
+                      amountSyp,
+                      `استرجاع رصيد طلب مرفوض (${displayOrderNumber})`,
+                    ],
+                  );
+                  await client.query(
+                    `
+                    INSERT INTO notifications (user_id, title, body)
+                    VALUES ($1, $2, $3)
+                    `,
+                    [
+                      userId,
+                      'تم رفض الطلب وإرجاع الرصيد',
+                      `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${formatSypAmount(amountSyp)} SYP إلى رصيدك.`,
+                    ],
+                  );
+                  refundedCount += 1;
+                } else if (info.status === 'completed') {
+                  await client.query(
+                    `
+                    INSERT INTO notifications (user_id, title, body)
+                    VALUES ($1, $2, $3)
+                    `,
+                    [
+                      userId,
+                      'اكتمل تنفيذ الطلب',
+                      info.code
+                        ? `اكتمل طلب ${row.title} (${displayOrderNumber}) وتم تسليم الكود الرقمي.`
+                        : `تم تنفيذ طلب ${row.title} (${displayOrderNumber}) بنجاح.`,
+                    ],
+                  );
+                }
+
+                updatedCount += 1;
+              }
+            }
+          }
+
+          // Safety net: ensure any rejected order not yet marked refunded is atomically refunded once
+          const unrefundedRes = await client.query(
+            `
+            SELECT id, ns_order_number, title, amount_syp
+            FROM orders
+            WHERE user_id = $1 AND status = 'rejected' AND refunded = FALSE AND amount_syp > 0
+            FOR UPDATE
+            `,
+            [userId],
+          );
+
+          for (const row of unrefundedRes.rows) {
+            const amountSyp = roundSypAmount(Number(row.amount_syp ?? 0), 10);
+            if (amountSyp <= 0) continue;
+            const displayOrderNumber =
+              String(row.ns_order_number ?? '').trim() || `#${row.id}`;
+
+            await client.query(
+              `UPDATE orders SET refunded = TRUE, updated_at = NOW() WHERE id = $1`,
+              [row.id],
+            );
+            await client.query(
+              `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+              [userId],
+            );
+            await client.query(
+              `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
+              [amountSyp, userId],
+            );
+            await client.query(
+              `
+              INSERT INTO transactions (user_id, amount_syp, type, note)
+              VALUES ($1, $2, 'refund', $3)
+              `,
+              [
+                userId,
+                amountSyp,
+                `استرجاع رصيد طلب مرفوض (${displayOrderNumber})`,
+              ],
+            );
+            await client.query(
+              `
+              INSERT INTO notifications (user_id, title, body)
+              VALUES ($1, $2, $3)
+              `,
+              [
+                userId,
+                'تم رفض الطلب وإرجاع الرصيد',
+                `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${formatSypAmount(amountSyp)} SYP إلى رصيدك.`,
+              ],
+            );
+            refundedCount += 1;
+            updatedCount += 1;
+          }
+        });
 
         const [ordersRes, userRes] = await Promise.all([
           db.query(
@@ -2337,12 +2444,16 @@ async function startServer() {
 
         const latestBalance =
           userRes.rows.length > 0
-            ? Number(userRes.rows[0].balance_syp ?? req.user!.balanceSyp)
-            : req.user!.balanceSyp;
+            ? roundSypAmount(
+                Number(userRes.rows[0].balance_syp ?? req.user!.balanceSyp),
+                10,
+              )
+            : roundSypAmount(req.user!.balanceSyp, 10);
 
         res.json({
           checkedCount,
           updatedCount,
+          refundedCount,
           balanceSyp: latestBalance,
           orders: ordersRes.rows.map((r) => mapOrderRow(r)),
         });
@@ -3366,6 +3477,86 @@ async function startServer() {
           isSearch: rawQuery.length > 0,
         });
       } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/merchant-account',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const {baseUrl, apiKey} = getScConfig();
+        if (!apiKey) {
+          res.status(503).json({
+            error: 'خدمة الحساب التجاري غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+          });
+          return;
+        }
+
+        const upstreamRes = await fetch(`${baseUrl}/me`, {
+          method: 'GET',
+          headers: {
+            'X-Api-Key': apiKey,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        const payload = (await upstreamRes.json().catch(() => ({}))) as {
+          error?: boolean;
+          message?: string;
+          user?: Record<string, unknown>;
+        };
+
+        if (!upstreamRes.ok || payload?.error || !payload?.user) {
+          if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+            res.status(502).json({
+              error: 'تعذر التحقق من مفتاح SC_API لدى مزود الحساب التجاري.',
+            });
+            return;
+          }
+          res.status(502).json({
+            error:
+              typeof payload?.message === 'string' && payload.message.trim()
+                ? payload.message.trim()
+                : 'تعذر جلب بيانات الحساب التجاري حالياً.',
+          });
+          return;
+        }
+
+        const rawUser = payload.user;
+        const user = {
+          name: String(rawUser.name ?? '').trim(),
+          email: String(rawUser.email ?? '').trim(),
+          balance: roundSypAmount(Number(rawUser.balance ?? 0), 10),
+          emailVerified: Boolean(rawUser.emailVerified),
+          identityVerified: Boolean(rawUser.identityVerified),
+          totalCompletedOrders: Math.max(
+            0,
+            Math.trunc(
+              Number(
+                rawUser.total_completed_orders ??
+                  rawUser.totalCompletedOrders ??
+                  0,
+              ),
+            ),
+          ),
+          totalSpending: roundSypAmount(
+            Number(rawUser.total_spending ?? rawUser.totalSpending ?? 0),
+            10,
+          ),
+        };
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          error: false,
+          user,
+          fetchedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        console.error('Failed to fetch SC merchant account (/me):', err);
         next(err);
       }
     },

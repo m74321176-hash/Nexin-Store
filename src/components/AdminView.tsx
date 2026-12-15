@@ -20,6 +20,7 @@ import {
   logoutAdmin,
   verifyAdminDeposit,
 } from '../api';
+import {AdminMerchantTab} from './AdminMerchantTab';
 import {AdminOrdersTab} from './AdminOrdersTab';
 import {AdminUsersTab} from './AdminUsersTab';
 import {formatSypAmount} from '../format';
@@ -37,7 +38,7 @@ interface AdminViewProps {
   onExitAdmin: () => void;
 }
 
-type AdminSectionTab = 'deposits' | 'orders' | 'users';
+type AdminSectionTab = 'deposits' | 'orders' | 'users' | 'merchant';
 type StatusFilter = 'all' | 'pending' | 'approved' | 'rejected';
 
 function getStatusInfo(status: DepositStatus) {
@@ -506,7 +507,7 @@ export function AdminView({
             <div
               role="tablist"
               aria-label="أقسام لوحة التحكم"
-              className="inline-flex items-center gap-1 self-start p-1 rounded-xl bg-[#f4eedf] dark:bg-[#171410] border border-[#e3d7b8] dark:border-[#d4af37]/25"
+              className="inline-flex items-center gap-1 self-start max-w-full overflow-x-auto p-1 rounded-xl bg-[#f4eedf] dark:bg-[#171410] border border-[#e3d7b8] dark:border-[#d4af37]/25"
             >
               <button
                 type="button"
@@ -547,6 +548,19 @@ export function AdminView({
               >
                 إدارة المستخدمين
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSectionTab === 'merchant'}
+                onClick={() => setActiveSectionTab('merchant')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'merchant'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                حسابي التجاري
+              </button>
             </div>
 
             {activeSectionTab === 'users' ? (
@@ -557,6 +571,12 @@ export function AdminView({
               />
             ) : activeSectionTab === 'orders' ? (
               <AdminOrdersTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : activeSectionTab === 'merchant' ? (
+              <AdminMerchantTab
                 authToken={authToken}
                 adminToken={adminToken}
                 onSessionExpired={handleAdminSessionExpired}

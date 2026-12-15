@@ -1,6 +1,7 @@
 import type {
   AccountSummaryResponse,
   AdminDepositsResponse,
+  AdminMerchantAccountResponse,
   AdminOrdersResponse,
   AdminStatusResponse,
   AdminUsersResponse,
@@ -314,6 +315,20 @@ export function fetchAdminOrders(
     : '/api/admin/orders';
   return requestJson<AdminOrdersResponse>(
     url,
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminMerchantAccount(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminMerchantAccountResponse>(
+    '/api/admin/merchant-account',
     {
       method: 'GET',
       headers: adminHeaders(adminToken),
