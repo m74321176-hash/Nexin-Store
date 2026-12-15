@@ -1,8 +1,6 @@
 import type {
   AccountSummaryResponse,
-  NotificationItem,
   SectionsResponse,
-  TransactionItem,
   UserProfile,
 } from './types';
 
@@ -101,21 +99,6 @@ export function fetchAccountSummary(token: string) {
   return requestJson<AccountSummaryResponse>(
     '/api/account/summary',
     {method: 'GET'},
-    token,
-  );
-}
-
-export function depositSyp(token: string, amount: number) {
-  return requestJson<{
-    balanceSyp: number;
-    transaction: TransactionItem;
-    notification: NotificationItem;
-  }>(
-    '/api/wallet/deposit',
-    {
-      method: 'POST',
-      body: JSON.stringify({amount}),
-    },
     token,
   );
 }

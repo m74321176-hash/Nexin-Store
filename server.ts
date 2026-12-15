@@ -1263,65 +1263,6 @@ async function startServer() {
     }
   });
 
-  app.post('/api/wallet/deposit', requireAuth, async (req: AuthedRequest, res, next) => {
-    try {
-      const rawAmount = Number(req.body?.amount);
-      if (
-        !Number.isSafeInteger(rawAmount) ||
-        rawAmount <= 0 ||
-        rawAmount > 100_000_000
-      ) {
-        res.status(400).json({error: 'يرجى إدخال مبلغ إيداع صحيح بالليرة السورية'});
-        return;
-      }
-
-      const userId = req.user!.id;
-
-      const result = await withTransaction(async (client) => {
-        const updatedUser = await client.query(
-          `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
-          [rawAmount, userId],
-        );
-
-        const tx = await client.query(
-          `INSERT INTO transactions (user_id, amount_syp, type, note) VALUES ($1, $2, 'deposit', 'إيداع رصيد') RETURNING id, amount_syp, type, note, created_at`,
-          [userId, rawAmount],
-        );
-
-        const notif = await client.query(
-          `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3) RETURNING id, title, body, is_read, created_at`,
-          [
-            userId,
-            'تم شحن الرصيد',
-            `تمت إضافة ${rawAmount.toLocaleString('en-US')} SYP إلى رصيدك.`,
-          ],
-        );
-
-        return {
-          balanceSyp: Number(updatedUser.rows[0].balance_syp),
-          transaction: {
-            id: Number(tx.rows[0].id),
-            amountSyp: Number(tx.rows[0].amount_syp),
-            type: tx.rows[0].type,
-            note: tx.rows[0].note,
-            createdAt: new Date(tx.rows[0].created_at).toISOString(),
-          },
-          notification: {
-            id: Number(notif.rows[0].id),
-            title: notif.rows[0].title,
-            body: notif.rows[0].body,
-            isRead: Boolean(notif.rows[0].is_read),
-            createdAt: new Date(notif.rows[0].created_at).toISOString(),
-          },
-        };
-      });
-
-      res.json(result);
-    } catch (err) {
-      next(err);
-    }
-  });
-
   app.patch(
     '/api/notifications/:id/read',
     requireAuth,

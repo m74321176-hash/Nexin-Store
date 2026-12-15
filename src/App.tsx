@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FormEvent, useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -16,11 +16,9 @@ import {
   ShoppingBag,
   Sun,
   User,
-  X,
 } from 'lucide-react';
 import {
   COOKIE_SESSION_TOKEN,
-  depositSyp,
   fetchAccountSummary,
   fetchCurrentSession,
   fetchStoreSections,
@@ -35,7 +33,6 @@ import type {
   OrderItem,
   StoreSection,
   Theme,
-  TransactionItem,
   UserProfile,
 } from './types';
 
@@ -100,7 +97,6 @@ export default function App() {
 
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
-  const [transactions, setTransactions] = useState<TransactionItem[]>([]);
   const [orders, setOrders] = useState<OrderItem[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [sections, setSections] = useState<StoreSection[]>([]);
@@ -111,16 +107,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<BottomTab>('home');
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-
-  const [addOpen, setAddOpen] = useState(false);
-  const [amountInput, setAmountInput] = useState('');
-  const [depositInput, setDepositInput] = useState('');
-  const [walletBusy, setWalletBusy] = useState(false);
-  const [walletError, setWalletError] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
 
-  const balanceContainerRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
   const sessionEpochRef = useRef(0);
 
   useEffect(() => {
@@ -135,7 +123,6 @@ export default function App() {
       const summary = await fetchAccountSummary(token);
       if (epoch !== sessionEpochRef.current) return;
       setUser(summary.user);
-      setTransactions(summary.transactions);
       setOrders(summary.orders);
       setNotifications(summary.notifications);
     } catch {
@@ -176,7 +163,6 @@ export default function App() {
         setAuthToken(COOKIE_SESSION_TOKEN);
         setUser(res.user);
         setAuthNotice(null);
-        setWalletError(null);
         void Promise.all([
           loadAccountData(COOKIE_SESSION_TOKEN),
           loadSections(COOKIE_SESSION_TOKEN),
@@ -190,34 +176,6 @@ export default function App() {
     };
   }, [loadAccountData, loadSections]);
 
-  useEffect(() => {
-    if (!addOpen) return;
-
-    inputRef.current?.focus();
-
-    function handleClickOutside(event: MouseEvent) {
-      if (
-        balanceContainerRef.current &&
-        !balanceContainerRef.current.contains(event.target as Node)
-      ) {
-        setAddOpen(false);
-      }
-    }
-
-    function handleEscape(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        setAddOpen(false);
-      }
-    }
-
-    document.addEventListener('mousedown', handleClickOutside);
-    document.addEventListener('keydown', handleEscape);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [addOpen]);
-
   function openAuthPage(mode: AuthMode, noticeMessage?: string) {
     setAuthMode(mode);
     setAuthNotice(noticeMessage ?? null);
@@ -230,7 +188,6 @@ export default function App() {
     setAuthToken(token);
     setUser(loggedInUser);
     setAuthNotice(null);
-    setWalletError(null);
     setActiveTab('home');
     await Promise.all([loadAccountData(token), loadSections(token)]);
   }
@@ -245,17 +202,12 @@ export default function App() {
     } finally {
       setAuthToken(null);
       setUser(null);
-      setTransactions([]);
       setOrders([]);
       setNotifications([]);
       setSections([]);
       setSectionsLoading(false);
       setSectionsError(null);
       setFailedImages({});
-      setAddOpen(false);
-      setAmountInput('');
-      setDepositInput('');
-      setWalletError(null);
       setAuthMode('login');
       setAuthNotice(null);
       setActiveTab('home');
@@ -265,69 +217,10 @@ export default function App() {
 
   function handlePlusClick() {
     if (!authToken) {
-      setAddOpen(false);
-      openAuthPage('login', 'سجّل الدخول أولاً لإضافة رصيد إلى حسابك');
+      openAuthPage('login', 'سجّل الدخول أولاً للانتقال إلى صفحة الإيداع');
       return;
     }
-    setWalletError(null);
-    setAddOpen((prev) => !prev);
-  }
-
-  async function handleQuickDeposit(event: FormEvent) {
-    event.preventDefault();
-    if (!authToken) {
-      openAuthPage('login', 'سجّل الدخول أولاً لإضافة رصيد');
-      return;
-    }
-    const value = Math.round(Number(amountInput));
-    if (!Number.isSafeInteger(value) || value <= 0) return;
-
-    setWalletBusy(true);
-    setWalletError(null);
-    try {
-      const result = await depositSyp(authToken, value);
-      setUser((prev) =>
-        prev ? {...prev, balanceSyp: result.balanceSyp} : prev,
-      );
-      setTransactions((prev) => [result.transaction, ...prev]);
-      setNotifications((prev) => [result.notification, ...prev]);
-      setAmountInput('');
-      setAddOpen(false);
-    } catch (err) {
-      setWalletError(
-        err instanceof Error ? err.message : 'تعذر إضافة الرصيد',
-      );
-    } finally {
-      setWalletBusy(false);
-    }
-  }
-
-  async function handleDepositSubmit(event: FormEvent) {
-    event.preventDefault();
-    if (!authToken) {
-      openAuthPage('login', 'سجّل الدخول أولاً لإتمام الإيداع');
-      return;
-    }
-    const value = Math.round(Number(depositInput));
-    if (!Number.isSafeInteger(value) || value <= 0) return;
-
-    setWalletBusy(true);
-    setWalletError(null);
-    try {
-      const result = await depositSyp(authToken, value);
-      setUser((prev) =>
-        prev ? {...prev, balanceSyp: result.balanceSyp} : prev,
-      );
-      setTransactions((prev) => [result.transaction, ...prev]);
-      setNotifications((prev) => [result.notification, ...prev]);
-      setDepositInput('');
-    } catch (err) {
-      setWalletError(
-        err instanceof Error ? err.message : 'تعذر تأكيد الإيداع',
-      );
-    } finally {
-      setWalletBusy(false);
-    }
+    setActiveTab('deposit');
   }
 
   async function handleMarkRead(id: number) {
@@ -372,7 +265,7 @@ export default function App() {
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             {user && (
-              <div ref={balanceContainerRef} className="relative shrink-0">
+              <div className="relative shrink-0">
                 <div className="inline-flex items-center h-[40px] p-1 rounded-full border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#f4eedf] dark:bg-[#171410] hover:border-[#cbb57e] dark:hover:border-[#d4af37]/50 transition-colors duration-200">
                   <div
                     dir="ltr"
@@ -390,75 +283,13 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handlePlusClick}
-                    aria-expanded={addOpen}
-                    aria-haspopup="dialog"
-                    aria-label="إضافة رصيد"
-                    title="إضافة رصيد"
+                    aria-label="صفحة الإيداع"
+                    title="إيداع"
                     className="inline-flex items-center justify-center w-[30px] h-[30px] rounded-full bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-xs hover:brightness-105 active:scale-[0.97] transition-all duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-1"
                   >
                     <Plus className="w-[15px] h-[15px]" strokeWidth={2.4} aria-hidden="true" />
                   </button>
                 </div>
-
-                {addOpen && (
-                  <form
-                    dir="rtl"
-                    role="dialog"
-                    aria-label="إضافة رصيد"
-                    onSubmit={handleQuickDeposit}
-                    className="absolute right-0 mt-2 w-64 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] p-4 shadow-sm"
-                  >
-                    <div className="flex items-center justify-between gap-4 pb-3 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
-                      <span className="text-xs font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                        إضافة رصيد
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setAddOpen(false)}
-                        aria-label="إغلاق"
-                        className="w-10 h-10 -my-2 -ml-2 inline-flex items-center justify-center rounded-lg text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] hover:bg-[#f4eedf] dark:hover:bg-[#1f1c16] transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-
-                    <div className="pt-3 flex flex-col gap-3">
-                      {walletError && (
-                        <p className="text-[11px] text-red-700 dark:text-red-300">
-                          {walletError}
-                        </p>
-                      )}
-
-                      <div className="relative flex items-center">
-                        <input
-                          ref={inputRef}
-                          type="number"
-                          min={1}
-                          step="1"
-                          dir="ltr"
-                          value={amountInput}
-                          onChange={(e) => setAmountInput(e.target.value)}
-                          placeholder="0"
-                          className="w-full h-10 pl-3 pr-12 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-sm font-medium text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                        />
-                        <span
-                          dir="ltr"
-                          className="pointer-events-none absolute right-3 text-[11px] font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]"
-                        >
-                          SYP
-                        </span>
-                      </div>
-
-                      <button
-                        type="submit"
-                        disabled={walletBusy || !amountInput || Number(amountInput) <= 0}
-                        className="w-full h-10 px-4 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                      >
-                        {walletBusy ? 'جارٍ الإضافة...' : 'إضافة'}
-                      </button>
-                    </div>
-                  </form>
-                )}
               </div>
             )}
 
@@ -756,82 +587,13 @@ export default function App() {
               dir="rtl"
               aria-label="ايداع"
               className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
-            >
-              <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
-                <h1 className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                  ايداع
-                </h1>
-                {walletError && (
-                  <div
-                    role="alert"
-                    className="mt-5 flex items-start gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
-                  >
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                    <span>{walletError}</span>
-                  </div>
-                )}
-                <form onSubmit={handleDepositSubmit} className="mt-6 flex flex-col gap-3.5">
-                  <div className="relative flex items-center">
-                    <input
-                      type="number"
-                      min={1}
-                      step="1"
-                      dir="ltr"
-                      value={depositInput}
-                      onChange={(e) => setDepositInput(e.target.value)}
-                      placeholder="0"
-                      aria-label="مبلغ الإيداع بالليرة السورية"
-                      className="w-full h-12 pl-3 pr-14 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] font-[family-name:var(--font-display)] text-sm font-medium text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                    />
-                    <span
-                      dir="ltr"
-                      className="pointer-events-none absolute right-3.5 text-xs font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]"
-                    >
-                      SYP
-                    </span>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={walletBusy || !depositInput || Number(depositInput) <= 0}
-                    className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                  >
-                    {walletBusy ? 'جارٍ التأكيد...' : 'تأكيد الإيداع'}
-                  </button>
-                </form>
-
-                {transactions.length > 0 && (
-                  <div className="mt-8 pt-5 border-t border-[#efe7d4] dark:border-[#d4af37]/15">
-                    <h2 className="text-xs font-semibold text-[#655942] dark:text-[#a89f8d] mb-2">
-                      آخر العمليات
-                    </h2>
-                    <ul className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
-                      {transactions.slice(0, 5).map((tx) => (
-                        <li
-                          key={tx.id}
-                          className="py-3 flex items-center justify-between gap-3 text-xs"
-                        >
-                          <span className="text-[#161410] dark:text-[#f6f2e9]">
-                            {tx.note || 'إيداع'}
-                          </span>
-                          <span
-                            dir="ltr"
-                            className="font-[family-name:var(--font-display)] font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
-                          >
-                            +{tx.amountSyp.toLocaleString('en-US')} SYP
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            </section>
+            />
           ) : (
             <AuthView
               mode={authMode}
               onModeChange={setAuthMode}
               onAuthSuccess={handleAuthSuccess}
-              notice="سجّل الدخول لإيداع الرصيد وحفظه في حسابك"
+              notice="سجّل الدخول لعرض صفحة الإيداع"
             />
           ))}
 
