@@ -67,7 +67,7 @@ export function loginAccount(payload: {identifier: string; password: string}) {
   });
 }
 
-export function logoutAccount(token: string) {
+export function logoutAccount(token?: string | null) {
   return requestJson<{ok: boolean}>(
     '/api/auth/logout',
     {method: 'POST'},

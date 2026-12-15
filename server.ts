@@ -172,6 +172,7 @@ function clearSessionCookie(req: Request, res: Response): void {
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
     'HttpOnly',
   ];
   if (isHttpsRequest(req)) {
@@ -1001,14 +1002,31 @@ async function startServer() {
     }
   });
 
-  app.post('/api/auth/logout', requireAuth, async (req: AuthedRequest, res, next) => {
+  app.post('/api/auth/logout', async (req, res, next) => {
     try {
-      const db = await getDb();
-      if (req.tokenHash) {
-        await db.query(`DELETE FROM sessions WHERE token_hash = $1`, [
-          req.tokenHash,
+      const bearerToken = extractBearerToken(req);
+      const cookieToken = extractCookieToken(req);
+
+      if (!bearerToken && cookieToken && !hasValidCookieMutationOrigin(req)) {
+        res.status(403).json({error: 'طلب غير مصرح به'});
+        return;
+      }
+
+      const tokenHashes = Array.from(
+        new Set(
+          [bearerToken, cookieToken]
+            .filter((t): t is string => Boolean(t))
+            .map((t) => hashToken(t)),
+        ),
+      );
+
+      if (tokenHashes.length > 0) {
+        const db = await getDb();
+        await db.query(`DELETE FROM sessions WHERE token_hash = ANY($1::text[])`, [
+          tokenHashes,
         ]);
       }
+
       res.setHeader('Cache-Control', 'no-store');
       clearSessionCookie(req, res);
       res.json({ok: true});

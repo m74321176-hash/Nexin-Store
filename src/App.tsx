@@ -13,7 +13,6 @@ import {
   LogOut,
   Moon,
   Plus,
-  RefreshCw,
   ShoppingBag,
   Sun,
   User,
@@ -118,9 +117,11 @@ export default function App() {
   const [depositInput, setDepositInput] = useState('');
   const [walletBusy, setWalletBusy] = useState(false);
   const [walletError, setWalletError] = useState<string | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const balanceContainerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const sessionEpochRef = useRef(0);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -129,8 +130,10 @@ export default function App() {
   }, [theme]);
 
   const loadAccountData = useCallback(async (token: string) => {
+    const epoch = sessionEpochRef.current;
     try {
       const summary = await fetchAccountSummary(token);
+      if (epoch !== sessionEpochRef.current) return;
       setUser(summary.user);
       setTransactions(summary.transactions);
       setOrders(summary.orders);
@@ -141,17 +144,22 @@ export default function App() {
   }, []);
 
   const loadSections = useCallback(async (token: string) => {
+    const epoch = sessionEpochRef.current;
     setSectionsLoading(true);
     setSectionsError(null);
     try {
       const data = await fetchStoreSections(token);
+      if (epoch !== sessionEpochRef.current) return;
       setSections(data.sections);
     } catch (err) {
+      if (epoch !== sessionEpochRef.current) return;
       setSectionsError(
         err instanceof Error ? err.message : 'تعذر جلب الأقسام المتاحة',
       );
     } finally {
-      setSectionsLoading(false);
+      if (epoch === sessionEpochRef.current) {
+        setSectionsLoading(false);
+      }
     }
   }, []);
 
@@ -159,9 +167,12 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    const epoch = sessionEpochRef.current;
     fetchCurrentSession()
       .then((res) => {
-        if (!active || manualAuthRef.current) return;
+        if (!active || manualAuthRef.current || epoch !== sessionEpochRef.current) {
+          return;
+        }
         setAuthToken(COOKIE_SESSION_TOKEN);
         setUser(res.user);
         setAuthNotice(null);
@@ -215,6 +226,7 @@ export default function App() {
 
   async function handleAuthSuccess(token: string, loggedInUser: UserProfile) {
     manualAuthRef.current = true;
+    sessionEpochRef.current += 1;
     setAuthToken(token);
     setUser(loggedInUser);
     setAuthNotice(null);
@@ -224,21 +236,31 @@ export default function App() {
   }
 
   async function handleLogout() {
-    if (authToken) {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    manualAuthRef.current = true;
+    sessionEpochRef.current += 1;
+    try {
       await logoutAccount(authToken).catch(() => {});
+    } finally {
+      setAuthToken(null);
+      setUser(null);
+      setTransactions([]);
+      setOrders([]);
+      setNotifications([]);
+      setSections([]);
+      setSectionsLoading(false);
+      setSectionsError(null);
+      setFailedImages({});
+      setAddOpen(false);
+      setAmountInput('');
+      setDepositInput('');
+      setWalletError(null);
+      setAuthMode('login');
+      setAuthNotice(null);
+      setActiveTab('home');
+      setLoggingOut(false);
     }
-    setAuthToken(null);
-    setUser(null);
-    setTransactions([]);
-    setOrders([]);
-    setNotifications([]);
-    setSections([]);
-    setSectionsError(null);
-    setFailedImages({});
-    setAddOpen(false);
-    setAuthMode('login');
-    setAuthNotice(null);
-    setActiveTab('home');
   }
 
   function handlePlusClick() {
@@ -512,21 +534,6 @@ export default function App() {
                       </span>
                     )}
                   </div>
-
-                  {authToken && (
-                    <button
-                      type="button"
-                      disabled={sectionsLoading}
-                      onClick={() => loadSections(authToken)}
-                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white/80 dark:bg-[#151310]/80 text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${sectionsLoading ? 'animate-spin' : ''}`}
-                        aria-hidden="true"
-                      />
-                      <span>تحديث</span>
-                    </button>
-                  )}
                 </div>
 
                 {sectionsLoading ? (
@@ -636,26 +643,16 @@ export default function App() {
               className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
             >
               <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
-                <div className="flex items-center justify-between gap-4 pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
-                  <div>
-                    <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                      حسابي
-                    </h1>
-                    <p
-                      dir="ltr"
-                      className="mt-1 font-[family-name:var(--font-display)] text-sm font-medium text-[#9a6f1a] dark:text-[#d4af37]"
-                    >
-                      @{user.username}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleLogout}
-                    className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] hover:bg-[#faf7ef] dark:hover:bg-[#1c1914] transition-colors cursor-pointer whitespace-nowrap"
+                <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
+                  <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                    حسابي
+                  </h1>
+                  <p
+                    dir="ltr"
+                    className="mt-1 font-[family-name:var(--font-display)] text-sm font-medium text-[#9a6f1a] dark:text-[#d4af37] text-right"
                   >
-                    <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>خروج</span>
-                  </button>
+                    @{user.username}
+                  </p>
                 </div>
 
                 <div className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15 text-sm">
@@ -678,6 +675,18 @@ export default function App() {
                       {formattedBalance} SYP
                     </span>
                   </div>
+                </div>
+
+                <div className="pt-6">
+                  <button
+                    type="button"
+                    disabled={loggingOut}
+                    onClick={handleLogout}
+                    className="w-full h-12 px-4 inline-flex items-center justify-center gap-2 rounded-xl border border-[#d6c293] dark:border-[#d4af37]/40 bg-[#f6efe0]/80 dark:bg-[#171410] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] hover:bg-gradient-to-br hover:from-[#c89b3c] hover:to-[#9a6f1a] hover:text-white hover:border-transparent dark:hover:from-[#e4c15a] dark:hover:to-[#b5882a] dark:hover:text-[#0a0a09] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                  >
+                    <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{loggingOut ? 'جارٍ تسجيل الخروج...' : 'تسجيل الخروج'}</span>
+                  </button>
                 </div>
               </div>
             </section>
