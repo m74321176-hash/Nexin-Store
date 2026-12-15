@@ -365,3 +365,20 @@ export interface AdminProfitMarginResponse {
   message?: string;
 }
 
+export interface NewsTickerItem {
+  id: string;
+  text: string;
+  isActive: boolean;
+}
+
+export interface NewsTickerSettings {
+  enabled: boolean;
+  speedPxPerSec: number;
+  items: NewsTickerItem[];
+  updatedAt?: string | null;
+}
+
+export interface AdminNewsTickerResponse {
+  settings: NewsTickerSettings;
+  message?: string;
+}

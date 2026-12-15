@@ -2,6 +2,7 @@ import type {
   AccountSummaryResponse,
   AdminDepositsResponse,
   AdminMerchantAccountResponse,
+  AdminNewsTickerResponse,
   AdminOrdersResponse,
   AdminProfitMarginResponse,
   AdminStatusResponse,
@@ -10,6 +11,7 @@ import type {
   AdminVerifyDepositResponse,
   CreateOrderResponse,
   DepositItem,
+  NewsTickerSettings,
   PaymentMethodsResponse,
   ProfitMarginSettings,
   SectionProductsResponse,
@@ -130,6 +132,31 @@ export function fetchAccountSummary(token: string) {
   );
 }
 
+export function requestAccountDeleteCode(token: string, username: string) {
+  return requestJson<{message: string}>(
+    '/api/account/delete/request-code',
+    {
+      method: 'POST',
+      body: JSON.stringify({username}),
+    },
+    token,
+  );
+}
+
+export function confirmAccountDelete(
+  token: string,
+  payload: {username: string; code: string},
+) {
+  return requestJson<{ok: boolean; message: string}>(
+    '/api/account/delete/confirm',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    token,
+  );
+}
+
 export function markNotificationRead(token: string, id: number) {
   return requestJson<{ok: boolean}>(
     `/api/notifications/${id}/read`,
@@ -144,6 +171,12 @@ export function fetchStoreSections(token: string) {
     {method: 'GET'},
     token,
   );
+}
+
+export function fetchPublicNews() {
+  return requestJson<{settings: NewsTickerSettings}>('/api/news', {
+    method: 'GET',
+  });
 }
 
 export function fetchSectionProducts(token: string, sectionId: string) {
@@ -405,6 +438,36 @@ export function updateAdminProfitMargin(
 ) {
   return requestJson<AdminProfitMarginResponse>(
     '/api/admin/profit-margin',
+    {
+      method: 'PUT',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminNews(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminNewsTickerResponse>(
+    '/api/admin/news',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function updateAdminNews(
+  payload: Pick<NewsTickerSettings, 'enabled' | 'speedPxPerSec' | 'items'>,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminNewsTickerResponse>(
+    '/api/admin/news',
     {
       method: 'PUT',
       headers: adminHeaders(adminToken),

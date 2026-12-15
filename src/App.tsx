@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {useCallback, useEffect, useRef, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   ShoppingBag,
   Sun,
+  Trash2,
   User,
 } from 'lucide-react';
 import {
@@ -25,14 +26,18 @@ import {
   COOKIE_SESSION_TOKEN,
   fetchAccountSummary,
   fetchCurrentSession,
+  fetchPublicNews,
   fetchStoreSections,
   logoutAccount,
   markNotificationRead,
 } from './api';
+import {CACHED_NEWS_KEY} from './components/AdminNewsTab';
 import {AdminView} from './components/AdminView';
 import {AuthView} from './components/AuthView';
+import {DeleteAccountModal} from './components/DeleteAccountModal';
 import {DepositHistoryView} from './components/DepositHistoryView';
 import {DepositView} from './components/DepositView';
+import {NewsTickerBar} from './components/NewsTickerBar';
 import {OrdersView} from './components/OrdersView';
 import {
   clearCachedSectionProducts,
@@ -55,6 +60,7 @@ import {
 import type {
   AuthMode,
   BottomTab,
+  NewsTickerSettings,
   NotificationItem,
   OrderItem,
   StoreSection,
@@ -140,6 +146,43 @@ function writeCachedSections(nextSections: StoreSection[]): void {
   }
 }
 
+const DEFAULT_CLIENT_NEWS: NewsTickerSettings = {
+  enabled: false,
+  speedPxPerSec: 75,
+  items: [],
+  updatedAt: null,
+};
+
+function readCachedNews(): NewsTickerSettings {
+  if (typeof window === 'undefined') return DEFAULT_CLIENT_NEWS;
+  try {
+    const raw = window.localStorage.getItem(CACHED_NEWS_KEY);
+    if (!raw) return DEFAULT_CLIENT_NEWS;
+    const parsed = JSON.parse(raw) as NewsTickerSettings;
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) {
+      return DEFAULT_CLIENT_NEWS;
+    }
+    return {
+      enabled: Boolean(parsed.enabled),
+      speedPxPerSec:
+        typeof parsed.speedPxPerSec === 'number' ? parsed.speedPxPerSec : 75,
+      items: parsed.items,
+      updatedAt: parsed.updatedAt ?? null,
+    };
+  } catch {
+    return DEFAULT_CLIENT_NEWS;
+  }
+}
+
+function writeCachedNews(nextNews: NewsTickerSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CACHED_NEWS_KEY, JSON.stringify(nextNews));
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
 function SectionIconImage({
   originalUrl,
   cachedUrl,
@@ -206,24 +249,82 @@ function SectionIconImage({
   );
 }
 
+function normalizeSectionMatchText(section: StoreSection): string {
+  return `${section.id} ${section.name} ${section.title}`
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي');
+}
+
+function getSectionDisplayRank(section: StoreSection): number {
+  const haystack = normalizeSectionMatchText(section);
+
+  if (
+    /(^|[^a-z])ai([^a-z]|$)|تفعيل\s*ai|ذكاء|chatgpt|openai|claude|gemini|استراكات/.test(
+      haystack,
+    )
+  ) {
+    return 4;
+  }
+  if (
+    /(telegram|\btg\b|تلغرام|تليجرام|تيليجرام|تيلغرام|تلقرام|تلجرام)/.test(
+      haystack,
+    )
+  ) {
+    return 3;
+  }
+  if (/(syriatel|سيريتل|سيرياتيل|سيرياتل)/.test(haystack)) {
+    return 6;
+  }
+  if (/(\bmtn\b|ام\s*تي\s*ان)/.test(haystack)) {
+    return 7;
+  }
+  if (
+    /(card|gift|voucher|code|codes|بطاق|اكواد|كروت|كرت|هدايا|قسائ|قسايم)/.test(
+      haystack,
+    )
+  ) {
+    return 5;
+  }
+  if (/(\bapps?\b|\bapplications?\b|تطبيق|برامج)/.test(haystack)) {
+    return 0;
+  }
+  if (
+    /(\bgames?\b|gaming|play|pubg|freefire|mlbb|valorant|fortnite|العاب|لعبه|ببجي|فري|شدات|جواهر)/.test(
+      haystack,
+    )
+  ) {
+    return 1;
+  }
+  if (
+    /(sub|stream|media|account|netflix|spotify|shahid|vip|youtube|iptv|اشتراك)/.test(
+      haystack,
+    )
+  ) {
+    return 2;
+  }
+  return 100;
+}
+
 function getSectionImage(section: StoreSection, index: number): string {
-  const haystack = `${section.id} ${section.name} ${section.title}`.toLowerCase();
+  const haystack = normalizeSectionMatchText(section);
   if (/(telegram|tg|تلغرام|تليجرام|تيليجرام|تيلغرام|تلقرام|تلجرام)/.test(haystack)) {
     return SECTION_IMAGES.telegram;
   }
-  if (/(game|gaming|play|pubg|freefire|ff|mlbb|valorant|cod|fortnite|ألعاب|العاب|لعبة|ببجي|فري|شدات|جواهر|لعب)/.test(haystack)) {
+  if (/(game|gaming|play|pubg|freefire|ff|mlbb|valorant|cod|fortnite|العاب|لعبه|ببجي|فري|شدات|جواهر|لعب)/.test(haystack)) {
     return SECTION_IMAGES.games;
   }
-  if (/(card|gift|voucher|itunes|playstation|xbox|steam|razer|بطاق|كروت|كرت|هدايا|قسائ|قسايم)/.test(haystack)) {
+  if (/(card|gift|voucher|itunes|playstation|xbox|steam|razer|بطاق|اكواد|كروت|كرت|هدايا|قسائ|قسايم)/.test(haystack)) {
     return SECTION_IMAGES.cards;
   }
-  if (/(sub|stream|media|account|netflix|spotify|shahid|vip|youtube|iptv|اشتراك|حساب|بث|موسيقى|منصات)/.test(haystack)) {
+  if (/(sub|stream|media|account|netflix|spotify|shahid|vip|youtube|iptv|اشتراك|استراك|حساب|بث|موسيقى|منصات|(^|[^a-z])ai([^a-z]|$))/.test(haystack)) {
     return SECTION_IMAGES.subscriptions;
   }
-  if (/(balance|telecom|sim|mobile|net|syriatel|mtn|internet|data|wifi|وحدات|رصيد|اتصال|شريحه|شريحة|سيريتل|انترنت|إنترنت|باقات)/.test(haystack)) {
+  if (/(balance|telecom|sim|mobile|net|syriatel|mtn|internet|data|wifi|وحدات|رصيد|اتصال|شريحه|سيريتل|سيرياتيل|انترنت|باقات)/.test(haystack)) {
     return SECTION_IMAGES.telecom;
   }
-  if (/(app|application|program|chat|voice|live|social|tiktok|bigo|yalla|تطبيق|برامج|دردشة|صوت|لايف|تواصل)/.test(haystack)) {
+  if (/(\bapps?\b|\bapplications?\b|program|chat|voice|live|social|tiktok|bigo|yalla|تطبيق|برامج|دردشه|صوت|لايف|تواصل)/.test(haystack)) {
     return SECTION_IMAGES.apps;
   }
   return SECTION_IMAGE_POOL[index % SECTION_IMAGE_POOL.length];
@@ -295,6 +396,10 @@ export default function App() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [deleteAccountOpen, setDeleteAccountOpen] = useState(false);
+  const [newsSettings, setNewsSettings] = useState<NewsTickerSettings>(() =>
+    readCachedNews(),
+  );
 
   const sessionEpochRef = useRef(0);
 
@@ -311,6 +416,23 @@ export default function App() {
     root.classList.toggle('dark', theme === 'dark');
     window.localStorage.setItem('nexin-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (isAdminRoute) return;
+    let active = true;
+    fetchPublicNews()
+      .then((res) => {
+        if (!active) return;
+        setNewsSettings(res.settings);
+        writeCachedNews(res.settings);
+      })
+      .catch(() => {
+        // Keep cached/default news settings if fetch temporarily fails
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAdminRoute]);
 
   useEffect(() => {
     let active = true;
@@ -473,9 +595,32 @@ export default function App() {
       setAuthMode('login');
       setAuthNotice(null);
       setOrderNotice(null);
+      setDeleteAccountOpen(false);
       setActiveTab('home');
       setLoggingOut(false);
     }
+  }
+
+  function handleAccountDeleted(message: string) {
+    manualAuthRef.current = true;
+    sessionEpochRef.current += 1;
+    writeCachedUser(null);
+    writeCachedSections([]);
+    clearCachedSectionProducts();
+    setDeleteAccountOpen(false);
+    setAuthToken(null);
+    setUser(null);
+    setOrders([]);
+    setNotifications([]);
+    setSections([]);
+    setSelectedSection(null);
+    setSectionsLoading(false);
+    setSectionsError(null);
+    setFailedImages({});
+    setOrderNotice(null);
+    setAuthMode('login');
+    setAuthNotice(message || 'تم حذف حسابك وجميع بياناتك بشكل نهائي.');
+    setActiveTab('home');
   }
 
   function handlePlusClick() {
@@ -497,6 +642,20 @@ export default function App() {
   const balanceAmount = user?.balanceSyp ?? 0;
   const formattedBalance = formatSypAmount(balanceAmount);
   const isDark = theme === 'dark';
+
+  const sortedSections = useMemo(() => {
+    return sections
+      .map((section, originalIndex) => ({
+        section,
+        rank: getSectionDisplayRank(section),
+        originalIndex,
+      }))
+      .sort((a, b) => {
+        if (a.rank !== b.rank) return a.rank - b.rank;
+        return a.originalIndex - b.originalIndex;
+      })
+      .map((entry) => entry.section);
+  }, [sections]);
 
   if (isAdminRoute) {
     return (
@@ -604,6 +763,12 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        <NewsTickerBar
+          enabled={newsSettings.enabled}
+          speedPxPerSec={newsSettings.speedPxPerSec}
+          items={newsSettings.items}
+        />
       </header>
 
       <main className="relative flex-1 flex flex-col w-full overflow-hidden">
@@ -659,22 +824,23 @@ export default function App() {
                 </div>
 
                 <div className="relative z-10 w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12">
+                  <div className="w-full max-w-3xl mx-auto flex-1 flex flex-col">
                   <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 flex items-center justify-between gap-4">
                     <div className="flex items-baseline gap-3 min-w-0">
                       <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
                         الأقسام المتاحة
                       </h1>
-                      {!(sectionsLoading && sections.length === 0) && !sectionsError && (
+                      {!(sectionsLoading && sortedSections.length === 0) && !sectionsError && (
                         <span className="text-xs font-medium text-[#655942] dark:text-[#a89f8d] tabular-nums whitespace-nowrap">
-                          {sections.length.toLocaleString('en-US')} قسم
+                          {sortedSections.length.toLocaleString('en-US')} قسم
                         </span>
                       )}
                     </div>
                   </div>
 
-                  {sectionsLoading && sections.length === 0 ? (
-                    <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
-                      {[0, 1, 2, 3, 4, 5].map((skeleton) => (
+                  {sectionsLoading && sortedSections.length === 0 ? (
+                    <div className="pt-6 grid grid-cols-2 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
+                      {[0, 1, 2, 3, 4, 5, 6, 7].map((skeleton) => (
                         <div key={skeleton} className="flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15">
                           <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
                           <div className="pt-2.5 sm:pt-3 flex flex-col gap-1.5">
@@ -684,7 +850,7 @@ export default function App() {
                         </div>
                       ))}
                     </div>
-                  ) : sectionsError && sections.length === 0 ? (
+                  ) : sectionsError && sortedSections.length === 0 ? (
                     <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-4">
                       <div
                         role="alert"
@@ -703,15 +869,15 @@ export default function App() {
                         </button>
                       )}
                     </div>
-                  ) : sections.length === 0 ? (
+                  ) : sortedSections.length === 0 ? (
                     <div className="flex-1 flex items-center justify-center py-12">
                       <p className="text-sm text-[#655942] dark:text-[#a89f8d] text-center">
                         لا توجد أقسام متاحة حالياً
                       </p>
                     </div>
                   ) : (
-                    <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
-                      {sections.map((section, index) => {
+                    <div className="pt-6 grid grid-cols-2 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
+                      {sortedSections.map((section, index) => {
                         const title = section.title || section.name;
                         const originalImageUrl = getSectionImage(section, index);
                         const imageUrl =
@@ -762,6 +928,7 @@ export default function App() {
                       })}
                     </div>
                   )}
+                  </div>
                 </div>
               </section>
             )
@@ -877,6 +1044,20 @@ export default function App() {
                     <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
                     <span>{loggingOut ? 'جارٍ تسجيل الخروج...' : 'تسجيل الخروج'}</span>
                   </button>
+
+                  {authToken && (
+                    <div className="pt-3 mt-1 border-t border-[#efe7d4] dark:border-[#d4af37]/15">
+                      <button
+                        type="button"
+                        disabled={loggingOut}
+                        onClick={() => setDeleteAccountOpen(true)}
+                        className="w-full h-12 px-4 inline-flex items-center justify-center gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-white dark:bg-[#13110e] text-sm font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+                      >
+                        <Trash2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        <span>حذف حسابي</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             </section>
@@ -1101,6 +1282,15 @@ export default function App() {
             })}
           </div>
         </nav>
+      )}
+
+      {deleteAccountOpen && user && authToken && (
+        <DeleteAccountModal
+          user={user}
+          authToken={authToken}
+          onClose={() => setDeleteAccountOpen(false)}
+          onAccountDeleted={handleAccountDeleted}
+        />
       )}
     </div>
   );

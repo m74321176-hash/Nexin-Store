@@ -114,6 +114,28 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_password_reset_user_token
       ON password_reset_tokens(user_id, token_hash);
 
+    CREATE TABLE IF NOT EXISTS account_deletion_tokens (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    ALTER TABLE account_deletion_tokens
+      ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE account_deletion_tokens
+      ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ;
+
+    ALTER TABLE account_deletion_tokens
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    CREATE INDEX IF NOT EXISTS idx_account_deletion_user_token
+      ON account_deletion_tokens(user_id, token_hash);
+
     CREATE TABLE IF NOT EXISTS transactions (
       id SERIAL PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -443,6 +465,7 @@ const EXPECTED_TABLES = [
   'email_verification_codes',
   'sessions',
   'password_reset_tokens',
+  'account_deletion_tokens',
   'transactions',
   'orders',
   'notifications',

@@ -12,6 +12,8 @@ import {
 } from './src/server/db.ts';
 import {applyProfitMargin} from './src/format.ts';
 import type {
+  NewsTickerItem,
+  NewsTickerSettings,
   ProfitMarginMode,
   ProfitMarginSettings,
   ProfitMarginTier,
@@ -1155,6 +1157,11 @@ const PROFIT_MARGIN_SETTING_KEY = 'profit_margin_settings';
 const CATALOG_CACHE_SECTIONS_KEY = 'sections';
 const CATALOG_CACHE_PAYMENT_METHODS_KEY = 'payment-methods';
 const CATALOG_CACHE_SECTION_PRODUCTS_PREFIX = 'section-products:';
+const NEWS_TICKER_SETTING_KEY = 'news_ticker_settings';
+
+const MIN_NEWS_TICKER_SPEED = 15;
+const MAX_NEWS_TICKER_SPEED = 250;
+const DEFAULT_NEWS_TICKER_SPEED = 75;
 
 const DEFAULT_PROFIT_MARGIN_SETTINGS: ProfitMarginSettings = {
   mode: 'fixed',
@@ -1163,7 +1170,105 @@ const DEFAULT_PROFIT_MARGIN_SETTINGS: ProfitMarginSettings = {
   updatedAt: null,
 };
 
+const DEFAULT_NEWS_TICKER_SETTINGS: NewsTickerSettings = {
+  enabled: true,
+  speedPxPerSec: DEFAULT_NEWS_TICKER_SPEED,
+  items: [
+    {
+      id: 'news-1',
+      text: 'أهلاً بكم في متجر Nexin-Store — شحن فوري وآمن لجميع الألعاب والتطبيقات والبطاقات الرقمية.',
+      isActive: true,
+    },
+  ],
+  updatedAt: null,
+};
+
 let memoryProfitMarginSettings: ProfitMarginSettings | null = null;
+let memoryNewsTickerSettings: NewsTickerSettings | null = null;
+
+function cloneDefaultNewsTickerSettings(): NewsTickerSettings {
+  return {
+    ...DEFAULT_NEWS_TICKER_SETTINGS,
+    items: DEFAULT_NEWS_TICKER_SETTINGS.items.map((item) => ({...item})),
+  };
+}
+
+function normalizeNewsTickerSettings(raw: unknown): NewsTickerSettings {
+  if (!raw || typeof raw !== 'object') {
+    return cloneDefaultNewsTickerSettings();
+  }
+  const obj = raw as Record<string, unknown>;
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : true;
+  const rawSpeed = Number(obj.speedPxPerSec ?? DEFAULT_NEWS_TICKER_SPEED);
+  const speedPxPerSec =
+    Number.isFinite(rawSpeed) &&
+    rawSpeed >= MIN_NEWS_TICKER_SPEED &&
+    rawSpeed <= MAX_NEWS_TICKER_SPEED
+      ? Math.round(rawSpeed)
+      : DEFAULT_NEWS_TICKER_SPEED;
+
+  const rawItems = Array.isArray(obj.items) ? obj.items : [];
+  const normalizedItems: NewsTickerItem[] = [];
+  for (let i = 0; i < rawItems.length && normalizedItems.length < 50; i += 1) {
+    const entry = rawItems[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as Record<string, unknown>;
+    const text =
+      typeof item.text === 'string'
+        ? item.text.replace(/\s+/g, ' ').trim().slice(0, 300)
+        : '';
+    if (!text) continue;
+    const id =
+      typeof item.id === 'string' && item.id.trim()
+        ? item.id.trim().slice(0, 64)
+        : `news-${i + 1}`;
+    const isActive =
+      typeof item.isActive === 'boolean' ? item.isActive : true;
+    normalizedItems.push({id, text, isActive});
+  }
+
+  return {
+    enabled,
+    speedPxPerSec,
+    items: normalizedItems,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : null,
+  };
+}
+
+async function getNewsTickerSettings(): Promise<NewsTickerSettings> {
+  if (memoryNewsTickerSettings) {
+    return memoryNewsTickerSettings;
+  }
+  try {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT value, updated_at FROM app_settings WHERE key = $1 LIMIT 1`,
+      [NEWS_TICKER_SETTING_KEY],
+    );
+    if (res.rows.length > 0) {
+      const parsed = JSON.parse(String(res.rows[0].value)) as Record<
+        string,
+        unknown
+      >;
+      const normalized = normalizeNewsTickerSettings({
+        ...parsed,
+        updatedAt: res.rows[0].updated_at
+          ? new Date(String(res.rows[0].updated_at)).toISOString()
+          : parsed?.updatedAt ?? null,
+      });
+      memoryNewsTickerSettings = normalized;
+      return normalized;
+    }
+    const fallback = cloneDefaultNewsTickerSettings();
+    memoryNewsTickerSettings = fallback;
+    return fallback;
+  } catch (err) {
+    if (!(err instanceof DatabaseNotConfiguredError)) {
+      console.warn('Failed to read news ticker settings from DB:', err);
+    }
+    return cloneDefaultNewsTickerSettings();
+  }
+}
 
 function sortProfitMarginTiers(tiers: ProfitMarginTier[]): ProfitMarginTier[] {
   return [...tiers].sort((a, b) => {
@@ -2550,7 +2655,10 @@ function startCatalogSyncScheduler(): void {
       const {intervalMinutes, state} = await readCatalogSyncSettingsFromDb();
       configuredSyncIntervalMinutes = intervalMinutes;
       memorySyncState = state;
-      await getProfitMarginSettings().catch(() => {});
+      await Promise.all([
+        getProfitMarginSettings().catch(() => {}),
+        getNewsTickerSettings().catch(() => {}),
+      ]);
 
       // Pre-warm memory caches from PostgreSQL immediately on boot
       const [cachedSections, cachedPaymentMethods] = await Promise.all([
@@ -2650,6 +2758,23 @@ async function startServer() {
       emailConfigured: Boolean(getResendApiKey()),
       scConfigured: Boolean(getScConfig().apiKey),
     });
+  });
+
+  app.get('/api/news', async (_req, res, next) => {
+    try {
+      const settings = await getNewsTickerSettings();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        settings: {
+          enabled: settings.enabled,
+          speedPxPerSec: settings.speedPxPerSec,
+          items: settings.items.filter((item) => item.isActive),
+          updatedAt: settings.updatedAt ?? null,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get('/api/sections', requireAuth, async (_req: AuthedRequest, res, next) => {
@@ -4662,6 +4787,132 @@ async function startServer() {
   );
 
   app.get(
+    '/api/admin/news',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const settings = await getNewsTickerSettings();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({settings});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.put(
+    '/api/admin/news',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const body =
+          req.body && typeof req.body === 'object'
+            ? (req.body as Record<string, unknown>)
+            : {};
+
+        if (typeof body.enabled !== 'boolean') {
+          res.status(400).json({error: 'حالة تفعيل شريط الأخبار غير صالحة.'});
+          return;
+        }
+
+        const rawSpeed = Number(body.speedPxPerSec);
+        if (
+          !Number.isFinite(rawSpeed) ||
+          rawSpeed < MIN_NEWS_TICKER_SPEED ||
+          rawSpeed > MAX_NEWS_TICKER_SPEED
+        ) {
+          res.status(400).json({
+            error: `سرعة شريط الأخبار يجب أن تكون بين ${MIN_NEWS_TICKER_SPEED} و ${MAX_NEWS_TICKER_SPEED}.`,
+          });
+          return;
+        }
+
+        if (!Array.isArray(body.items)) {
+          res.status(400).json({error: 'قائمة الأخبار غير صالحة.'});
+          return;
+        }
+
+        if (body.items.length > 50) {
+          res.status(400).json({
+            error: 'الحد الأقصى لعدد الأخبار في الشريط هو 50 خبراً.',
+          });
+          return;
+        }
+
+        const validatedItems: NewsTickerItem[] = [];
+        for (let i = 0; i < body.items.length; i += 1) {
+          const entry = body.items[i];
+          if (!entry || typeof entry !== 'object') {
+            res.status(400).json({
+              error: `بيانات الخبر رقم ${i + 1} غير صالحة.`,
+            });
+            return;
+          }
+          const item = entry as Record<string, unknown>;
+          const text =
+            typeof item.text === 'string'
+              ? item.text.replace(/\s+/g, ' ').trim()
+              : '';
+          if (!text) {
+            res.status(400).json({
+              error: `نص الخبر رقم ${i + 1} لا يمكن أن يكون فارغاً.`,
+            });
+            return;
+          }
+          if (text.length > 300) {
+            res.status(400).json({
+              error: `نص الخبر رقم ${i + 1} يجب ألا يتجاوز 300 حرف.`,
+            });
+            return;
+          }
+
+          const id =
+            typeof item.id === 'string' && item.id.trim()
+              ? item.id.trim().slice(0, 64)
+              : `news-${crypto.randomUUID().slice(0, 8)}`;
+          const isActive =
+            typeof item.isActive === 'boolean' ? item.isActive : true;
+
+          validatedItems.push({id, text, isActive});
+        }
+
+        const nowIso = new Date().toISOString();
+        const nextSettings: NewsTickerSettings = {
+          enabled: body.enabled,
+          speedPxPerSec: Math.round(rawSpeed),
+          items: validatedItems,
+          updatedAt: nowIso,
+        };
+
+        const db = await getDb();
+        await db.query(
+          `
+          INSERT INTO app_settings (key, value, updated_at)
+          VALUES ($1, $2, NOW())
+          ON CONFLICT (key) DO UPDATE SET
+            value = EXCLUDED.value,
+            updated_at = NOW()
+          `,
+          [NEWS_TICKER_SETTING_KEY, JSON.stringify(nextSettings)],
+        );
+
+        memoryNewsTickerSettings = nextSettings;
+
+        const activeCount = nextSettings.items.filter((i) => i.isActive).length;
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          settings: nextSettings,
+          message: nextSettings.enabled
+            ? `تم حفظ إعدادات شريط الأخبار (${activeCount} خبر فعّال بسرعة ${nextSettings.speedPxPerSec}).`
+            : 'تم حفظ الإعدادات وإيقاف عرض شريط الأخبار مؤقتاً.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.get(
     '/api/admin/users',
     requireAdminAuth,
     async (_req: AdminAuthedRequest, res, next) => {
@@ -5855,6 +6106,241 @@ async function startServer() {
       next(err);
     }
   });
+
+  app.post(
+    '/api/account/delete/request-code',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const currentUser = req.user!;
+        const username =
+          typeof req.body?.username === 'string'
+            ? req.body.username.trim()
+            : '';
+
+        if (
+          !username ||
+          username.toLowerCase() !== currentUser.username.toLowerCase()
+        ) {
+          res.status(400).json({
+            error:
+              'اسم المستخدم الذي أدخلته غير مطابق لاسم المستخدم الخاص بحسابك',
+          });
+          return;
+        }
+
+        if (!getResendApiKey()) {
+          throw new EmailServiceNotConfiguredError();
+        }
+
+        const db = await getDb();
+        const recentRes = await db.query(
+          `
+          SELECT id
+          FROM account_deletion_tokens
+          WHERE user_id = $1
+            AND used_at IS NULL
+            AND created_at > NOW() - INTERVAL '45 seconds'
+          LIMIT 1
+          `,
+          [currentUser.id],
+        );
+
+        if (recentRes.rows.length > 0) {
+          res.status(429).json({
+            error:
+              'تم إرسال رمز التأكيد مؤخراً، يرجى الانتظار 45 ثانية قبل طلب رمز جديد',
+          });
+          return;
+        }
+
+        const code = generateSixDigitCode();
+        const codeHash = hashToken(code);
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+        const tokenId = await withTransaction(async (client) => {
+          await client.query(
+            `UPDATE account_deletion_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL`,
+            [currentUser.id],
+          );
+          const inserted = await client.query(
+            `INSERT INTO account_deletion_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3) RETURNING id`,
+            [currentUser.id, codeHash, expiresAt],
+          );
+          return Number(inserted.rows[0].id);
+        });
+
+        try {
+          await sendResendEmail({
+            to: currentUser.email,
+            subject: 'رمز تأكيد حذف الحساب نهائياً - Nexin-Store',
+            text: `مرحباً ${currentUser.username}، رمز تأكيد حذف حسابك بشكل نهائي من Nexin-Store هو: ${code} (صالح لمدة 10 دقائق). إذا لم تطلب حذف حسابك فتجاهل هذه الرسالة.`,
+            html: buildCodeEmailHtml({
+              heading: 'تأكيد حذف الحساب نهائياً',
+              intro: `مرحباً ${currentUser.username}، أدخل الرمز التالي لتأكيد حذف حسابك وجميع بياناتك وسجلاتك بشكل نهائي لا يمكن التراجع عنه:`,
+              code,
+              expiryText:
+                'هذا الرمز صالح لمدة 10 دقائق فقط. إذا لم تطلب حذف حسابك فتجاهل هذه الرسالة.',
+            }),
+            idempotencyKey: `delete-account-${tokenId}`,
+          });
+        } catch (mailErr) {
+          await db
+            .query(`DELETE FROM account_deletion_tokens WHERE id = $1`, [
+              tokenId,
+            ])
+            .catch(() => {});
+          throw mailErr;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          message:
+            'تم إرسال رمز التأكيد المكون من 6 أرقام إلى بريدك الإلكتروني.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/account/delete/confirm',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const currentUser = req.user!;
+        const username =
+          typeof req.body?.username === 'string'
+            ? req.body.username.trim()
+            : '';
+        const code =
+          typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+
+        if (
+          !username ||
+          username.toLowerCase() !== currentUser.username.toLowerCase()
+        ) {
+          res.status(400).json({
+            error:
+              'اسم المستخدم الذي أدخلته غير مطابق لاسم المستخدم الخاص بحسابك',
+          });
+          return;
+        }
+
+        if (!SIX_DIGIT_CODE_REGEX.test(code)) {
+          res
+            .status(400)
+            .json({error: 'يرجى إدخال رمز التأكيد المكون من 6 أرقام'});
+          return;
+        }
+
+        const providedCodeHash = hashToken(code);
+
+        const outcome = await withTransaction(async (client) => {
+          const tokenRes = await client.query(
+            `
+            SELECT id, token_hash, attempts
+            FROM account_deletion_tokens
+            WHERE user_id = $1
+              AND used_at IS NULL
+              AND expires_at > NOW()
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE
+            `,
+            [currentUser.id],
+          );
+
+          if (tokenRes.rows.length === 0) {
+            return 'invalid' as const;
+          }
+
+          const row = tokenRes.rows[0];
+          if (Number(row.attempts) >= MAX_CODE_ATTEMPTS) {
+            await client.query(
+              `UPDATE account_deletion_tokens SET used_at = NOW() WHERE id = $1`,
+              [row.id],
+            );
+            return 'too_many_attempts' as const;
+          }
+
+          if (!constantTimeHashEquals(providedCodeHash, row.token_hash)) {
+            await client.query(
+              `UPDATE account_deletion_tokens SET attempts = attempts + 1 WHERE id = $1`,
+              [row.id],
+            );
+            return 'invalid' as const;
+          }
+
+          await client.query(
+            `UPDATE account_deletion_tokens SET used_at = NOW() WHERE id = $1`,
+            [row.id],
+          );
+          await client.query(
+            `UPDATE email_verification_codes SET used_at = NOW() WHERE email = $1 AND used_at IS NULL`,
+            [currentUser.email],
+          );
+          await client.query(`DELETE FROM users WHERE id = $1`, [
+            currentUser.id,
+          ]);
+
+          return 'ok' as const;
+        });
+
+        if (outcome === 'too_many_attempts') {
+          res.status(429).json({
+            error:
+              'تم تجاوز عدد المحاولات المسموح به، يرجى طلب رمز تأكيد جديد',
+          });
+          return;
+        }
+
+        if (outcome === 'invalid') {
+          res
+            .status(400)
+            .json({error: 'رمز التأكيد غير صحيح أو منتهي الصلاحية'});
+          return;
+        }
+
+        if (isUserAdminEmail(currentUser.email)) {
+          const adminHeaderToken = String(
+            req.headers['x-admin-token'] ?? '',
+          ).trim();
+          const adminCookieToken = extractNamedCookieToken(
+            req,
+            ADMIN_COOKIE_NAME,
+          );
+          const adminHashes = Array.from(
+            new Set(
+              [adminHeaderToken, adminCookieToken]
+                .filter((t): t is string => Boolean(t))
+                .map((t) => hashToken(t)),
+            ),
+          );
+          if (adminHashes.length > 0) {
+            const db = await getDb();
+            await db
+              .query(
+                `DELETE FROM admin_sessions WHERE token_hash = ANY($1::text[])`,
+                [adminHashes],
+              )
+              .catch(() => {});
+          }
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        clearSessionCookie(req, res);
+        clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+        res.json({
+          ok: true,
+          message: 'تم حذف حسابك وجميع بياناتك بشكل نهائي.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   app.patch(
     '/api/notifications/:id/read',
