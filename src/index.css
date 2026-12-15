@@ -40,3 +40,38 @@
     touch-action: manipulation;
   }
 }
+
+@keyframes nexin-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes nexin-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.nexin-shimmer-sweep {
+  animation: nexin-shimmer 1.35s ease-in-out infinite;
+}
+
+.nexin-card-enter {
+  animation: nexin-card-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nexin-shimmer-sweep,
+  .nexin-card-enter {
+    animation: none;
+  }
+}

@@ -12,6 +12,16 @@ import type {
 
 export const COOKIE_SESSION_TOKEN = '__cookie_session__';
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 async function requestJson<T>(
   url: string,
   options: RequestInit = {},
@@ -37,7 +47,10 @@ async function requestJson<T>(
   } & T;
 
   if (!response.ok) {
-    throw new Error(data.error || 'تعذر إتمام الطلب، يرجى المحاولة لاحقاً');
+    throw new ApiError(
+      data.error || 'تعذر إتمام الطلب، يرجى المحاولة لاحقاً',
+      response.status,
+    );
   }
 
   return data;

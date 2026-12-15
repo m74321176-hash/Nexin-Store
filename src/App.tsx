@@ -19,6 +19,7 @@ import {
   User,
 } from 'lucide-react';
 import {
+  ApiError,
   COOKIE_SESSION_TOKEN,
   fetchAccountSummary,
   fetchCurrentSession,
@@ -35,6 +36,13 @@ import iconGames from './assets/images/icon_section_games_1797357094462.jpg';
 import iconSubscriptions from './assets/images/icon_section_subscriptions_1797357094047.jpg';
 import iconTelegram from './assets/images/icon_section_telegram_1797357314665.jpg';
 import iconTelecom from './assets/images/icon_section_telecom_1797357096817.jpg';
+import {
+  getCachedSectionIconUrl,
+  invalidateCachedSectionIcon,
+  isSectionIconDecoded,
+  markSectionIconDecoded,
+  preloadSectionIcons,
+} from './sectionIconCache';
 import type {
   AuthMode,
   BottomTab,
@@ -61,6 +69,135 @@ const SECTION_IMAGE_POOL = [
   SECTION_IMAGES.subscriptions,
   SECTION_IMAGES.telecom,
 ];
+
+const ALL_SECTION_ICON_URLS = Object.values(SECTION_IMAGES);
+const CACHED_USER_KEY = 'nexin-cached-user-v1';
+const CACHED_SECTIONS_KEY = 'nexin-cached-sections-v1';
+
+if (typeof window !== 'undefined') {
+  void preloadSectionIcons(ALL_SECTION_ICON_URLS);
+}
+
+function readCachedUser(): UserProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(CACHED_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UserProfile;
+    return parsed && typeof parsed.id === 'number' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedUser(nextUser: UserProfile | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!nextUser) {
+      window.localStorage.removeItem(CACHED_USER_KEY);
+    } else {
+      window.localStorage.setItem(CACHED_USER_KEY, JSON.stringify(nextUser));
+    }
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
+function readCachedSections(): StoreSection[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CACHED_SECTIONS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as StoreSection[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedSections(nextSections: StoreSection[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (nextSections.length === 0) {
+      window.localStorage.removeItem(CACHED_SECTIONS_KEY);
+    } else {
+      window.localStorage.setItem(
+        CACHED_SECTIONS_KEY,
+        JSON.stringify(nextSections),
+      );
+    }
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
+function SectionIconImage({
+  originalUrl,
+  cachedUrl,
+  alt,
+  onAllFailed,
+}: {
+  originalUrl: string;
+  cachedUrl: string;
+  alt: string;
+  onAllFailed: () => void;
+}) {
+  const [activeSrc, setActiveSrc] = useState(() => cachedUrl);
+  const [loaded, setLoaded] = useState(() => isSectionIconDecoded(cachedUrl));
+  const hasLoadedOriginalRef = useRef(false);
+
+  useEffect(() => {
+    if (
+      cachedUrl !== activeSrc &&
+      cachedUrl !== originalUrl &&
+      !hasLoadedOriginalRef.current
+    ) {
+      setActiveSrc(cachedUrl);
+      if (isSectionIconDecoded(cachedUrl)) {
+        setLoaded(true);
+      }
+    }
+  }, [activeSrc, cachedUrl, originalUrl]);
+
+  return (
+    <>
+      {!loaded && (
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 overflow-hidden bg-[#f4eedf] dark:bg-[#171410]"
+        >
+          <div className="nexin-shimmer-sweep absolute inset-0 bg-gradient-to-r from-transparent via-[#fffaf0]/75 dark:via-[#d4af37]/15 to-transparent" />
+        </div>
+      )}
+      <img
+        src={activeSrc}
+        alt={alt}
+        loading="eager"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        onLoad={() => {
+          if (activeSrc === originalUrl) {
+            hasLoadedOriginalRef.current = true;
+          }
+          markSectionIconDecoded(activeSrc);
+          setLoaded(true);
+        }}
+        onError={() => {
+          if (activeSrc !== originalUrl) {
+            invalidateCachedSectionIcon(originalUrl);
+            setActiveSrc(originalUrl);
+            setLoaded(isSectionIconDecoded(originalUrl));
+            return;
+          }
+          onAllFailed();
+        }}
+        className={`w-full h-full object-cover scale-[1.01] transition-[opacity,transform] duration-300 ease-out group-hover:scale-[1.04] ${
+          loaded ? 'opacity-100' : 'opacity-0'
+        }`}
+      />
+    </>
+  );
+}
 
 function getSectionImage(section: StoreSection, index: number): string {
   const haystack = `${section.id} ${section.name} ${section.title}`.toLowerCase();
@@ -108,25 +245,43 @@ export default function App() {
     return 'light';
   });
 
-  const [authToken, setAuthToken] = useState<string | null>(null);
-  const [user, setUser] = useState<UserProfile | null>(null);
-  const [orders, setOrders] = useState<OrderItem[]>([]);
-  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const [sections, setSections] = useState<StoreSection[]>([]);
-  const [sectionsLoading, setSectionsLoading] = useState(false);
-  const [sectionsError, setSectionsError] = useState<string | null>(null);
-  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
-
-  const [activeTab, setActiveTab] = useState<BottomTab>('home');
-  const [authMode, setAuthMode] = useState<AuthMode>('login');
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [loggingOut, setLoggingOut] = useState(false);
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       return window.location.pathname.startsWith('/admin');
     }
     return false;
   });
+
+  const initialCachedUserRef = useRef<UserProfile | null | undefined>(undefined);
+  if (initialCachedUserRef.current === undefined) {
+    initialCachedUserRef.current = isAdminRoute ? null : readCachedUser();
+  }
+  const initialCachedUser = initialCachedUserRef.current;
+
+  const [authToken, setAuthToken] = useState<string | null>(() =>
+    initialCachedUser ? COOKIE_SESSION_TOKEN : null,
+  );
+  const [user, setUser] = useState<UserProfile | null>(() => initialCachedUser);
+  const [orders, setOrders] = useState<OrderItem[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [sections, setSections] = useState<StoreSection[]>(() =>
+    initialCachedUser ? readCachedSections() : [],
+  );
+  const [sectionsLoading, setSectionsLoading] = useState(false);
+  const [sectionsError, setSectionsError] = useState<string | null>(null);
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const [cachedIconUrls, setCachedIconUrls] = useState<Record<string, string>>(() => {
+    const initial: Record<string, string> = {};
+    for (const url of ALL_SECTION_ICON_URLS) {
+      initial[url] = getCachedSectionIconUrl(url);
+    }
+    return initial;
+  });
+
+  const [activeTab, setActiveTab] = useState<BottomTab>('home');
+  const [authMode, setAuthMode] = useState<AuthMode>('login');
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   const sessionEpochRef = useRef(0);
 
@@ -144,12 +299,34 @@ export default function App() {
     window.localStorage.setItem('nexin-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    let active = true;
+    void preloadSectionIcons(ALL_SECTION_ICON_URLS, (updates) => {
+      if (!active) return;
+      setCachedIconUrls((prev) => {
+        let changed = false;
+        const next = {...prev};
+        for (const [originalUrl, resolvedUrl] of Object.entries(updates)) {
+          if (next[originalUrl] !== resolvedUrl) {
+            next[originalUrl] = resolvedUrl;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const loadAccountData = useCallback(async (token: string) => {
     const epoch = sessionEpochRef.current;
     try {
       const summary = await fetchAccountSummary(token);
       if (epoch !== sessionEpochRef.current) return;
       setUser(summary.user);
+      writeCachedUser(summary.user);
       setOrders(summary.orders);
       setNotifications(summary.notifications);
     } catch {
@@ -165,8 +342,12 @@ export default function App() {
       const data = await fetchStoreSections(token);
       if (epoch !== sessionEpochRef.current) return;
       setSections(data.sections);
+      writeCachedSections(data.sections);
     } catch (err) {
       if (epoch !== sessionEpochRef.current) return;
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        return;
+      }
       setSectionsError(
         err instanceof Error ? err.message : 'تعذر جلب الأقسام المتاحة',
       );
@@ -183,6 +364,15 @@ export default function App() {
     if (isAdminRoute) return;
     let active = true;
     const epoch = sessionEpochRef.current;
+    const hadOptimisticUser = Boolean(initialCachedUserRef.current);
+
+    if (hadOptimisticUser) {
+      void Promise.all([
+        loadAccountData(COOKIE_SESSION_TOKEN),
+        loadSections(COOKIE_SESSION_TOKEN),
+      ]);
+    }
+
     fetchCurrentSession()
       .then((res) => {
         if (!active || manualAuthRef.current || epoch !== sessionEpochRef.current) {
@@ -190,14 +380,35 @@ export default function App() {
         }
         setAuthToken(COOKIE_SESSION_TOKEN);
         setUser(res.user);
+        writeCachedUser(res.user);
         setAuthNotice(null);
-        void Promise.all([
-          loadAccountData(COOKIE_SESSION_TOKEN),
-          loadSections(COOKIE_SESSION_TOKEN),
-        ]);
+        if (!hadOptimisticUser) {
+          void Promise.all([
+            loadAccountData(COOKIE_SESSION_TOKEN),
+            loadSections(COOKIE_SESSION_TOKEN),
+          ]);
+        }
       })
-      .catch(() => {
-        // No active server session cookie
+      .catch((err) => {
+        if (!active || manualAuthRef.current || epoch !== sessionEpochRef.current) {
+          return;
+        }
+        if (
+          hadOptimisticUser &&
+          err instanceof ApiError &&
+          (err.status === 401 || err.status === 403)
+        ) {
+          sessionEpochRef.current += 1;
+          writeCachedUser(null);
+          writeCachedSections([]);
+          setAuthToken(null);
+          setUser(null);
+          setOrders([]);
+          setNotifications([]);
+          setSections([]);
+          setSectionsLoading(false);
+          setSectionsError(null);
+        }
       });
     return () => {
       active = false;
@@ -220,6 +431,7 @@ export default function App() {
     sessionEpochRef.current += 1;
     setAuthToken(token);
     setUser(loggedInUser);
+    writeCachedUser(loggedInUser);
     setAuthNotice(null);
     setActiveTab('home');
     await Promise.all([loadAccountData(token), loadSections(token)]);
@@ -230,6 +442,8 @@ export default function App() {
     setLoggingOut(true);
     manualAuthRef.current = true;
     sessionEpochRef.current += 1;
+    writeCachedUser(null);
+    writeCachedSections([]);
     try {
       await logoutAccount(authToken).catch(() => {});
     } finally {
@@ -406,7 +620,7 @@ export default function App() {
                     <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
                       الأقسام المتاحة
                     </h1>
-                    {!sectionsLoading && !sectionsError && (
+                    {!(sectionsLoading && sections.length === 0) && !sectionsError && (
                       <span className="text-xs font-medium text-[#655942] dark:text-[#a89f8d] tabular-nums whitespace-nowrap">
                         {sections.length.toLocaleString('en-US')} قسم
                       </span>
@@ -414,17 +628,21 @@ export default function App() {
                   </div>
                 </div>
 
-                {sectionsLoading ? (
-                  <div className="pt-6 grid grid-cols-3 gap-3 sm:gap-5 lg:gap-7">
-                    {[0, 1, 2].map((skeleton) => (
-                      <div key={skeleton} className="flex flex-col gap-2.5 animate-pulse">
-                        <div className="aspect-square w-full rounded-xl bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
-                        <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
-                        <div className="h-3 w-1/2 rounded bg-[#efe7d4]/50 dark:bg-[#1b1813]/70" />
+                {sectionsLoading && sections.length === 0 ? (
+                  <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
+                    {[0, 1, 2, 3, 4, 5].map((skeleton) => (
+                      <div key={skeleton} className="flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15">
+                        <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#efe7d4]/70 dark:bg-[#1b1813]">
+                          <div className="nexin-shimmer-sweep absolute inset-0 bg-gradient-to-r from-transparent via-[#fffaf0]/75 dark:via-[#d4af37]/15 to-transparent" />
+                        </div>
+                        <div className="pt-2.5 sm:pt-3 flex flex-col gap-1.5">
+                          <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/75 dark:bg-[#1b1813] animate-pulse" />
+                          <div className="h-3 w-1/2 rounded bg-[#efe7d4]/55 dark:bg-[#1b1813]/70 animate-pulse" />
+                        </div>
                       </div>
                     ))}
                   </div>
-                ) : sectionsError ? (
+                ) : sectionsError && sections.length === 0 ? (
                   <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-4">
                     <div
                       role="alert"
@@ -453,27 +671,28 @@ export default function App() {
                   <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
                     {sections.map((section, index) => {
                       const title = section.title || section.name;
-                      const imageUrl = getSectionImage(section, index);
+                      const originalImageUrl = getSectionImage(section, index);
+                      const imageUrl =
+                        cachedIconUrls[originalImageUrl] ?? originalImageUrl;
                       const imageFailed = Boolean(failedImages[section.id]);
 
                       return (
                         <article
                           key={section.id || `${title}-${index}`}
-                          className="group flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15 min-w-0"
+                          className="nexin-card-enter group flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15 min-w-0"
                         >
-                          <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#090806]">
+                          <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#f4eedf] dark:bg-[#171410]">
                             {!imageFailed ? (
-                              <img
-                                src={imageUrl}
+                              <SectionIconImage
+                                originalUrl={originalImageUrl}
+                                cachedUrl={imageUrl}
                                 alt={title}
-                                referrerPolicy="no-referrer"
-                                onError={() =>
+                                onAllFailed={() =>
                                   setFailedImages((prev) => ({
                                     ...prev,
                                     [section.id]: true,
                                   }))
                                 }
-                                className="w-full h-full object-cover scale-[1.01] transition-transform duration-300 group-hover:scale-[1.04]"
                               />
                             ) : (
                               <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37] p-2 text-center">
