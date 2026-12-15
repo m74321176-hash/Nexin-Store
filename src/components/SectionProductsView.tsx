@@ -1,4 +1,4 @@
-import {FormEvent, useCallback, useEffect, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Minus,
   Package,
+  PauseCircle,
   Plus,
   RefreshCw,
   Send,
@@ -31,7 +32,7 @@ import type {
   StoreSection,
 } from '../types';
 
-const PRODUCTS_CACHE_PREFIX = 'nexin-section-products-v1:';
+const PRODUCTS_CACHE_PREFIX = 'nexin-section-products-v2:';
 const memorySectionProducts = new Map<string, ProductGroup[]>();
 
 export function clearCachedSectionProducts(): void {
@@ -41,7 +42,11 @@ export function clearCachedSectionProducts(): void {
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
-      if (key && key.startsWith(PRODUCTS_CACHE_PREFIX)) {
+      if (
+        key &&
+        (key.startsWith(PRODUCTS_CACHE_PREFIX) ||
+          key.startsWith('nexin-section-products-v1:'))
+      ) {
         keysToRemove.push(key);
       }
     }
@@ -92,26 +97,45 @@ function ProductSquareImage({
   cachedUrl,
   alt,
   fallbackTitle,
+  isStopped = false,
 }: {
   imageUrl: string;
   cachedUrl: string;
   alt: string;
   fallbackTitle: string;
+  isStopped?: boolean;
 }) {
-  const [activeSrc, setActiveSrc] = useState(() => cachedUrl || imageUrl);
+  const initialSrc = cachedUrl || imageUrl;
+  const lastImageUrlRef = useRef(imageUrl);
+  const [activeSrc, setActiveSrc] = useState(initialSrc);
   const [loaded, setLoaded] = useState(() =>
-    Boolean(activeSrc && isSectionIconDecoded(activeSrc)),
+    Boolean(initialSrc && isSectionIconDecoded(initialSrc)),
   );
   const [failed, setFailed] = useState(!imageUrl);
 
   useEffect(() => {
+    const next = cachedUrl || imageUrl;
+    if (lastImageUrlRef.current !== imageUrl) {
+      lastImageUrlRef.current = imageUrl;
+      if (!imageUrl) {
+        setActiveSrc('');
+        setLoaded(false);
+        setFailed(true);
+        return;
+      }
+      setFailed(false);
+      setActiveSrc(next);
+      setLoaded(Boolean(next && isSectionIconDecoded(next)));
+      return;
+    }
+
     if (!imageUrl) {
       setFailed(true);
       return;
     }
-    setFailed(false);
-    const next = cachedUrl || imageUrl;
-    if (next !== activeSrc && (!loaded || isSectionIconDecoded(next))) {
+
+    if (next && next !== activeSrc && (!loaded || isSectionIconDecoded(next))) {
+      setFailed(false);
       setActiveSrc(next);
       setLoaded(isSectionIconDecoded(next));
     }
@@ -119,7 +143,11 @@ function ProductSquareImage({
 
   if (failed || !activeSrc) {
     return (
-      <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37] p-2 text-center">
+      <div
+        className={`w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37] p-2 text-center ${
+          isStopped ? 'opacity-65 grayscale-[35%]' : ''
+        }`}
+      >
         <Package className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true" />
         <span className="text-[11px] sm:text-xs font-medium line-clamp-2">
           {fallbackTitle}
@@ -146,6 +174,7 @@ function ProductSquareImage({
         referrerPolicy="no-referrer"
         onLoad={() => {
           markSectionIconDecoded(activeSrc);
+          setFailed(false);
           setLoaded(true);
         }}
         onError={() => {
@@ -158,8 +187,8 @@ function ProductSquareImage({
           setFailed(true);
         }}
         className={`w-full h-full object-cover scale-[1.01] transition-[opacity,transform] duration-300 ease-out group-hover:scale-[1.04] ${
-          loaded ? 'opacity-100' : 'opacity-0'
-        }`}
+          isStopped ? 'grayscale-[40%]' : ''
+        } ${loaded ? (isStopped ? 'opacity-65' : 'opacity-100') : 'opacity-0'}`}
       />
     </>
   );
@@ -471,11 +500,10 @@ export function SectionProductsView({
                   {selectedPackage.available ? (
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   ) : (
-                    <XCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <PauseCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   )}
                   <span>
-                    {selectedPackage.availabilityLabel ||
-                      (selectedPackage.available ? 'متوفر' : 'غير متوفر')}
+                    {selectedPackage.available ? 'متوفر' : 'متوقف حالياً'}
                   </span>
                 </span>
               </div>
@@ -757,9 +785,13 @@ export function SectionProductsView({
               </div>
 
               {!selectedPackage.available ? (
-                <p className="text-xs font-medium text-red-700 dark:text-red-400">
-                  هذه الباقة غير متوفرة للشحن حالياً.
-                </p>
+                <div
+                  role="status"
+                  className="flex items-center gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs font-semibold text-red-700 dark:text-red-300"
+                >
+                  <PauseCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>هذا المنتج متوقف حالياً ولا يمكن إرسال طلب له الآن.</span>
+                </div>
               ) : !hasEnoughBalance ? (
                 <div className="flex flex-col gap-2.5">
                   <p className="text-xs font-medium text-red-700 dark:text-red-400">
@@ -857,9 +889,18 @@ export function SectionProductsView({
                   اختر الباقة لعرض التفاصيل وإرسال الطلب
                 </h2>
                 <span className="text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums">
-                  متوفر{' '}
-                  {selectedProduct.availablePackagesCount.toLocaleString('en-US')}{' '}
-                  من {selectedProduct.packagesCount.toLocaleString('en-US')}
+                  {selectedProduct.availablePackagesCount > 0 ? (
+                    <>
+                      متوفر{' '}
+                      {selectedProduct.availablePackagesCount.toLocaleString('en-US')}{' '}
+                      من {selectedProduct.packagesCount.toLocaleString('en-US')}
+                    </>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 font-semibold text-red-700 dark:text-red-400">
+                      <PauseCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>متوقف حالياً</span>
+                    </span>
+                  )}
                 </span>
               </div>
 
@@ -903,14 +944,13 @@ export function SectionProductsView({
                                   aria-hidden="true"
                                 />
                               ) : (
-                                <XCircle
+                                <PauseCircle
                                   className="w-3.5 h-3.5 shrink-0"
                                   aria-hidden="true"
                                 />
                               )}
                               <span>
-                                {pkg.availabilityLabel ||
-                                  (pkg.available ? 'متوفر' : 'غير متوفر')}
+                                {pkg.available ? 'متوفر' : 'متوقف حالياً'}
                               </span>
                             </span>
                             {hasQtyRange && (
@@ -1040,6 +1080,7 @@ export function SectionProductsView({
               const resolvedImageUrl =
                 (product.imageUrl && cachedImages[product.imageUrl]) ||
                 product.imageUrl;
+              const isProductStopped = product.availablePackagesCount === 0;
 
               return (
                 <button
@@ -1061,7 +1102,14 @@ export function SectionProductsView({
                       cachedUrl={resolvedImageUrl}
                       alt={product.name}
                       fallbackTitle={product.name}
+                      isStopped={isProductStopped}
                     />
+                    {isProductStopped && (
+                      <span className="absolute top-2 right-2 z-10 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600/95 text-white text-[10px] sm:text-[11px] font-semibold shadow-xs">
+                        <PauseCircle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span>متوقف حالياً</span>
+                      </span>
+                    )}
                   </div>
 
                   <div className="pt-2.5 sm:pt-3 flex flex-col gap-1 min-w-0 w-full">
@@ -1069,16 +1117,23 @@ export function SectionProductsView({
                       {product.name}
                     </h2>
                     <p className="text-[11px] sm:text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums truncate">
-                      {product.availablePackagesCount > 0 ? (
-                        <>
-                          الباقات:{' '}
-                          <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                            {product.packagesCount.toLocaleString('en-US')}
-                          </strong>
-                        </>
+                      {!isProductStopped ? (
+                        <span className="inline-flex items-center gap-1">
+                          <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                            متوفر
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            الباقات:{' '}
+                            <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                              {product.packagesCount.toLocaleString('en-US')}
+                            </strong>
+                          </span>
+                        </span>
                       ) : (
-                        <span className="text-red-700 dark:text-red-400">
-                          غير متوفر
+                        <span className="inline-flex items-center gap-1 font-semibold text-red-700 dark:text-red-400">
+                          <PauseCircle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span>متوقف حالياً</span>
                         </span>
                       )}
                     </p>

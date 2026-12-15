@@ -1223,6 +1223,81 @@ async function startServer() {
     }
   });
 
+  app.get('/api/product-icon', async (req, res) => {
+    try {
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 1000) {
+        res.status(400).end();
+        return;
+      }
+
+      const {baseUrl, apiKey} = getScConfig();
+      if (!baseUrl) {
+        res.status(404).end();
+        return;
+      }
+
+      let baseOrigin = '';
+      let parsed: URL;
+      try {
+        baseOrigin = new URL(baseUrl).origin;
+        parsed = new URL(rawUrl);
+      } catch {
+        res.status(400).end();
+        return;
+      }
+
+      if (
+        (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+        parsed.origin !== baseOrigin
+      ) {
+        res.status(403).end();
+        return;
+      }
+
+      const headers: Record<string, string> = {
+        Accept: 'image/avif,image/webp,image/png,image/jpeg,image/*,*/*',
+      };
+      if (apiKey) {
+        headers['X-Api-Key'] = apiKey;
+      }
+
+      const upstreamRes = await fetch(parsed.toString(), {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(12_000),
+      });
+
+      if (!upstreamRes.ok) {
+        res.status(upstreamRes.status === 404 ? 404 : 502).end();
+        return;
+      }
+
+      const contentType = (upstreamRes.headers.get('content-type') || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!contentType.startsWith('image/')) {
+        res.status(404).end();
+        return;
+      }
+
+      const arrayBuffer = await upstreamRes.arrayBuffer();
+      const buf = Buffer.from(arrayBuffer);
+      if (buf.length === 0 || buf.length > 10 * 1024 * 1024) {
+        res.status(404).end();
+        return;
+      }
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch {
+      res.status(502).end();
+    }
+  });
+
   app.get(
     '/api/sections/:sectionId/products',
     requireAuth,
@@ -1313,14 +1388,40 @@ async function startServer() {
           }
         })();
 
-        function resolveProductImageUrl(raw: unknown): string {
-          if (typeof raw !== 'string') return '';
-          const trimmed = raw.trim();
-          if (!trimmed) return '';
-          if (trimmed.startsWith('/') && baseOrigin) {
-            return sanitizeHttpUrl(`${baseOrigin}${trimmed}`);
+        function resolveProductImageUrl(
+          raw: unknown,
+          fallbackSectionId: string,
+          fallbackGameId: number | null,
+        ): string {
+          let resolved = '';
+          if (typeof raw === 'string') {
+            const trimmed = raw.trim();
+            if (trimmed) {
+              if (trimmed.startsWith('/') && baseOrigin) {
+                resolved = sanitizeHttpUrl(`${baseOrigin}${trimmed}`);
+              } else {
+                resolved = sanitizeHttpUrl(trimmed);
+              }
+            }
           }
-          return sanitizeHttpUrl(trimmed);
+
+          if (!resolved && fallbackGameId !== null && baseOrigin) {
+            resolved = sanitizeHttpUrl(
+              `${baseOrigin}/api/icons/${encodeURIComponent(fallbackSectionId)}/${fallbackGameId}`,
+            );
+          }
+
+          if (!resolved) return '';
+
+          try {
+            const parsed = new URL(resolved);
+            if (baseOrigin && parsed.origin === baseOrigin) {
+              return `/api/product-icon?url=${encodeURIComponent(resolved)}`;
+            }
+          } catch {
+            // Keep sanitized URL if parsing fails
+          }
+          return resolved;
         }
 
         const rawSection =
@@ -1348,6 +1449,18 @@ async function startServer() {
           groupsCount: Number(rawSection.groupsCount ?? 0),
         };
 
+        const stoppedStatuses = new Set([
+          'unavailable',
+          'stopped',
+          'paused',
+          'disabled',
+          'inactive',
+          'offline',
+          'off',
+          'false',
+          '0',
+        ]);
+
         const normalizedProducts = payload.products
           .filter(
             (item): item is Record<string, unknown> =>
@@ -1363,17 +1476,38 @@ async function startServer() {
                 ? Number(rawGameId)
                 : null;
 
+            const rawIsActive = item.is_active ?? item.isActive;
+            const hasIsActive =
+              rawIsActive !== undefined &&
+              rawIsActive !== null &&
+              rawIsActive !== '';
             const isActiveVal = Number(
-              item.is_active ?? item.isActive ?? (item.available ? 1 : 0),
+              hasIsActive ? rawIsActive : item.available ? 1 : 0,
             );
             const availabilityRaw =
               typeof item.availability === 'string'
                 ? item.availability.trim().toLowerCase()
                 : '';
+            const statusRaw =
+              typeof item.status === 'string'
+                ? item.status.trim().toLowerCase()
+                : '';
+
+            const explicitlyStopped =
+              (hasIsActive && isActiveVal === 0) ||
+              stoppedStatuses.has(availabilityRaw) ||
+              stoppedStatuses.has(statusRaw) ||
+              item.available === false ||
+              item.stopped === true ||
+              item.isStopped === true ||
+              item.is_stopped === true ||
+              item.paused === true;
+
             const isAvailable =
-              typeof item.available === 'boolean'
+              !explicitlyStopped &&
+              (typeof item.available === 'boolean'
                 ? item.available
-                : availabilityRaw === 'available' && isActiveVal === 1;
+                : availabilityRaw === 'available' || isActiveVal === 1);
 
             const rawDynamicFields = Array.isArray(item.dynamicFields)
               ? item.dynamicFields
@@ -1412,10 +1546,12 @@ async function startServer() {
               Math.trunc(Number(item.maxQty ?? item.max_qty ?? parsedMinQty) || parsedMinQty),
             );
 
+            const itemSectionId = String(item.sectionId ?? normalizedSection.id);
+
             return {
               id: Number(item.id ?? 0),
               gameId: parsedGameId,
-              sectionId: String(item.sectionId ?? normalizedSection.id),
+              sectionId: itemSectionId,
               sectionName: String(
                 item.sectionName ?? normalizedSection.name,
               ),
@@ -1423,18 +1559,24 @@ async function startServer() {
               name: productName,
               price: roundSypAmount(Number(item.price ?? 0), 10),
               available: isAvailable,
-              availability:
-                availabilityRaw || (isAvailable ? 'available' : 'unavailable'),
-              availabilityLabel: String(
-                item.availabilityLabel ??
-                  (isAvailable ? 'متوفر' : 'غير متوفر'),
-              ),
+              availability: isAvailable ? 'available' : 'unavailable',
+              availabilityLabel: isAvailable ? 'متوفر' : 'متوقف حالياً',
               isActive: Number.isFinite(isActiveVal) ? isActiveVal : 0,
               isAmount: Boolean(item.isAmount ?? item.is_amount ?? false),
               minQty: parsedMinQty,
               maxQty: parsedMaxQty,
               imageUrl: resolveProductImageUrl(
-                item.image_url ?? item.imageUrl ?? item.icon,
+                item.image_url ??
+                  item.imageUrl ??
+                  item.icon ??
+                  item.icon_url ??
+                  item.image ??
+                  item.gameImage ??
+                  item.game_image ??
+                  item.thumbnail ??
+                  item.logo,
+                itemSectionId,
+                parsedGameId,
               ),
               chargingMethod: String(
                 item.chargingMethod ?? item.charging_method ?? '',

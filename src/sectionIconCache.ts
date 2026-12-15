@@ -157,52 +157,6 @@ async function deleteFromIdb(absUrl: string): Promise<void> {
   });
 }
 
-async function pruneStaleCacheEntries(validAbsUrls: Set<string>): Promise<void> {
-  const cache = await openCacheStorage();
-  if (cache) {
-    try {
-      const keys = await cache.keys();
-      await Promise.all(
-        keys
-          .filter((req) => !validAbsUrls.has(req.url))
-          .map((req) => cache.delete(req)),
-      );
-    } catch {
-      // Ignore cleanup errors
-    }
-  }
-
-  const db = await openIconIdb();
-  if (db) {
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
-        const store = tx.objectStore(IDB_STORE_NAME);
-        const keysReq = store.getAllKeys();
-        keysReq.onsuccess = () => {
-          const keys = keysReq.result;
-          for (const key of keys) {
-            if (typeof key === 'string' && !validAbsUrls.has(key)) {
-              store.delete(key);
-            }
-          }
-        };
-        tx.oncomplete = () => {
-          db.close();
-          resolve();
-        };
-        tx.onerror = () => {
-          db.close();
-          resolve();
-        };
-      } catch {
-        db.close();
-        resolve();
-      }
-    });
-  }
-}
-
 async function loadAndCacheIcon(assetUrl: string): Promise<string> {
   const cachedInMemory = memoryObjectUrls.get(assetUrl);
   if (cachedInMemory) {
@@ -338,11 +292,6 @@ export async function preloadSectionIcons(
   );
 
   flushBatch();
-
-  if (typeof window !== 'undefined' && uniqueUrls.length > 0) {
-    const validAbsUrls = new Set(uniqueUrls.map(toAbsoluteUrl));
-    void pruneStaleCacheEntries(validAbsUrls);
-  }
 
   return result;
 }
