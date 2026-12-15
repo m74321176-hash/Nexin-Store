@@ -1,21 +1,30 @@
 import type {
   AccountSummaryResponse,
+  AdminBroadcastAudience,
+  AdminBroadcastHistoryResponse,
+  AdminBroadcastItem,
   AdminDepositsResponse,
+  AdminMaintenanceResponse,
   AdminMerchantAccountResponse,
   AdminNewsTickerResponse,
   AdminOrdersResponse,
   AdminProfitMarginResponse,
   AdminStatusResponse,
+  AdminSupportConversationDetail,
+  AdminSupportConversationSummary,
   AdminSyncStatusResponse,
   AdminUsersResponse,
   AdminVerifyDepositResponse,
   CreateOrderResponse,
   DepositItem,
+  MaintenanceSettings,
   NewsTickerSettings,
   PaymentMethodsResponse,
   ProfitMarginSettings,
   SectionProductsResponse,
   SectionsResponse,
+  SupportConversation,
+  SupportMessage,
   SyncOrdersResponse,
   UserProfile,
 } from './types';
@@ -52,6 +61,15 @@ export function clearClientAuthTokens(): void {
   inMemoryRefreshToken = null;
 }
 
+export function getClientAuthAccessToken(): string | null {
+  return inMemoryAccessToken;
+}
+
+export function getSupportWebSocketUrl(): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}/ws/support`;
+}
+
 function shouldAttemptTokenRefresh(url: string, errorMessage?: string): boolean {
   if (
     url.startsWith('/api/auth/login') ||
@@ -63,7 +81,8 @@ function shouldAttemptTokenRefresh(url: string, errorMessage?: string): boolean 
     url.startsWith('/api/admin/login') ||
     url.startsWith('/api/admin/claim') ||
     url.startsWith('/api/admin/logout') ||
-    url === '/api/news'
+    url === '/api/news' ||
+    url === '/api/maintenance'
   ) {
     return false;
   }
@@ -124,11 +143,13 @@ export function refreshAuthSession(): Promise<boolean> {
 
 export class ApiError extends Error {
   status: number;
+  maintenance?: boolean;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, maintenance?: boolean) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.maintenance = maintenance;
   }
 }
 
@@ -163,6 +184,8 @@ async function requestJson<T>(
 
   const data = (await response.json().catch(() => ({}))) as {
     error?: string;
+    maintenance?: boolean;
+    maintenanceMessage?: string;
   } & T;
 
   if (
@@ -181,10 +204,22 @@ async function requestJson<T>(
     }
   }
 
+  if (response.status === 503 && data.maintenance && typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('nexin:maintenance', {
+        detail: {
+          enabled: true,
+          message: data.maintenanceMessage || data.error || '',
+        },
+      }),
+    );
+  }
+
   if (!response.ok) {
     throw new ApiError(
       data.error || 'تعذر إتمام الطلب، يرجى المحاولة لاحقاً',
       response.status,
+      Boolean(data.maintenance),
     );
   }
 
@@ -320,7 +355,17 @@ export function fetchStoreSections(token: string) {
 }
 
 export function fetchPublicNews() {
-  return requestJson<{settings: NewsTickerSettings}>('/api/news', {
+  return requestJson<{settings: NewsTickerSettings}>(
+    '/api/news',
+    {
+      method: 'GET',
+    },
+    inMemoryAccessToken,
+  );
+}
+
+export function fetchPublicMaintenance() {
+  return requestJson<{settings: MaintenanceSettings}>('/api/maintenance', {
     method: 'GET',
   });
 }
@@ -623,6 +668,74 @@ export function updateAdminNews(
   );
 }
 
+export function fetchAdminMaintenance(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminMaintenanceResponse>(
+    '/api/admin/maintenance',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function updateAdminMaintenance(
+  payload: Pick<MaintenanceSettings, 'enabled' | 'message'>,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminMaintenanceResponse>(
+    '/api/admin/maintenance',
+    {
+      method: 'PUT',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminBroadcasts(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminBroadcastHistoryResponse>(
+    '/api/admin/broadcasts',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function sendAdminBroadcast(
+  payload: {
+    title: string;
+    body: string;
+    audience: AdminBroadcastAudience;
+  },
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{
+    item: AdminBroadcastItem;
+    history: AdminBroadcastItem[];
+    message: string;
+  }>(
+    '/api/admin/broadcasts',
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
 export function adjustAdminUserBalance(
   userId: number,
   payload: {operation: 'add' | 'deduct'; amount: number; note?: string},
@@ -756,3 +869,140 @@ export function deleteAdminUser(
     authToken,
   );
 }
+
+export function fetchSupportConversation(token: string) {
+  return requestJson<{conversation: SupportConversation | null}>(
+    '/api/support/conversation',
+    {method: 'GET'},
+    token,
+  );
+}
+
+export function ackEndedSupportConversation(
+  token: string,
+  conversationId: number,
+) {
+  return requestJson<{ok: boolean}>(
+    `/api/support/conversation/${conversationId}/ack-ended`,
+    {method: 'POST'},
+    token,
+  );
+}
+
+export function sendSupportMessage(token: string, body: string) {
+  return requestJson<{
+    conversation: SupportConversation;
+    message: SupportMessage;
+  }>(
+    '/api/support/messages',
+    {
+      method: 'POST',
+      body: JSON.stringify({body}),
+    },
+    token,
+  );
+}
+
+export function deleteEndedSupportConversation(
+  token: string,
+  conversationId: number,
+) {
+  return requestJson<{ok: boolean; deleted: boolean}>(
+    `/api/support/conversation/${conversationId}`,
+    {method: 'DELETE'},
+    token,
+  );
+}
+
+export function cleanupEndedSupportConversationKeepalive(
+  conversationId: number,
+  token?: string | null,
+): void {
+  if (!Number.isSafeInteger(conversationId) || conversationId <= 0) return;
+  try {
+    const headers = new Headers();
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+    const effectiveToken =
+      inMemoryAccessToken ||
+      (token && token !== COOKIE_SESSION_TOKEN ? token : null);
+    if (effectiveToken) {
+      headers.set('Authorization', `Bearer ${effectiveToken}`);
+    }
+    void fetch(`/api/support/conversation/${conversationId}/cleanup-ended`, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // Ignore teardown errors when leaving page
+  }
+}
+
+export function fetchAdminSupportConversations(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{conversations: AdminSupportConversationSummary[]}>(
+    '/api/admin/support/conversations',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminSupportConversation(
+  conversationId: number,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{conversation: AdminSupportConversationDetail}>(
+    `/api/admin/support/conversations/${conversationId}`,
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function sendAdminSupportMessage(
+  conversationId: number,
+  body: string,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{
+    message: SupportMessage;
+    summary: AdminSupportConversationSummary;
+  }>(
+    `/api/admin/support/conversations/${conversationId}/messages`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({body}),
+    },
+    authToken,
+  );
+}
+
+export function endAdminSupportConversation(
+  conversationId: number,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{
+    ok: boolean;
+    summary: AdminSupportConversationSummary;
+  }>(
+    `/api/admin/support/conversations/${conversationId}/end`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+

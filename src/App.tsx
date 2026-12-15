@@ -13,6 +13,7 @@ import {
   Home,
   Layers,
   LogOut,
+  MessageSquare,
   Moon,
   Plus,
   ShieldCheck,
@@ -27,6 +28,7 @@ import {
   clearClientAuthTokens,
   fetchAccountSummary,
   fetchCurrentSession,
+  fetchPublicMaintenance,
   fetchPublicNews,
   fetchStoreSections,
   logoutAccount,
@@ -38,12 +40,14 @@ import {AuthView} from './components/AuthView';
 import {DeleteAccountModal} from './components/DeleteAccountModal';
 import {DepositHistoryView} from './components/DepositHistoryView';
 import {DepositView} from './components/DepositView';
+import {MaintenanceScreen} from './components/MaintenanceScreen';
 import {NewsTickerBar} from './components/NewsTickerBar';
 import {OrdersView} from './components/OrdersView';
 import {
   clearCachedSectionProducts,
   SectionProductsView,
 } from './components/SectionProductsView';
+import {SupportChatView} from './components/SupportChatView';
 import {formatSypAmount} from './format';
 import iconApps from './assets/images/icon_section_apps_1797357094315.jpg';
 import iconCards from './assets/images/icon_section_cards_1797357092520.jpg';
@@ -61,6 +65,7 @@ import {
 import type {
   AuthMode,
   BottomTab,
+  MaintenanceSettings,
   NewsTickerSettings,
   NotificationItem,
   OrderItem,
@@ -401,6 +406,12 @@ export default function App() {
   const [newsSettings, setNewsSettings] = useState<NewsTickerSettings>(() =>
     readCachedNews(),
   );
+  const [maintenance, setMaintenance] = useState<MaintenanceSettings>({
+    enabled: false,
+    message:
+      'الموقع قيد الصيانة حالياً لتطوير وتحسين الخدمات، يرجى المحاولة بعد قليل.',
+    updatedAt: null,
+  });
 
   const sessionEpochRef = useRef(0);
 
@@ -418,22 +429,50 @@ export default function App() {
     window.localStorage.setItem('nexin-theme', theme);
   }, [theme]);
 
-  useEffect(() => {
-    if (isAdminRoute) return;
-    let active = true;
+  const refreshPublicState = useCallback(() => {
+    fetchPublicMaintenance()
+      .then((res) => {
+        setMaintenance(res.settings);
+      })
+      .catch(() => {});
+
     fetchPublicNews()
       .then((res) => {
-        if (!active) return;
         setNewsSettings(res.settings);
         writeCachedNews(res.settings);
       })
       .catch(() => {
         // Keep cached/default news settings if fetch temporarily fails
       });
-    return () => {
-      active = false;
+  }, []);
+
+  useEffect(() => {
+    if (isAdminRoute) return;
+    refreshPublicState();
+
+    const handleMaintenanceEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{enabled?: boolean; message?: string}>)
+        .detail;
+      if (detail?.enabled) {
+        setMaintenance((prev) => ({
+          ...prev,
+          enabled: true,
+          message: detail.message?.trim() || prev.message,
+        }));
+      }
     };
-  }, [isAdminRoute]);
+
+    const handleFocus = () => {
+      refreshPublicState();
+    };
+
+    window.addEventListener('nexin:maintenance', handleMaintenanceEvent);
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('nexin:maintenance', handleMaintenanceEvent);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [isAdminRoute, refreshPublicState]);
 
   useEffect(() => {
     let active = true;
@@ -512,7 +551,10 @@ export default function App() {
       writeCachedSections(data.sections);
     } catch (err) {
       if (epoch !== sessionEpochRef.current) return;
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+      if (
+        err instanceof ApiError &&
+        (err.status === 401 || err.status === 403 || err.maintenance)
+      ) {
         return;
       }
       setSectionsError(
@@ -661,13 +703,34 @@ export default function App() {
         theme={theme}
         authToken={authToken}
         onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
+        onAdminUserAuthenticated={(token, loggedInUser) => {
+          void handleAuthSuccess(token, loggedInUser);
+        }}
+        onMaintenanceChanged={(nextSettings) => setMaintenance(nextSettings)}
         onExitAdmin={() => {
           window.history.pushState(null, '', '/');
           setIsAdminRoute(false);
+          refreshPublicState();
         }}
       />
     );
   }
+
+  if (maintenance.enabled && !user?.isAdmin) {
+    return (
+      <MaintenanceScreen
+        theme={theme}
+        message={maintenance.message}
+        onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
+        onOpenAdmin={() => {
+          window.history.pushState(null, '', '/admin');
+          setIsAdminRoute(true);
+        }}
+      />
+    );
+  }
+
+  const hasUnreadNotifications = notifications.some((item) => !item.isRead);
 
   return (
     <div
@@ -767,6 +830,29 @@ export default function App() {
           speedPxPerSec={newsSettings.speedPxPerSec}
           items={newsSettings.items}
         />
+
+        {maintenance.enabled && user?.isAdmin && (
+          <div
+            dir="rtl"
+            className="w-full border-t border-red-300/70 dark:border-red-500/30 bg-red-50/95 dark:bg-red-950/50 text-red-800 dark:text-red-200"
+          >
+            <div className="mx-auto max-w-[1280px] px-4 sm:px-10 py-1.5 flex items-center justify-between gap-3 text-[11px] sm:text-xs font-medium">
+              <span>
+                وضع الصيانة مفعّل حالياً — الموقع مغلق للزوار ومتاح لحساب الإدارة فقط
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  window.history.pushState(null, '', '/admin');
+                  setIsAdminRoute(true);
+                }}
+                className="underline font-semibold hover:opacity-80 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                لوحة التحكم
+              </button>
+            </div>
+          </div>
+        )}
       </header>
 
       <main className="relative flex-1 flex flex-col w-full overflow-hidden">
@@ -1019,6 +1105,26 @@ export default function App() {
                     />
                   </button>
 
+                  {authToken && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('support-chat')}
+                      className="w-full h-12 px-4 inline-flex items-center justify-between gap-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#13110e] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                    >
+                      <span className="inline-flex items-center gap-2.5">
+                        <MessageSquare
+                          className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                          aria-hidden="true"
+                        />
+                        <span>دردشة مباشرة مع الدعم</span>
+                      </span>
+                      <ArrowLeft
+                        className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  )}
+
                   {user.isAdmin && (
                     <button
                       type="button"
@@ -1138,6 +1244,23 @@ export default function App() {
             />
           ))}
 
+        {activeTab === 'support-chat' &&
+          (user && authToken ? (
+            <SupportChatView
+              authToken={authToken}
+              user={user}
+              onBack={() => setActiveTab('account')}
+              onAuthExpired={(msg) => clearClientSessionState(msg)}
+            />
+          ) : (
+            <AuthView
+              mode={authMode}
+              onModeChange={setAuthMode}
+              onAuthSuccess={handleAuthSuccess}
+              notice="سجّل الدخول للتواصل مع الدعم المباشر"
+            />
+          ))}
+
         {activeTab === 'notifications' &&
           (user ? (
             <section
@@ -1202,7 +1325,8 @@ export default function App() {
             {BOTTOM_NAV_ITEMS.map(({id, label, icon: Icon}) => {
               const isActive =
                 activeTab === id ||
-                (activeTab === 'deposit-history' && id === depositHistoryReturnTab);
+                (activeTab === 'deposit-history' && id === depositHistoryReturnTab) ||
+                (activeTab === 'support-chat' && id === 'account');
               const isCenterHome = id === 'home';
 
               if (isCenterHome) {
@@ -1263,11 +1387,19 @@ export default function App() {
                         : 'opacity-0'
                     }`}
                   />
-                  <Icon
-                    className="w-5 h-5 shrink-0"
-                    strokeWidth={isActive ? 2.2 : 1.8}
-                    aria-hidden="true"
-                  />
+                  <span className="relative inline-flex">
+                    <Icon
+                      className="w-5 h-5 shrink-0"
+                      strokeWidth={isActive ? 2.2 : 1.8}
+                      aria-hidden="true"
+                    />
+                    {id === 'notifications' && hasUnreadNotifications && (
+                      <span
+                        aria-label="توجد إشعارات غير مقروءة"
+                        className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-[#9a6f1a] dark:bg-[#d4af37] ring-2 ring-white dark:ring-[#0f0e0c]"
+                      />
+                    )}
+                  </span>
                   <span
                     className={`text-[11px] leading-none whitespace-nowrap ${
                       isActive ? 'font-semibold' : 'font-medium'

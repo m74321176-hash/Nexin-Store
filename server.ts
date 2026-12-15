@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
+import http from 'http';
 import path from 'path';
 import type {NextFunction, Request, Response} from 'express';
 import {
@@ -10,8 +11,15 @@ import {
   withTransaction,
   type SchemaVerificationResult,
 } from './src/server/db.ts';
+import {
+  SupportChatHub,
+  type SupportAuthenticatedUser,
+} from './src/server/supportChat.ts';
 import {applyProfitMargin} from './src/format.ts';
 import type {
+  AdminBroadcastAudience,
+  AdminBroadcastItem,
+  MaintenanceSettings,
   NewsTickerItem,
   NewsTickerSettings,
   ProfitMarginMode,
@@ -267,8 +275,10 @@ function extractBearerToken(req: Request): string | null {
   return token.length > 0 ? token : null;
 }
 
-function extractNamedCookieToken(req: Request, cookieName: string): string | null {
-  const cookieHeader = req.headers.cookie;
+function extractNamedCookieFromHeader(
+  cookieHeader: string | undefined,
+  cookieName: string,
+): string | null {
   if (!cookieHeader) return null;
   const parts = cookieHeader.split(';');
   for (const part of parts) {
@@ -286,6 +296,10 @@ function extractNamedCookieToken(req: Request, cookieName: string): string | nul
     }
   }
   return null;
+}
+
+function extractNamedCookieToken(req: Request, cookieName: string): string | null {
+  return extractNamedCookieFromHeader(req.headers.cookie, cookieName);
 }
 
 function extractCookieToken(req: Request): string | null {
@@ -836,6 +850,67 @@ async function resolveAuthenticatedUserSession(
   };
 }
 
+async function verifyUserAccessToken(
+  rawToken: string,
+): Promise<SupportAuthenticatedUser | null> {
+  const decoded = decryptLoginToken(rawToken, 'access');
+  if (!decoded) return null;
+  const tokenHash = hashToken(decoded.jti);
+  const db = await getDb();
+  const result = await db.query(
+    `
+    SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at,
+           s.expires_at, s.encrypted_token, rt.revoked_at AS refresh_revoked_at, rt.expires_at AS refresh_expires_at
+    FROM sessions s
+    JOIN users u ON u.id = s.user_id
+    LEFT JOIN refresh_tokens rt ON rt.id = s.refresh_token_id
+    WHERE s.token_hash = $1 AND s.user_id = $2 AND s.expires_at > NOW()
+    LIMIT 1
+    `,
+    [tokenHash, decoded.uid],
+  );
+  if (result.rows.length === 0) return null;
+  const row = result.rows[0];
+  if (
+    !row.encrypted_token ||
+    row.refresh_revoked_at !== null ||
+    (row.refresh_expires_at &&
+      new Date(row.refresh_expires_at).getTime() <= Date.now())
+  ) {
+    return null;
+  }
+  if (Boolean(row.is_banned)) {
+    await revokeUserAuthTokens(db, Number(row.id)).catch(() => {});
+    return null;
+  }
+  return mapUserRow(
+    row as {
+      id: number;
+      username: string;
+      email: string;
+      phone?: string | null;
+      balance_syp: string | number;
+      created_at: Date | string;
+    },
+  );
+}
+
+async function verifyAdminPinToken(
+  rawAdminToken: string,
+  user: SupportAuthenticatedUser,
+): Promise<boolean> {
+  if (!isUserAdminEmail(user.email)) return false;
+  const trimmed = rawAdminToken.trim();
+  if (!trimmed) return false;
+  const tokenHash = hashToken(trimmed);
+  const db = await getDb();
+  const result = await db.query(
+    `SELECT token_hash FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
+    [tokenHash],
+  );
+  return result.rows.length > 0;
+}
+
 async function requireAdminUser(
   req: AdminAuthedRequest,
   res: Response,
@@ -1328,7 +1403,18 @@ async function requireAuth(
       return;
     }
 
-    req.user = mapUserRow(row);
+    const mappedUser = mapUserRow(row);
+    const maintenance = await getMaintenanceSettings();
+    if (maintenance.enabled && !isUserAdminEmail(mappedUser.email)) {
+      res.status(503).json({
+        error: maintenance.message,
+        maintenance: true,
+        maintenanceMessage: maintenance.message,
+      });
+      return;
+    }
+
+    req.user = mappedUser;
     req.tokenHash = tokenHash;
     next();
   } catch (err) {
@@ -1355,6 +1441,10 @@ const CATALOG_CACHE_SECTIONS_KEY = 'sections';
 const CATALOG_CACHE_PAYMENT_METHODS_KEY = 'payment-methods';
 const CATALOG_CACHE_SECTION_PRODUCTS_PREFIX = 'section-products:';
 const NEWS_TICKER_SETTING_KEY = 'news_ticker_settings';
+const MAINTENANCE_SETTING_KEY = 'maintenance_settings';
+const BROADCAST_HISTORY_SETTING_KEY = 'admin_broadcast_history';
+const DEFAULT_MAINTENANCE_MESSAGE =
+  'الموقع قيد الصيانة حالياً لتطوير وتحسين الخدمات، يرجى المحاولة بعد قليل.';
 
 const MIN_NEWS_TICKER_SPEED = 15;
 const MAX_NEWS_TICKER_SPEED = 250;
@@ -1380,8 +1470,116 @@ const DEFAULT_NEWS_TICKER_SETTINGS: NewsTickerSettings = {
   updatedAt: null,
 };
 
+const DEFAULT_MAINTENANCE_SETTINGS: MaintenanceSettings = {
+  enabled: false,
+  message: DEFAULT_MAINTENANCE_MESSAGE,
+  updatedAt: null,
+};
+
 let memoryProfitMarginSettings: ProfitMarginSettings | null = null;
 let memoryNewsTickerSettings: NewsTickerSettings | null = null;
+let memoryMaintenanceSettings: MaintenanceSettings | null = null;
+let closeNonAdminSupportSockets: (() => void) | null = null;
+
+function normalizeMaintenanceSettings(raw: unknown): MaintenanceSettings {
+  if (!raw || typeof raw !== 'object') {
+    return {...DEFAULT_MAINTENANCE_SETTINGS};
+  }
+  const obj = raw as Record<string, unknown>;
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : false;
+  const rawMessage =
+    typeof obj.message === 'string'
+      ? obj.message.replace(/\s+/g, ' ').trim().slice(0, 500)
+      : '';
+  return {
+    enabled,
+    message: rawMessage || DEFAULT_MAINTENANCE_MESSAGE,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : null,
+  };
+}
+
+async function getMaintenanceSettings(): Promise<MaintenanceSettings> {
+  if (memoryMaintenanceSettings) {
+    return memoryMaintenanceSettings;
+  }
+  try {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT value, updated_at FROM app_settings WHERE key = $1 LIMIT 1`,
+      [MAINTENANCE_SETTING_KEY],
+    );
+    if (res.rows.length > 0) {
+      const parsed = JSON.parse(String(res.rows[0].value)) as Record<
+        string,
+        unknown
+      >;
+      const normalized = normalizeMaintenanceSettings({
+        ...parsed,
+        updatedAt: res.rows[0].updated_at
+          ? new Date(String(res.rows[0].updated_at)).toISOString()
+          : parsed?.updatedAt ?? null,
+      });
+      memoryMaintenanceSettings = normalized;
+      return normalized;
+    }
+    const fallback = {...DEFAULT_MAINTENANCE_SETTINGS};
+    memoryMaintenanceSettings = fallback;
+    return fallback;
+  } catch (err) {
+    if (!(err instanceof DatabaseNotConfiguredError)) {
+      console.warn('Failed to read maintenance settings from DB:', err);
+    }
+    return {...DEFAULT_MAINTENANCE_SETTINGS};
+  }
+}
+
+function normalizeBroadcastHistory(raw: unknown): AdminBroadcastItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: AdminBroadcastItem[] = [];
+  for (let i = 0; i < raw.length && items.length < 20; i += 1) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    const body = typeof obj.body === 'string' ? obj.body.trim() : '';
+    if (!title || !body) continue;
+    const audience: AdminBroadcastAudience =
+      obj.audience === 'all' ? 'all' : 'active';
+    const recipientsCount = Number(obj.recipientsCount ?? 0);
+    items.push({
+      id:
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim().slice(0, 64)
+          : `bc-${i + 1}`,
+      title: title.slice(0, 140),
+      body: body.slice(0, 1000),
+      audience,
+      recipientsCount:
+        Number.isFinite(recipientsCount) && recipientsCount >= 0
+          ? Math.round(recipientsCount)
+          : 0,
+      createdAt:
+        typeof obj.createdAt === 'string'
+          ? obj.createdAt
+          : new Date().toISOString(),
+    });
+  }
+  return items;
+}
+
+async function getBroadcastHistory(): Promise<AdminBroadcastItem[]> {
+  try {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT value FROM app_settings WHERE key = $1 LIMIT 1`,
+      [BROADCAST_HISTORY_SETTING_KEY],
+    );
+    if (res.rows.length === 0) return [];
+    return normalizeBroadcastHistory(JSON.parse(String(res.rows[0].value)));
+  } catch {
+    return [];
+  }
+}
 
 function cloneDefaultNewsTickerSettings(): NewsTickerSettings {
   return {
@@ -3078,6 +3276,7 @@ function startCatalogSyncScheduler(): void {
       await Promise.all([
         getProfitMarginSettings().catch(() => {}),
         getNewsTickerSettings().catch(() => {}),
+        getMaintenanceSettings().catch(() => {}),
       ]);
 
       // Pre-warm memory caches from PostgreSQL immediately on boot
@@ -3186,8 +3385,32 @@ async function startServer() {
     });
   });
 
-  app.get('/api/news', async (_req, res, next) => {
+  app.get('/api/maintenance', async (_req, res, next) => {
     try {
+      const settings = await getMaintenanceSettings();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({settings});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/news', async (req, res, next) => {
+    try {
+      const maintenance = await getMaintenanceSettings();
+      if (maintenance.enabled) {
+        const resolved = await resolveAuthenticatedUserSession(req, res).catch(
+          () => null,
+        );
+        if (!resolved || !isUserAdminEmail(resolved.user.email)) {
+          res.status(503).json({
+            error: maintenance.message,
+            maintenance: true,
+            maintenanceMessage: maintenance.message,
+          });
+          return;
+        }
+      }
       const settings = await getNewsTickerSettings();
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -3219,6 +3442,16 @@ async function startServer() {
 
   app.get('/api/product-icon', async (req, res) => {
     try {
+      const maintenance = await getMaintenanceSettings();
+      if (maintenance.enabled) {
+        const resolved = await resolveAuthenticatedUserSession(req, res).catch(
+          () => null,
+        );
+        if (!resolved || !isUserAdminEmail(resolved.user.email)) {
+          res.status(503).end();
+          return;
+        }
+      }
       const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
       if (!rawUrl || rawUrl.length > 1000) {
         res.status(400).end();
@@ -5351,6 +5584,194 @@ async function startServer() {
   );
 
   app.get(
+    '/api/admin/maintenance',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const settings = await getMaintenanceSettings();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({settings});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.put(
+    '/api/admin/maintenance',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const body =
+          req.body && typeof req.body === 'object'
+            ? (req.body as Record<string, unknown>)
+            : {};
+
+        if (typeof body.enabled !== 'boolean') {
+          res.status(400).json({error: 'حالة وضع الصيانة غير صالحة.'});
+          return;
+        }
+
+        const rawMessage =
+          typeof body.message === 'string'
+            ? body.message.replace(/\s+/g, ' ').trim()
+            : '';
+
+        if (body.enabled && !rawMessage) {
+          res.status(400).json({
+            error: 'يرجى كتابة رسالة الصيانة التي ستظهر للزوار والمستخدمين.',
+          });
+          return;
+        }
+
+        if (rawMessage.length > 500) {
+          res.status(400).json({
+            error: 'رسالة الصيانة يجب ألا تتجاوز 500 حرف.',
+          });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const nextSettings: MaintenanceSettings = {
+          enabled: body.enabled,
+          message: rawMessage || DEFAULT_MAINTENANCE_MESSAGE,
+          updatedAt: nowIso,
+        };
+
+        const db = await getDb();
+        await db.query(
+          `
+          INSERT INTO app_settings (key, value, updated_at)
+          VALUES ($1, $2, NOW())
+          ON CONFLICT (key) DO UPDATE SET
+            value = EXCLUDED.value,
+            updated_at = NOW()
+          `,
+          [MAINTENANCE_SETTING_KEY, JSON.stringify(nextSettings)],
+        );
+
+        memoryMaintenanceSettings = nextSettings;
+        if (nextSettings.enabled && closeNonAdminSupportSockets) {
+          closeNonAdminSupportSockets();
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          settings: nextSettings,
+          message: nextSettings.enabled
+            ? 'تم تفعيل وضع الصيانة: الموقع مغلق للجميع ومتاح لحساب الإدارة فقط.'
+            : 'تم إيقاف وضع الصيانة وعاد الموقع متاحاً للجميع.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/broadcasts',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const history = await getBroadcastHistory();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({history});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/broadcasts',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const title =
+          typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+        const body =
+          typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+        const audience: AdminBroadcastAudience =
+          req.body?.audience === 'all' ? 'all' : 'active';
+
+        if (!title || title.length > 140) {
+          res.status(400).json({
+            error: 'يرجى إدخال عنوان الإذاعة (بحد أقصى 140 حرفاً).',
+          });
+          return;
+        }
+
+        if (!body || body.length > 1000) {
+          res.status(400).json({
+            error: 'يرجى إدخال نص الإذاعة (بحد أقصى 1000 حرف).',
+          });
+          return;
+        }
+
+        const outcome = await withTransaction(async (client) => {
+          const inserted = await client.query(
+            `
+            INSERT INTO notifications (user_id, title, body)
+            SELECT id, $1, $2
+            FROM users
+            WHERE ($3::boolean OR NOT is_banned)
+            RETURNING id
+            `,
+            [title, body, audience === 'all'],
+          );
+
+          const recipientsCount = inserted.rows.length;
+          const existingRes = await client.query(
+            `SELECT value FROM app_settings WHERE key = $1 LIMIT 1 FOR UPDATE`,
+            [BROADCAST_HISTORY_SETTING_KEY],
+          );
+          const currentHistory =
+            existingRes.rows.length > 0
+              ? normalizeBroadcastHistory(
+                  JSON.parse(String(existingRes.rows[0].value)),
+                )
+              : [];
+
+          const item: AdminBroadcastItem = {
+            id: `bc-${crypto.randomUUID().slice(0, 8)}`,
+            title,
+            body,
+            audience,
+            recipientsCount,
+            createdAt: new Date().toISOString(),
+          };
+
+          const nextHistory = [item, ...currentHistory].slice(0, 20);
+          await client.query(
+            `
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (key) DO UPDATE SET
+              value = EXCLUDED.value,
+              updated_at = NOW()
+            `,
+            [BROADCAST_HISTORY_SETTING_KEY, JSON.stringify(nextHistory)],
+          );
+
+          return {item, history: nextHistory};
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(201).json({
+          item: outcome.item,
+          history: outcome.history,
+          message:
+            outcome.item.recipientsCount > 0
+              ? `تم إرسال الإذاعة العامة بنجاح إلى ${outcome.item.recipientsCount.toLocaleString('en-US')} مستخدم.`
+              : 'تم حفظ الإذاعة العامة (لا يوجد مستخدمون مطابقون حالياً).',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.get(
     '/api/admin/users',
     requireAdminAuth,
     async (_req: AdminAuthedRequest, res, next) => {
@@ -5945,6 +6366,15 @@ async function startServer() {
 
   app.post('/api/auth/register/request-code', async (req, res, next) => {
     try {
+      const maintenance = await getMaintenanceSettings();
+      if (maintenance.enabled) {
+        res.status(503).json({
+          error: maintenance.message,
+          maintenance: true,
+          maintenanceMessage: maintenance.message,
+        });
+        return;
+      }
       const username =
         typeof req.body?.username === 'string' ? req.body.username.trim() : '';
       const email =
@@ -6049,6 +6479,15 @@ async function startServer() {
 
   app.post('/api/auth/register/verify', async (req, res, next) => {
     try {
+      const maintenance = await getMaintenanceSettings();
+      if (maintenance.enabled) {
+        res.status(503).json({
+          error: maintenance.message,
+          maintenance: true,
+          maintenanceMessage: maintenance.message,
+        });
+        return;
+      }
       const email =
         typeof req.body?.email === 'string'
           ? req.body.email.trim().toLowerCase()
@@ -6245,6 +6684,16 @@ async function startServer() {
         return;
       }
 
+      const maintenance = await getMaintenanceSettings();
+      if (maintenance.enabled && !isUserAdminEmail(String(row.email))) {
+        res.status(503).json({
+          error: maintenance.message,
+          maintenance: true,
+          maintenanceMessage: maintenance.message,
+        });
+        return;
+      }
+
       const tokens = await withTransaction(async (client) => {
         await client.query(
           `DELETE FROM sessions WHERE user_id = $1 AND expires_at <= NOW()`,
@@ -6354,6 +6803,14 @@ async function startServer() {
           return {status: 'banned' as const};
         }
 
+        const maintenance = await getMaintenanceSettings();
+        if (maintenance.enabled && !isUserAdminEmail(String(row.email))) {
+          return {
+            status: 'maintenance' as const,
+            message: maintenance.message,
+          };
+        }
+
         const nextRefreshExpiresAt =
           refreshExpiresAtMs - Date.now() < REFRESH_TOKEN_RENEW_THRESHOLD_MS
             ? new Date(Date.now() + REFRESH_TOKEN_TTL_MS)
@@ -6397,6 +6854,15 @@ async function startServer() {
           }),
         };
       });
+
+      if (outcome.status === 'maintenance') {
+        res.status(503).json({
+          error: outcome.message,
+          maintenance: true,
+          maintenanceMessage: outcome.message,
+        });
+        return;
+      }
 
       if (outcome.status === 'banned') {
         clearSessionCookie(req, res);
@@ -6548,6 +7014,15 @@ async function startServer() {
 
   app.post('/api/auth/forgot-password', async (req, res, next) => {
     try {
+      const maintenance = await getMaintenanceSettings();
+      if (maintenance.enabled) {
+        res.status(503).json({
+          error: maintenance.message,
+          maintenance: true,
+          maintenanceMessage: maintenance.message,
+        });
+        return;
+      }
       const email =
         typeof req.body?.email === 'string'
           ? req.body.email.trim().toLowerCase()
@@ -6618,6 +7093,15 @@ async function startServer() {
 
   app.post('/api/auth/reset-password', async (req, res, next) => {
     try {
+      const maintenance = await getMaintenanceSettings();
+      if (maintenance.enabled) {
+        res.status(503).json({
+          error: maintenance.message,
+          maintenance: true,
+          maintenanceMessage: maintenance.message,
+        });
+        return;
+      }
       const email =
         typeof req.body?.email === 'string'
           ? req.body.email.trim().toLowerCase()
@@ -7020,6 +7504,27 @@ async function startServer() {
     },
   );
 
+  const supportChatHub = new SupportChatHub({
+    getDb,
+    withTransaction,
+    requireAuth,
+    requireAdminAuth,
+    hasValidCookieMutationOrigin,
+    extractAccessTokenFromUpgrade: (req) =>
+      extractNamedCookieFromHeader(req.headers.cookie, SESSION_COOKIE_NAME),
+    extractAdminTokenFromUpgrade: (req) =>
+      extractNamedCookieFromHeader(req.headers.cookie, ADMIN_COOKIE_NAME),
+    verifyUserAccessToken,
+    verifyAdminPinToken,
+    isMaintenanceEnabled: async () => (await getMaintenanceSettings()).enabled,
+  });
+
+  closeNonAdminSupportSockets = () => {
+    supportChatHub.closeNonAdminUsersForMaintenance();
+  };
+
+  supportChatHub.registerRoutes(app);
+
   app.use('/api', (_req, res) => {
     res.status(404).json({error: 'المسار غير موجود'});
   });
@@ -7065,7 +7570,10 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  supportChatHub.attachToServer(httpServer);
+
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Nexin-Store server listening on http://0.0.0.0:${port}`);
     startCatalogSyncScheduler();
   });

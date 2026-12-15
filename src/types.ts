@@ -5,6 +5,7 @@ export type BottomTab =
   | 'orders'
   | 'deposit'
   | 'deposit-history'
+  | 'support-chat'
   | 'notifications';
 export type AuthMode = 'login' | 'signup' | 'forgot-password';
 
@@ -382,3 +383,74 @@ export interface AdminNewsTickerResponse {
   settings: NewsTickerSettings;
   message?: string;
 }
+
+export type SupportConversationStatus = 'active' | 'ended';
+
+export interface SupportMessage {
+  id: number;
+  conversationId: number;
+  senderRole: 'user' | 'admin';
+  body: string;
+  createdAt: string;
+}
+
+export interface SupportConversation {
+  id: number;
+  userId: number;
+  status: SupportConversationStatus;
+  endedAt: string | null;
+  endedSeenAt: string | null;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: SupportMessage[];
+}
+
+export interface AdminSupportConversationSummary {
+  id: number;
+  userId: number;
+  username: string;
+  userEmail: string;
+  status: SupportConversationStatus;
+  endedAt: string | null;
+  endedSeenAt: string | null;
+  lastMessageAt: string;
+  createdAt: string;
+  updatedAt: string;
+  lastMessageBody: string;
+  lastMessageSenderRole: 'user' | 'admin' | null;
+  messagesCount: number;
+}
+
+export interface AdminSupportConversationDetail
+  extends AdminSupportConversationSummary {
+  messages: SupportMessage[];
+}
+
+export interface MaintenanceSettings {
+  enabled: boolean;
+  message: string;
+  updatedAt?: string | null;
+}
+
+export interface AdminMaintenanceResponse {
+  settings: MaintenanceSettings;
+  message?: string;
+}
+
+export type AdminBroadcastAudience = 'active' | 'all';
+
+export interface AdminBroadcastItem {
+  id: string;
+  title: string;
+  body: string;
+  audience: AdminBroadcastAudience;
+  recipientsCount: number;
+  createdAt: string;
+}
+
+export interface AdminBroadcastHistoryResponse {
+  history: AdminBroadcastItem[];
+}
+
+

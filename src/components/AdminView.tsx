@@ -15,14 +15,18 @@ import {
   claimAdminPin,
   fetchAdminDeposits,
   fetchAdminStatus,
+  loginAccount,
   loginAdmin,
   logoutAdmin,
   verifyAdminDeposit,
 } from '../api';
+import {AdminBroadcastTab} from './AdminBroadcastTab';
+import {AdminMaintenanceTab} from './AdminMaintenanceTab';
 import {AdminMerchantTab} from './AdminMerchantTab';
 import {AdminNewsTab} from './AdminNewsTab';
 import {AdminOrdersTab} from './AdminOrdersTab';
 import {AdminProfitTab} from './AdminProfitTab';
+import {AdminSupportTab} from './AdminSupportTab';
 import {AdminSyncTab} from './AdminSyncTab';
 import {AdminUsersTab} from './AdminUsersTab';
 import {formatSypAmount} from '../format';
@@ -30,7 +34,9 @@ import type {
   AdminDepositItem,
   AdminDepositsResponse,
   DepositStatus,
+  MaintenanceSettings,
   Theme,
+  UserProfile,
 } from '../types';
 
 interface AdminViewProps {
@@ -38,12 +44,17 @@ interface AdminViewProps {
   authToken: string | null;
   onToggleTheme: () => void;
   onExitAdmin: () => void;
+  onAdminUserAuthenticated?: (token: string, user: UserProfile) => void;
+  onMaintenanceChanged?: (settings: MaintenanceSettings) => void;
 }
 
 type AdminSectionTab =
   | 'deposits'
   | 'orders'
   | 'users'
+  | 'support'
+  | 'broadcast'
+  | 'maintenance'
   | 'merchant'
   | 'profit'
   | 'news'
@@ -96,6 +107,8 @@ export function AdminView({
   authToken,
   onToggleTheme,
   onExitAdmin,
+  onAdminUserAuthenticated,
+  onMaintenanceChanged,
 }: AdminViewProps) {
   const [statusLoading, setStatusLoading] = useState(true);
   const [authorized, setAuthorized] = useState(false);
@@ -103,6 +116,10 @@ export function AdminView({
   const [needsSetup, setNeedsSetup] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [adminToken, setAdminToken] = useState<string | null>(null);
+
+  const [adminLoginIdentifier, setAdminLoginIdentifier] = useState('');
+  const [adminLoginPassword, setAdminLoginPassword] = useState('');
+  const [adminLoginBusy, setAdminLoginBusy] = useState(false);
 
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
@@ -249,6 +266,31 @@ export function AdminView({
     setVerifyNotice(null);
   }
 
+  async function handleAdminAccountLogin(event: FormEvent) {
+    event.preventDefault();
+    if (adminLoginBusy) return;
+    const identifier = adminLoginIdentifier.trim();
+    if (!identifier || !adminLoginPassword) {
+      setAuthError('يرجى إدخال البريد الإلكتروني وكلمة المرور');
+      return;
+    }
+
+    setAdminLoginBusy(true);
+    setAuthError(null);
+    try {
+      const res = await loginAccount({identifier, password: adminLoginPassword});
+      setAdminLoginPassword('');
+      onAdminUserAuthenticated?.(res.accessToken ?? res.token, res.user);
+      await checkStatus();
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'تعذر تسجيل الدخول حالياً',
+      );
+    } finally {
+      setAdminLoginBusy(false);
+    }
+  }
+
   async function handleVerifyDeposit(depositId: number) {
     if (verifyingId !== null) return;
     setVerifyingId(depositId);
@@ -390,11 +432,13 @@ export function AdminView({
                 <span>صلاحية الوصول</span>
               </div>
               <h2 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                الوصول إلى لوحة التحكم مقيّد
+                {requiresUserLogin
+                  ? 'تسجيل دخول الإدارة'
+                  : 'الوصول إلى لوحة التحكم مقيّد'}
               </h2>
               <p className="mt-2 text-xs leading-relaxed text-[#655942] dark:text-[#a89f8d]">
                 {requiresUserLogin
-                  ? 'يرجى تسجيل الدخول بحساب الإدارة المعيّن أولاً للتمكن من فتح لوحة التحكم.'
+                  ? 'سجّل الدخول بحساب الإدارة المعيّن (ADMIN_EMAIL) للمتابعة إلى لوحة التحكم.'
                   : 'هذه اللوحة متاحة فقط للحساب الإداري المعيّن في إعدادات البيئة.'}
               </p>
             </div>
@@ -409,15 +453,72 @@ export function AdminView({
               </div>
             )}
 
-            <div className="mt-6">
-              <button
-                type="button"
-                onClick={onExitAdmin}
-                className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 cursor-pointer transition-all"
+            {requiresUserLogin ? (
+              <form
+                onSubmit={handleAdminAccountLogin}
+                className="mt-6 flex flex-col gap-4"
               >
-                العودة إلى المتجر
-              </button>
-            </div>
+                <div>
+                  <label
+                    htmlFor="admin-account-email"
+                    className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5"
+                  >
+                    البريد الإلكتروني للإدارة
+                  </label>
+                  <input
+                    id="admin-account-email"
+                    type="text"
+                    required
+                    dir="ltr"
+                    value={adminLoginIdentifier}
+                    onChange={(e) => setAdminLoginIdentifier(e.target.value)}
+                    placeholder="admin@example.com"
+                    className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="admin-account-password"
+                    className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5"
+                  >
+                    كلمة المرور
+                  </label>
+                  <input
+                    id="admin-account-password"
+                    type="password"
+                    required
+                    dir="ltr"
+                    value={adminLoginPassword}
+                    onChange={(e) => setAdminLoginPassword(e.target.value)}
+                    className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={adminLoginBusy}
+                  className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-45 cursor-pointer transition-all"
+                >
+                  {adminLoginBusy ? 'جارٍ الدخول...' : 'دخول الإدارة'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onExitAdmin}
+                  className="w-full h-10 px-4 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer transition-colors"
+                >
+                  العودة إلى المتجر
+                </button>
+              </form>
+            ) : (
+              <div className="mt-6">
+                <button
+                  type="button"
+                  onClick={onExitAdmin}
+                  className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 cursor-pointer transition-all"
+                >
+                  العودة إلى المتجر
+                </button>
+              </div>
+            )}
           </div>
         ) : !authenticated ? (
           <div className="w-full max-w-md mx-auto flex-1 flex flex-col justify-center">
@@ -560,6 +661,19 @@ export function AdminView({
               <button
                 type="button"
                 role="tab"
+                aria-selected={activeSectionTab === 'support'}
+                onClick={() => setActiveSectionTab('support')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'support'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                الدعم المباشر
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={activeSectionTab === 'merchant'}
                 onClick={() => setActiveSectionTab('merchant')}
                 className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
@@ -599,6 +713,32 @@ export function AdminView({
               <button
                 type="button"
                 role="tab"
+                aria-selected={activeSectionTab === 'broadcast'}
+                onClick={() => setActiveSectionTab('broadcast')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'broadcast'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                الإذاعة العامة
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSectionTab === 'maintenance'}
+                onClick={() => setActiveSectionTab('maintenance')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'maintenance'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                وضع الصيانة
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={activeSectionTab === 'sync'}
                 onClick={() => setActiveSectionTab('sync')}
                 className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
@@ -616,6 +756,25 @@ export function AdminView({
                 authToken={authToken}
                 adminToken={adminToken}
                 onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : activeSectionTab === 'support' ? (
+              <AdminSupportTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : activeSectionTab === 'broadcast' ? (
+              <AdminBroadcastTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : activeSectionTab === 'maintenance' ? (
+              <AdminMaintenanceTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+                onMaintenanceChanged={onMaintenanceChanged}
               />
             ) : activeSectionTab === 'orders' ? (
               <AdminOrdersTab

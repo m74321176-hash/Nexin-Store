@@ -469,6 +469,50 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     ALTER TABLE catalog_cache
       ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+    CREATE TABLE IF NOT EXISTS support_conversations (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'active',
+      ended_at TIMESTAMPTZ,
+      ended_seen_at TIMESTAMPTZ,
+      last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    ALTER TABLE support_conversations
+      ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+
+    ALTER TABLE support_conversations
+      ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ;
+
+    ALTER TABLE support_conversations
+      ADD COLUMN IF NOT EXISTS ended_seen_at TIMESTAMPTZ;
+
+    ALTER TABLE support_conversations
+      ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    ALTER TABLE support_conversations
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    CREATE INDEX IF NOT EXISTS idx_support_conversations_user_updated
+      ON support_conversations(user_id, updated_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_support_conversations_status_updated
+      ON support_conversations(status, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS support_messages (
+      id SERIAL PRIMARY KEY,
+      conversation_id INTEGER NOT NULL REFERENCES support_conversations(id) ON DELETE CASCADE,
+      sender_role TEXT NOT NULL,
+      sender_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      body TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_support_messages_conv_created
+      ON support_messages(conversation_id, created_at ASC, id ASC);
+
     DO $$
     BEGIN
       IF EXISTS (
@@ -521,6 +565,8 @@ const EXPECTED_TABLES = [
   'admin_sessions',
   'section_product_packages',
   'catalog_cache',
+  'support_conversations',
+  'support_messages',
 ] as const;
 
 export async function ensureDatabaseSchema(): Promise<SchemaVerificationResult> {
