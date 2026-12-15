@@ -13,8 +13,9 @@ import {
 import {
   confirmPasswordReset,
   loginAccount,
-  registerAccount,
   requestPasswordReset,
+  requestRegisterCode,
+  verifyRegisterCode,
 } from '../api';
 import type {AuthMode, UserProfile} from '../types';
 
@@ -26,6 +27,7 @@ interface AuthViewProps {
 }
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]{3,30}$/;
+const SIX_DIGIT_PATTERN = /^\d{6}$/;
 
 export function AuthView({
   mode,
@@ -39,10 +41,14 @@ export function AuthView({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
+  const [signupStep, setSignupStep] = useState<'form' | 'verify'>('form');
+  const [signupCode, setSignupCode] = useState('');
+
   const [resetEmail, setResetEmail] = useState('');
   const [resetCode, setResetCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [resetStep, setResetStep] = useState<'request' | 'confirm'>('request');
+  const [resetCompleted, setResetCompleted] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -52,8 +58,13 @@ export function AuthView({
     setErrorMessage(null);
     setSuccessMessage(null);
     setShowPassword(false);
+    if (nextMode === 'signup') {
+      setSignupStep('form');
+      setSignupCode('');
+    }
     if (nextMode === 'forgot-password') {
       setResetStep('request');
+      setResetCompleted(false);
     }
     onModeChange(nextMode);
   }
@@ -85,8 +96,8 @@ export function AuthView({
     }
   }
 
-  async function handleSignupSubmit(event: FormEvent) {
-    event.preventDefault();
+  async function handleSignupRequestCode(event?: FormEvent) {
+    event?.preventDefault();
     setErrorMessage(null);
     setSuccessMessage(null);
 
@@ -110,16 +121,46 @@ export function AuthView({
 
     setSubmitting(true);
     try {
-      const result = await registerAccount({
+      const res = await requestRegisterCode({
         username: trimmedUsername,
         email: trimmedEmail,
         password,
       });
+      setSignupCode('');
+      setSignupStep('verify');
+      setSuccessMessage(res.message);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'تعذر إرسال رمز التحقق',
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleSignupVerifySubmit(event: FormEvent) {
+    event.preventDefault();
+    setErrorMessage(null);
+    setSuccessMessage(null);
+
+    const trimmedCode = signupCode.trim();
+    if (!SIX_DIGIT_PATTERN.test(trimmedCode)) {
+      setErrorMessage('يرجى إدخال رمز التحقق المكون من 6 أرقام');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const result = await verifyRegisterCode({
+        email: email.trim(),
+        code: trimmedCode,
+      });
       setPassword('');
+      setSignupCode('');
       onAuthSuccess(result.token, result.user);
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : 'تعذر إنشاء الحساب',
+        err instanceof Error ? err.message : 'تعذر تأكيد رمز التحقق',
       );
     } finally {
       setSubmitting(false);
@@ -139,11 +180,12 @@ export function AuthView({
     setSubmitting(true);
     try {
       const res = await requestPasswordReset(resetEmail.trim());
+      setResetCompleted(false);
       setSuccessMessage(res.message);
       setResetStep('confirm');
     } catch (err) {
       setErrorMessage(
-        err instanceof Error ? err.message : 'تعذر إرسال طلب الاستعادة',
+        err instanceof Error ? err.message : 'تعذر إرسال رمز الاستعادة',
       );
     } finally {
       setSubmitting(false);
@@ -155,12 +197,13 @@ export function AuthView({
     setErrorMessage(null);
     setSuccessMessage(null);
 
+    const trimmedCode = resetCode.trim();
     if (!resetEmail.trim().includes('@')) {
       setErrorMessage('يرجى إدخال البريد الإلكتروني');
       return;
     }
-    if (resetCode.trim().length < 6) {
-      setErrorMessage('يرجى إدخال رمز التحقق');
+    if (!SIX_DIGIT_PATTERN.test(trimmedCode)) {
+      setErrorMessage('يرجى إدخال رمز الاستعادة المكون من 6 أرقام');
       return;
     }
     if (newPassword.length < 8) {
@@ -172,11 +215,13 @@ export function AuthView({
     try {
       const res = await confirmPasswordReset({
         email: resetEmail.trim(),
-        code: resetCode.trim(),
+        code: trimmedCode,
         newPassword,
       });
       setNewPassword('');
       setResetCode('');
+      setIdentifier(resetEmail.trim());
+      setResetCompleted(true);
       setSuccessMessage(res.message);
     } catch (err) {
       setErrorMessage(
@@ -362,118 +407,205 @@ export function AuthView({
         </form>
       )}
 
-      {mode === 'signup' && (
-        <form onSubmit={handleSignupSubmit} className="flex flex-col gap-4" noValidate>
-          <div>
-            <h1 className="text-lg font-semibold text-[#161410] dark:text-[#f6f2e9]">
-              إنشاء حساب جديد
-            </h1>
-            <p className="mt-1 text-xs text-[#655942] dark:text-[#a89f8d]">
-              أنشئ حسابك باسم مستخدم فريد وبريد إلكتروني
-            </p>
-          </div>
-
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-[#655942] dark:text-[#c7bc9f]">
-              اسم المستخدم الفريد
-            </span>
-            <div className="relative flex items-center">
-              <User
-                className="pointer-events-none absolute right-3.5 w-4 h-4 text-[#9a6f1a] dark:text-[#d4af37]"
-                aria-hidden="true"
-              />
-              <input
-                type="text"
-                dir="ltr"
-                autoComplete="username"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="nexin_user"
-                className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-              />
+      {mode === 'signup' &&
+        (signupStep === 'form' ? (
+          <form
+            onSubmit={handleSignupRequestCode}
+            className="flex flex-col gap-4"
+            noValidate
+          >
+            <div>
+              <h1 className="text-lg font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                إنشاء حساب جديد
+              </h1>
+              <p className="mt-1 text-xs text-[#655942] dark:text-[#a89f8d]">
+                سنرسل رمز تحقق من 6 أرقام إلى بريدك الإلكتروني
+              </p>
             </div>
-            <span className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
-              3 إلى 30 حرفاً إنجليزياً أو رقماً بدون مسافات
-            </span>
-          </label>
 
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-[#655942] dark:text-[#c7bc9f]">
-              البريد الإلكتروني
-            </span>
-            <div className="relative flex items-center">
-              <Mail
-                className="pointer-events-none absolute right-3.5 w-4 h-4 text-[#9a6f1a] dark:text-[#d4af37]"
-                aria-hidden="true"
-              />
-              <input
-                type="email"
-                dir="ltr"
-                autoComplete="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@example.com"
-                className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-              />
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-[#655942] dark:text-[#c7bc9f]">
+                اسم المستخدم الفريد
+              </span>
+              <div className="relative flex items-center">
+                <User
+                  className="pointer-events-none absolute right-3.5 w-4 h-4 text-[#9a6f1a] dark:text-[#d4af37]"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  dir="ltr"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  placeholder="nexin_user"
+                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                />
+              </div>
+              <span className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
+                3 إلى 30 حرفاً إنجليزياً أو رقماً بدون مسافات
+              </span>
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-[#655942] dark:text-[#c7bc9f]">
+                البريد الإلكتروني
+              </span>
+              <div className="relative flex items-center">
+                <Mail
+                  className="pointer-events-none absolute right-3.5 w-4 h-4 text-[#9a6f1a] dark:text-[#d4af37]"
+                  aria-hidden="true"
+                />
+                <input
+                  type="email"
+                  dir="ltr"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@example.com"
+                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                />
+              </div>
+            </label>
+
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-[#655942] dark:text-[#c7bc9f]">
+                كلمة المرور
+              </span>
+              <div className="relative flex items-center">
+                <Lock
+                  className="pointer-events-none absolute right-3.5 w-4 h-4 text-[#9a6f1a] dark:text-[#d4af37]"
+                  aria-hidden="true"
+                />
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  dir="ltr"
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full h-11 pr-10 pl-11 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                  className="absolute left-1 w-9 h-9 inline-flex items-center justify-center rounded-lg text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer"
+                >
+                  {showPassword ? (
+                    <EyeOff className="w-4 h-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-4 h-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+              <span className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
+                8 أحرف على الأقل
+              </span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="mt-1 w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+            >
+              {submitting ? 'جارٍ إرسال الرمز...' : 'إرسال رمز التحقق'}
+            </button>
+          </form>
+        ) : (
+          <form
+            onSubmit={handleSignupVerifySubmit}
+            className="flex flex-col gap-4"
+            noValidate
+          >
+            <div>
+              <h1 className="text-lg font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                تأكيد البريد الإلكتروني
+              </h1>
+              <p className="mt-1 text-xs text-[#655942] dark:text-[#a89f8d]">
+                أدخل الرمز المرسل إلى{' '}
+                <span dir="ltr" className="font-medium text-[#161410] dark:text-[#f6f2e9]">
+                  {email.trim()}
+                </span>
+              </p>
             </div>
-          </label>
 
-          <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-[#655942] dark:text-[#c7bc9f]">
-              كلمة المرور
-            </span>
-            <div className="relative flex items-center">
-              <Lock
-                className="pointer-events-none absolute right-3.5 w-4 h-4 text-[#9a6f1a] dark:text-[#d4af37]"
-                aria-hidden="true"
-              />
-              <input
-                type={showPassword ? 'text' : 'password'}
-                dir="ltr"
-                autoComplete="new-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
-                className="w-full h-11 pr-10 pl-11 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-              />
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs font-medium text-[#655942] dark:text-[#c7bc9f]">
+                رمز التحقق (6 أرقام)
+              </span>
+              <div className="relative flex items-center">
+                <KeyRound
+                  className="pointer-events-none absolute right-3.5 w-4 h-4 text-[#9a6f1a] dark:text-[#d4af37]"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  dir="ltr"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={signupCode}
+                  onChange={(e) =>
+                    setSignupCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                  }
+                  placeholder="123456"
+                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-base font-semibold tracking-[0.35em] text-center text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:tracking-normal placeholder:font-normal placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                />
+              </div>
+            </label>
+
+            <button
+              type="submit"
+              disabled={submitting || signupCode.length !== 6}
+              className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+            >
+              {submitting ? 'جارٍ التحقق...' : 'تأكيد وإنشاء الحساب'}
+            </button>
+
+            <div className="flex items-center justify-between gap-3 pt-1">
               <button
                 type="button"
-                onClick={() => setShowPassword((prev) => !prev)}
-                aria-label={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
-                className="absolute left-1 w-9 h-9 inline-flex items-center justify-center rounded-lg text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer"
+                disabled={submitting}
+                onClick={() => handleSignupRequestCode()}
+                className="min-h-[40px] text-xs font-medium text-[#9a6f1a] dark:text-[#d4af37] hover:underline disabled:opacity-50 cursor-pointer whitespace-nowrap"
               >
-                {showPassword ? (
-                  <EyeOff className="w-4 h-4" aria-hidden="true" />
-                ) : (
-                  <Eye className="w-4 h-4" aria-hidden="true" />
-                )}
+                إعادة إرسال الرمز
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => {
+                  setErrorMessage(null);
+                  setSuccessMessage(null);
+                  setSignupStep('form');
+                }}
+                className="min-h-[40px] text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer whitespace-nowrap"
+              >
+                تعديل البيانات
               </button>
             </div>
-            <span className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
-              8 أحرف على الأقل
-            </span>
-          </label>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="mt-1 w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-          >
-            {submitting ? 'جارٍ إنشاء الحساب...' : 'إنشاء حساب'}
-          </button>
-        </form>
-      )}
+          </form>
+        ))}
 
       {mode === 'forgot-password' && (
         <div className="flex flex-col gap-4">
-          {resetStep === 'request' ? (
+          {resetCompleted ? (
+            <button
+              type="button"
+              onClick={() => switchMode('login')}
+              className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 transition-all duration-150 cursor-pointer"
+            >
+              الانتقال إلى تسجيل الدخول
+            </button>
+          ) : resetStep === 'request' ? (
             <form
               onSubmit={handleForgotRequestSubmit}
               className="flex flex-col gap-4"
               noValidate
             >
               <p className="text-xs text-[#655942] dark:text-[#a89f8d] leading-relaxed">
-                أدخل بريدك الإلكتروني المسجل وسنرسل لك رمز استعادة صالحاً لمدة 15 دقيقة لإعادة تعيين كلمة المرور.
+                أدخل بريدك الإلكتروني المسجل وسنرسل لك رمز استعادة من 6 أرقام عبر البريد الإلكتروني (صالح لمدة 15 دقيقة).
               </p>
 
               <label className="flex flex-col gap-1.5">
@@ -509,6 +641,7 @@ export function AuthView({
                 type="button"
                 onClick={() => {
                   setErrorMessage(null);
+                  setSuccessMessage(null);
                   setResetStep('confirm');
                 }}
                 className="min-h-[40px] text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#9a6f1a] dark:hover:text-[#d4af37] cursor-pointer"
@@ -545,7 +678,7 @@ export function AuthView({
 
               <label className="flex flex-col gap-1.5">
                 <span className="text-xs font-medium text-[#655942] dark:text-[#c7bc9f]">
-                  رمز الاستعادة
+                  رمز الاستعادة (6 أرقام)
                 </span>
                 <div className="relative flex items-center">
                   <KeyRound
@@ -555,10 +688,15 @@ export function AuthView({
                   <input
                     type="text"
                     dir="ltr"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
                     value={resetCode}
-                    onChange={(e) => setResetCode(e.target.value)}
-                    placeholder="A1B2C3D4"
-                    className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-sm uppercase tracking-wider text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                    onChange={(e) =>
+                      setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                    }
+                    placeholder="123456"
+                    className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-base font-semibold tracking-[0.35em] text-center text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:tracking-normal placeholder:font-normal placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                   />
                 </div>
               </label>
@@ -608,6 +746,7 @@ export function AuthView({
                 type="button"
                 onClick={() => {
                   setErrorMessage(null);
+                  setSuccessMessage(null);
                   setResetStep('request');
                 }}
                 className="min-h-[40px] text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#9a6f1a] dark:hover:text-[#d4af37] cursor-pointer"

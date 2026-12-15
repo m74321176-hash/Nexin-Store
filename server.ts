@@ -22,8 +22,24 @@ interface AuthedRequest extends Request {
   tokenHash?: string;
 }
 
+class EmailServiceNotConfiguredError extends Error {
+  constructor() {
+    super('RESEND_API_KEY is not configured');
+    this.name = 'EmailServiceNotConfiguredError';
+  }
+}
+
+class EmailDeliveryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EmailDeliveryError';
+  }
+}
+
 const USERNAME_REGEX = /^[a-zA-Z0-9_.-]{3,30}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SIX_DIGIT_CODE_REGEX = /^\d{6}$/;
+const MAX_CODE_ATTEMPTS = 5;
 const SESSION_DAYS = 7;
 
 function hashPassword(password: string): string {
@@ -44,6 +60,17 @@ function verifyPassword(password: string, storedHash: string): boolean {
 
 function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function constantTimeHashEquals(hashA: string, hashB: string): boolean {
+  const bufA = Buffer.from(hashA, 'hex');
+  const bufB = Buffer.from(hashB, 'hex');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function generateSixDigitCode(): string {
+  return crypto.randomInt(100000, 1000000).toString();
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -69,12 +96,39 @@ function mapUserRow(row: {
   };
 }
 
-async function sendResetEmailIfConfigured(
-  toEmail: string,
-  code: string,
-): Promise<boolean> {
+function buildCodeEmailHtml(params: {
+  heading: string;
+  intro: string;
+  code: string;
+  expiryText: string;
+}): string {
+  return `
+    <div dir="rtl" style="font-family: 'Segoe UI', Tahoma, Arial, sans-serif; background-color: #fcfbf8; padding: 32px 16px; color: #161410;">
+      <div style="max-width: 480px; margin: 0 auto; background-color: #ffffff; border: 1px solid #e3d7b8; border-radius: 16px; padding: 28px;">
+        <div style="font-size: 20px; font-weight: 700; color: #161410; margin-bottom: 16px;">
+          Nexin<span style="color: #9a6f1a;">-Store</span>
+        </div>
+        <h2 style="font-size: 17px; margin: 0 0 10px 0; color: #161410;">${params.heading}</h2>
+        <p style="font-size: 14px; line-height: 1.7; color: #655942; margin: 0 0 20px 0;">${params.intro}</p>
+        <div dir="ltr" style="background-color: #faf7ef; border: 1px solid #e3d7b8; border-radius: 12px; padding: 16px; text-align: center; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #9a6f1a; margin-bottom: 18px;">
+          ${params.code}
+        </div>
+        <p style="font-size: 12px; color: #655942; margin: 0;">${params.expiryText}</p>
+      </div>
+    </div>
+  `;
+}
+
+async function sendResendEmail(payload: {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+}): Promise<void> {
   const apiKey = process.env.RESEND_API_KEY?.trim();
-  if (!apiKey) return false;
+  if (!apiKey) {
+    throw new EmailServiceNotConfiguredError();
+  }
 
   const fromAddress =
     process.env.RESEND_FROM_EMAIL?.trim() || 'Nexin-Store <onboarding@resend.dev>';
@@ -87,13 +141,18 @@ async function sendResetEmailIfConfigured(
     },
     body: JSON.stringify({
       from: fromAddress,
-      to: [toEmail],
-      subject: 'رمز إعادة تعيين كلمة المرور - Nexin-Store',
-      text: `رمز إعادة تعيين كلمة المرور الخاص بك في Nexin-Store هو: ${code}\nهذا الرمز صالح لمدة 15 دقيقة.`,
+      to: [payload.to],
+      subject: payload.subject,
+      text: payload.text,
+      html: payload.html,
     }),
   });
 
-  return response.ok;
+  if (!response.ok) {
+    const details = await response.text().catch(() => '');
+    console.error('Resend API error:', response.status, details);
+    throw new EmailDeliveryError('تعذر إرسال البريد الإلكتروني عبر Resend');
+  }
 }
 
 async function requireAuth(
@@ -146,10 +205,11 @@ async function startServer() {
     res.json({
       ok: true,
       dbConfigured: Boolean(process.env.DATABASE_URL?.trim()),
+      emailConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
     });
   });
 
-  app.post('/api/auth/register', async (req, res, next) => {
+  app.post('/api/auth/register/request-code', async (req, res, next) => {
     try {
       const username =
         typeof req.body?.username === 'string' ? req.body.username.trim() : '';
@@ -180,46 +240,181 @@ async function startServer() {
         return;
       }
 
+      if (!process.env.RESEND_API_KEY?.trim()) {
+        throw new EmailServiceNotConfiguredError();
+      }
+
       const usernameLower = username.toLowerCase();
+      const db = await getDb();
+
+      const existing = await db.query(
+        `SELECT username_lower, email FROM users WHERE username_lower = $1 OR email = $2 LIMIT 1`,
+        [usernameLower, email],
+      );
+
+      if (existing.rows.length > 0) {
+        const match = existing.rows[0];
+        if (match.username_lower === usernameLower) {
+          res.status(409).json({error: 'اسم المستخدم مستخدم بالفعل، اختر اسماً آخر'});
+          return;
+        }
+        res.status(409).json({error: 'البريد الإلكتروني مسجل مسبقاً'});
+        return;
+      }
+
+      const code = generateSixDigitCode();
+      const codeHash = hashToken(code);
       const passwordHash = hashPassword(password);
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+      const pendingId = await withTransaction(async (client) => {
+        await client.query(
+          `UPDATE email_verification_codes SET used_at = NOW() WHERE email = $1 AND used_at IS NULL`,
+          [email],
+        );
+
+        const inserted = await client.query(
+          `
+          INSERT INTO email_verification_codes
+            (email, username, username_lower, password_hash, code_hash, expires_at)
+          VALUES ($1, $2, $3, $4, $5, $6)
+          RETURNING id
+          `,
+          [email, username, usernameLower, passwordHash, codeHash, expiresAt],
+        );
+        return Number(inserted.rows[0].id);
+      });
+
+      try {
+        await sendResendEmail({
+          to: email,
+          subject: 'رمز التحقق من البريد الإلكتروني - Nexin-Store',
+          text: `مرحباً ${username}، رمز التحقق الخاص بإنشاء حسابك في Nexin-Store هو: ${code} (صالح لمدة 10 دقائق).`,
+          html: buildCodeEmailHtml({
+            heading: 'تأكيد البريد الإلكتروني',
+            intro: `مرحباً ${username}، أدخل رمز التحقق التالي لإتمام إنشاء حسابك:`,
+            code,
+            expiryText: 'هذا الرمز صالح لمدة 10 دقائق فقط.',
+          }),
+        });
+      } catch (mailErr) {
+        await db
+          .query(`DELETE FROM email_verification_codes WHERE id = $1`, [pendingId])
+          .catch(() => {});
+        throw mailErr;
+      }
+
+      res.json({
+        message: 'تم إرسال رمز التحقق المكون من 6 أرقام إلى بريدك الإلكتروني.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/register/verify', async (req, res, next) => {
+    try {
+      const email =
+        typeof req.body?.email === 'string'
+          ? req.body.email.trim().toLowerCase()
+          : '';
+      const code =
+        typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+
+      if (!EMAIL_REGEX.test(email)) {
+        res.status(400).json({error: 'يرجى إدخال بريد إلكتروني صحيح'});
+        return;
+      }
+
+      if (!SIX_DIGIT_CODE_REGEX.test(code)) {
+        res.status(400).json({error: 'يرجى إدخال رمز التحقق المكون من 6 أرقام'});
+        return;
+      }
+
+      const providedCodeHash = hashToken(code);
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashToken(rawToken);
-      const expiresAt = new Date(
+      const sessionExpiresAt = new Date(
         Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000,
       );
 
-      const user = await withTransaction(async (client) => {
+      const outcome = await withTransaction(async (client) => {
+        const pendingRes = await client.query(
+          `
+          SELECT id, username, username_lower, email, password_hash, code_hash, attempts
+          FROM email_verification_codes
+          WHERE email = $1
+            AND used_at IS NULL
+            AND expires_at > NOW()
+          ORDER BY created_at DESC
+          LIMIT 1
+          `,
+          [email],
+        );
+
+        if (pendingRes.rows.length === 0) {
+          return {status: 'expired' as const};
+        }
+
+        const pending = pendingRes.rows[0];
+        const attempts = Number(pending.attempts);
+
+        if (attempts >= MAX_CODE_ATTEMPTS) {
+          await client.query(
+            `UPDATE email_verification_codes SET used_at = NOW() WHERE id = $1`,
+            [pending.id],
+          );
+          return {status: 'too_many_attempts' as const};
+        }
+
+        if (!constantTimeHashEquals(providedCodeHash, pending.code_hash)) {
+          await client.query(
+            `UPDATE email_verification_codes SET attempts = attempts + 1 WHERE id = $1`,
+            [pending.id],
+          );
+          return {status: 'invalid_code' as const};
+        }
+
         const existing = await client.query(
           `SELECT username_lower, email FROM users WHERE username_lower = $1 OR email = $2 LIMIT 1`,
-          [usernameLower, email],
+          [pending.username_lower, pending.email],
         );
 
         if (existing.rows.length > 0) {
           const match = existing.rows[0];
-          if (match.username_lower === usernameLower) {
-            throw Object.assign(new Error('اسم المستخدم مستخدم بالفعل'), {
-              statusCode: 409,
-            });
-          }
-          throw Object.assign(new Error('البريد الإلكتروني مسجل مسبقاً'), {
-            statusCode: 409,
-          });
+          return {
+            status: 'conflict' as const,
+            message:
+              match.username_lower === pending.username_lower
+                ? 'اسم المستخدم مستخدم بالفعل، يرجى اختيار اسم آخر'
+                : 'البريد الإلكتروني مسجل مسبقاً',
+          };
         }
 
-        const inserted = await client.query(
+        await client.query(
+          `UPDATE email_verification_codes SET used_at = NOW() WHERE id = $1`,
+          [pending.id],
+        );
+
+        const insertedUser = await client.query(
           `
           INSERT INTO users (username, username_lower, email, password_hash, balance_syp)
           VALUES ($1, $2, $3, $4, 0)
           RETURNING id, username, email, balance_syp, created_at
           `,
-          [username, usernameLower, email, passwordHash],
+          [
+            pending.username,
+            pending.username_lower,
+            pending.email,
+            pending.password_hash,
+          ],
         );
 
-        const createdUser = mapUserRow(inserted.rows[0]);
+        const createdUser = mapUserRow(insertedUser.rows[0]);
 
         await client.query(
           `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
-          [tokenHash, createdUser.id, expiresAt],
+          [tokenHash, createdUser.id, sessionExpiresAt],
         );
 
         await client.query(
@@ -227,20 +422,34 @@ async function startServer() {
           [
             createdUser.id,
             'مرحباً بك في Nexin-Store',
-            'تم إنشاء حسابك بنجاح وحفظ بياناتك بأمان.',
+            'تم تأكيد بريدك الإلكتروني وإنشاء حسابك بنجاح.',
           ],
         );
 
-        return createdUser;
+        return {status: 'ok' as const, user: createdUser};
       });
 
-      res.status(201).json({token: rawToken, user});
-    } catch (err) {
-      const statusCode = (err as {statusCode?: number})?.statusCode;
-      if (statusCode === 409) {
-        res.status(409).json({error: (err as Error).message});
+      if (outcome.status === 'expired') {
+        res.status(400).json({error: 'رمز التحقق منتهي الصلاحية، يرجى طلب رمز جديد'});
         return;
       }
+      if (outcome.status === 'too_many_attempts') {
+        res.status(429).json({
+          error: 'تم تجاوز عدد المحاولات المسموح به، يرجى طلب رمز تحقق جديد',
+        });
+        return;
+      }
+      if (outcome.status === 'invalid_code') {
+        res.status(400).json({error: 'رمز التحقق غير صحيح'});
+        return;
+      }
+      if (outcome.status === 'conflict') {
+        res.status(409).json({error: outcome.message});
+        return;
+      }
+
+      res.status(201).json({token: rawToken, user: outcome.user});
+    } catch (err) {
       const pgCode = (err as {code?: string; constraint?: string})?.code;
       const constraint = (err as {constraint?: string})?.constraint ?? '';
       if (pgCode === '23505') {
@@ -340,37 +549,57 @@ async function startServer() {
         return;
       }
 
+      if (!process.env.RESEND_API_KEY?.trim()) {
+        throw new EmailServiceNotConfiguredError();
+      }
+
       const db = await getDb();
       const userResult = await db.query(
-        `SELECT id, email FROM users WHERE email = $1 LIMIT 1`,
+        `SELECT id, username, email FROM users WHERE email = $1 LIMIT 1`,
         [email],
       );
 
       if (userResult.rows.length > 0) {
-        const userId = userResult.rows[0].id;
-        const resetCode = crypto.randomBytes(4).toString('hex').toUpperCase();
+        const userRow = userResult.rows[0];
+        const resetCode = generateSixDigitCode();
         const codeHash = hashToken(resetCode);
         const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
 
-        await withTransaction(async (client) => {
+        const tokenId = await withTransaction(async (client) => {
           await client.query(
             `UPDATE password_reset_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL`,
-            [userId],
+            [userRow.id],
           );
-          await client.query(
-            `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
-            [userId, codeHash, expiresAt],
+          const inserted = await client.query(
+            `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3) RETURNING id`,
+            [userRow.id, codeHash, expiresAt],
           );
+          return Number(inserted.rows[0].id);
         });
 
-        await sendResetEmailIfConfigured(email, resetCode).catch((mailErr) => {
-          console.error('Failed to send password reset email:', mailErr);
-        });
+        try {
+          await sendResendEmail({
+            to: userRow.email,
+            subject: 'رمز استعادة كلمة المرور - Nexin-Store',
+            text: `مرحباً ${userRow.username}، رمز استعادة كلمة المرور الخاص بك في Nexin-Store هو: ${resetCode} (صالح لمدة 15 دقيقة).`,
+            html: buildCodeEmailHtml({
+              heading: 'استعادة كلمة المرور',
+              intro: `مرحباً ${userRow.username}، استخدم الرمز التالي لإعادة تعيين كلمة المرور لحسابك:`,
+              code: resetCode,
+              expiryText: 'هذا الرمز صالح لمدة 15 دقيقة فقط.',
+            }),
+          });
+        } catch (mailErr) {
+          await db
+            .query(`DELETE FROM password_reset_tokens WHERE id = $1`, [tokenId])
+            .catch(() => {});
+          throw mailErr;
+        }
       }
 
       res.json({
         message:
-          'إذا كان البريد الإلكتروني مسجلاً لدينا، تم إرسال رمز إعادة تعيين كلمة المرور.',
+          'إذا كان البريد الإلكتروني مسجلاً لدينا، تم إرسال رمز الاستعادة المكون من 6 أرقام إليه.',
       });
     } catch (err) {
       next(err);
@@ -384,9 +613,7 @@ async function startServer() {
           ? req.body.email.trim().toLowerCase()
           : '';
       const code =
-        typeof req.body?.code === 'string'
-          ? req.body.code.trim().toUpperCase()
-          : '';
+        typeof req.body?.code === 'string' ? req.body.code.trim() : '';
       const newPassword =
         typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
 
@@ -395,8 +622,8 @@ async function startServer() {
         return;
       }
 
-      if (!code || code.length < 6) {
-        res.status(400).json({error: 'يرجى إدخال رمز التحقق'});
+      if (!SIX_DIGIT_CODE_REGEX.test(code)) {
+        res.status(400).json({error: 'يرجى إدخال رمز الاستعادة المكون من 6 أرقام'});
         return;
       }
 
@@ -407,45 +634,68 @@ async function startServer() {
         return;
       }
 
-      const codeHash = hashToken(code);
+      const providedCodeHash = hashToken(code);
       const newPasswordHash = hashPassword(newPassword);
 
-      const updated = await withTransaction(async (client) => {
+      const outcome = await withTransaction(async (client) => {
         const tokenRes = await client.query(
           `
-          SELECT prt.id AS token_id, u.id AS user_id
+          SELECT prt.id AS token_id, prt.token_hash, prt.attempts, u.id AS user_id
           FROM password_reset_tokens prt
           JOIN users u ON u.id = prt.user_id
           WHERE u.email = $1
-            AND prt.token_hash = $2
             AND prt.used_at IS NULL
             AND prt.expires_at > NOW()
           ORDER BY prt.created_at DESC
           LIMIT 1
           `,
-          [email, codeHash],
+          [email],
         );
 
         if (tokenRes.rows.length === 0) {
-          return false;
+          return 'invalid' as const;
         }
 
-        const {token_id: tokenId, user_id: userId} = tokenRes.rows[0];
+        const row = tokenRes.rows[0];
+        if (Number(row.attempts) >= MAX_CODE_ATTEMPTS) {
+          await client.query(
+            `UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1`,
+            [row.token_id],
+          );
+          return 'too_many_attempts' as const;
+        }
+
+        if (!constantTimeHashEquals(providedCodeHash, row.token_hash)) {
+          await client.query(
+            `UPDATE password_reset_tokens SET attempts = attempts + 1 WHERE id = $1`,
+            [row.token_id],
+          );
+          return 'invalid' as const;
+        }
 
         await client.query(
           `UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1`,
-          [tokenId],
+          [row.token_id],
         );
         await client.query(
           `UPDATE users SET password_hash = $1 WHERE id = $2`,
-          [newPasswordHash, userId],
+          [newPasswordHash, row.user_id],
         );
-        await client.query(`DELETE FROM sessions WHERE user_id = $1`, [userId]);
+        await client.query(`DELETE FROM sessions WHERE user_id = $1`, [
+          row.user_id,
+        ]);
 
-        return true;
+        return 'ok' as const;
       });
 
-      if (!updated) {
+      if (outcome === 'too_many_attempts') {
+        res.status(429).json({
+          error: 'تم تجاوز عدد المحاولات المسموح به، يرجى طلب رمز استعادة جديد',
+        });
+        return;
+      }
+
+      if (outcome === 'invalid') {
         res.status(400).json({error: 'رمز الاستعادة غير صحيح أو منتهي الصلاحية'});
         return;
       }
@@ -598,6 +848,18 @@ async function startServer() {
     if (err instanceof DatabaseNotConfiguredError) {
       res.status(503).json({
         error: 'قاعدة البيانات غير متصلة بعد. يرجى ضبط DATABASE_URL في متغيرات البيئة.',
+      });
+      return;
+    }
+    if (err instanceof EmailServiceNotConfiguredError) {
+      res.status(503).json({
+        error: 'خدمة إرسال البريد غير مضبوطة بعد. يرجى ضبط RESEND_API_KEY في متغيرات البيئة.',
+      });
+      return;
+    }
+    if (err instanceof EmailDeliveryError) {
+      res.status(502).json({
+        error: 'تعذر إرسال رمز التحقق عبر Resend. تأكد من صلاحية المفتاح وعنوان المرسل.',
       });
       return;
     }

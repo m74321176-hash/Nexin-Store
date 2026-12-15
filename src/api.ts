@@ -34,15 +34,25 @@ async function requestJson<T>(
   return data;
 }
 
-export function registerAccount(payload: {
+export function requestRegisterCode(payload: {
   username: string;
   email: string;
   password: string;
 }) {
-  return requestJson<{token: string; user: UserProfile}>('/api/auth/register', {
+  return requestJson<{message: string}>('/api/auth/register/request-code', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export function verifyRegisterCode(payload: {email: string; code: string}) {
+  return requestJson<{token: string; user: UserProfile}>(
+    '/api/auth/register/verify',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export function loginAccount(payload: {identifier: string; password: string}) {
