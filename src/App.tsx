@@ -232,7 +232,11 @@ export default function App() {
   const isDark = theme === 'dark';
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#fcfbf8] dark:bg-[#0a0a09] text-[#161410] dark:text-[#f6f2e9] pb-[62px] sm:pb-16 transition-colors duration-200 selection:bg-[#9c6f19] selection:text-white dark:selection:bg-[#d4af37] dark:selection:text-[#0a0a09]">
+    <div
+      className={`min-h-screen flex flex-col bg-[#fcfbf8] dark:bg-[#0a0a09] text-[#161410] dark:text-[#f6f2e9] transition-colors duration-200 selection:bg-[#9c6f19] selection:text-white dark:selection:bg-[#d4af37] dark:selection:text-[#0a0a09] ${
+        user ? 'pb-[62px] sm:pb-16' : ''
+      }`}
+    >
       <header className="sticky top-0 z-30 w-full bg-white/90 dark:bg-[#0f0e0c]/90 backdrop-blur-md border-b border-[#e8dfc8] dark:border-[#d4af37]/20 transition-colors duration-200">
         <div className="mx-auto max-w-[1280px] px-4 sm:px-10 h-14 sm:h-[68px] flex items-center justify-between gap-4 sm:gap-8">
           <a
@@ -241,11 +245,13 @@ export default function App() {
               e.preventDefault();
               setActiveTab('home');
             }}
-            className="inline-flex items-center gap-2.5 sm:gap-3 min-h-[44px] font-[family-name:var(--font-display)] text-lg sm:text-xl font-bold tracking-[-0.02em] text-[#161410] dark:text-[#f6f2e9] whitespace-nowrap shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-4 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
+            aria-label="الرئيسية"
+            title="الرئيسية"
+            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] shrink-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-4 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
           >
             <span
               aria-hidden="true"
-              className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-xs ring-1 ring-[#9a6f1a]/25 dark:ring-[#f0d67a]/30"
+              className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-xs ring-1 ring-[#9a6f1a]/25 dark:ring-[#f0d67a]/30"
             >
               <svg
                 viewBox="0 0 24 24"
@@ -259,122 +265,136 @@ export default function App() {
                 <path d="M6 18V6l12 12V6" />
               </svg>
             </span>
-            <span>
-              Nexin
-              <span className="text-[#9a6f1a] dark:text-[#d4af37] font-semibold">
-                -Store
-              </span>
-            </span>
           </a>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <div ref={balanceContainerRef} className="relative shrink-0">
-              <div className="inline-flex items-center h-[42px] sm:h-[44px] p-[2px] rounded-[10px] border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#151310] transition-colors duration-150">
-                <div
-                  dir="ltr"
-                  aria-label={`${formattedBalance} SYP`}
-                  className="px-2.5 sm:px-3.5 inline-flex items-baseline gap-1.5 font-[family-name:var(--font-display)] whitespace-nowrap shrink-0"
-                >
-                  <span className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums">
-                    {formattedBalance}
-                  </span>
-                  <span className="text-[11px] font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]">
-                    SYP
-                  </span>
+            {user && (
+              <div ref={balanceContainerRef} className="relative shrink-0">
+                <div className="inline-flex items-center h-[42px] sm:h-[44px] p-[2px] rounded-[10px] border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#151310] transition-colors duration-150">
+                  <div
+                    dir="ltr"
+                    aria-label={`${formattedBalance} SYP`}
+                    className="px-2.5 sm:px-3.5 inline-flex items-baseline gap-1.5 font-[family-name:var(--font-display)] whitespace-nowrap shrink-0"
+                  >
+                    <span className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums">
+                      {formattedBalance}
+                    </span>
+                    <span className="text-[11px] font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]">
+                      SYP
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handlePlusClick}
+                    aria-expanded={addOpen}
+                    aria-haspopup="dialog"
+                    aria-label="إضافة رصيد"
+                    title="إضافة رصيد"
+                    className="inline-flex items-center justify-center w-[38px] h-[38px] sm:w-10 sm:h-10 rounded-[8px] bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] hover:brightness-105 active:scale-[0.97] transition-all duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-1"
+                  >
+                    <Plus className="w-4 h-4" strokeWidth={2.4} aria-hidden="true" />
+                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handlePlusClick}
-                  aria-expanded={addOpen}
-                  aria-haspopup="dialog"
-                  aria-label="إضافة رصيد"
-                  title="إضافة رصيد"
-                  className="inline-flex items-center justify-center w-[38px] h-[38px] sm:w-10 sm:h-10 rounded-[8px] bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] hover:brightness-105 active:scale-[0.97] transition-all duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-1"
-                >
-                  <Plus className="w-4 h-4" strokeWidth={2.4} aria-hidden="true" />
-                </button>
-              </div>
-
-              {addOpen && (
-                <form
-                  dir="rtl"
-                  role="dialog"
-                  aria-label="إضافة رصيد"
-                  onSubmit={handleQuickDeposit}
-                  className="absolute right-0 mt-2 w-64 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] p-4 shadow-sm"
-                >
-                  <div className="flex items-center justify-between gap-4 pb-3 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
-                    <span className="text-xs font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                      إضافة رصيد
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setAddOpen(false)}
-                      aria-label="إغلاق"
-                      className="w-10 h-10 -my-2 -ml-2 inline-flex items-center justify-center rounded-lg text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] hover:bg-[#f4eedf] dark:hover:bg-[#1f1c16] transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                    >
-                      <X className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-
-                  <div className="pt-3 flex flex-col gap-3">
-                    {walletError && (
-                      <p className="text-[11px] text-red-700 dark:text-red-300">
-                        {walletError}
-                      </p>
-                    )}
-
-                    <div className="relative flex items-center">
-                      <input
-                        ref={inputRef}
-                        type="number"
-                        min={1}
-                        step="1"
-                        dir="ltr"
-                        value={amountInput}
-                        onChange={(e) => setAmountInput(e.target.value)}
-                        placeholder="0"
-                        className="w-full h-10 pl-3 pr-12 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-sm font-medium text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                      />
-                      <span
-                        dir="ltr"
-                        className="pointer-events-none absolute right-3 text-[11px] font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]"
-                      >
-                        SYP
+                {addOpen && (
+                  <form
+                    dir="rtl"
+                    role="dialog"
+                    aria-label="إضافة رصيد"
+                    onSubmit={handleQuickDeposit}
+                    className="absolute right-0 mt-2 w-64 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] p-4 shadow-sm"
+                  >
+                    <div className="flex items-center justify-between gap-4 pb-3 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
+                      <span className="text-xs font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                        إضافة رصيد
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => setAddOpen(false)}
+                        aria-label="إغلاق"
+                        className="w-10 h-10 -my-2 -ml-2 inline-flex items-center justify-center rounded-lg text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] hover:bg-[#f4eedf] dark:hover:bg-[#1f1c16] transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
                     </div>
 
-                    <button
-                      type="submit"
-                      disabled={walletBusy || !amountInput || Number(amountInput) <= 0}
-                      className="w-full h-10 px-4 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                    >
-                      {walletBusy ? 'جارٍ الإضافة...' : 'إضافة'}
-                    </button>
-                  </div>
-                </form>
-              )}
-            </div>
+                    <div className="pt-3 flex flex-col gap-3">
+                      {walletError && (
+                        <p className="text-[11px] text-red-700 dark:text-red-300">
+                          {walletError}
+                        </p>
+                      )}
+
+                      <div className="relative flex items-center">
+                        <input
+                          ref={inputRef}
+                          type="number"
+                          min={1}
+                          step="1"
+                          dir="ltr"
+                          value={amountInput}
+                          onChange={(e) => setAmountInput(e.target.value)}
+                          placeholder="0"
+                          className="w-full h-10 pl-3 pr-12 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-sm font-medium text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                        />
+                        <span
+                          dir="ltr"
+                          className="pointer-events-none absolute right-3 text-[11px] font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]"
+                        >
+                          SYP
+                        </span>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={walletBusy || !amountInput || Number(amountInput) <= 0}
+                        className="w-full h-10 px-4 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                      >
+                        {walletBusy ? 'جارٍ الإضافة...' : 'إضافة'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
 
             <button
               type="button"
+              role="switch"
+              dir="ltr"
+              aria-checked={isDark}
               onClick={() => setTheme(isDark ? 'light' : 'dark')}
               aria-label={isDark ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن'}
               title={isDark ? 'الوضع الفاتح' : 'الوضع الداكن'}
-              className="inline-flex items-center justify-center w-[42px] h-[42px] sm:w-[44px] sm:h-[44px] rounded-[10px] border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#151310] text-[#9a6f1a] dark:text-[#d4af37] hover:bg-[#f4eedf] dark:hover:bg-[#1c1914] hover:border-[#cbb57e] dark:hover:border-[#d4af37]/50 active:scale-[0.98] transition-all duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
+              className="relative inline-flex items-center w-[74px] h-[42px] p-1 rounded-full border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#f4eedf] dark:bg-[#171410] hover:border-[#cbb57e] dark:hover:border-[#d4af37]/50 transition-colors duration-200 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
             >
-              {isDark ? (
-                <Sun className="w-4 h-4" aria-hidden="true" />
-              ) : (
-                <Moon className="w-4 h-4" aria-hidden="true" />
-              )}
+              <span
+                aria-hidden="true"
+                className={`absolute top-1 left-1 w-8 h-8 rounded-full bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] shadow-xs transition-transform duration-200 ease-out ${
+                  isDark ? 'translate-x-8' : 'translate-x-0'
+                }`}
+              />
+              <span className="relative z-10 grid grid-cols-2 items-center justify-items-center w-full h-full">
+                <Sun
+                  className={`w-4 h-4 transition-colors duration-200 ${
+                    isDark ? 'text-[#7d735e]' : 'text-white'
+                  }`}
+                  aria-hidden="true"
+                />
+                <Moon
+                  className={`w-4 h-4 transition-colors duration-200 ${
+                    isDark ? 'text-[#0a0a09]' : 'text-[#8a7c60]'
+                  }`}
+                  aria-hidden="true"
+                />
+              </span>
             </button>
           </div>
         </div>
       </header>
 
-      <main className="relative flex-1 flex items-center justify-center px-6 sm:px-10 py-14 overflow-hidden">
+      <main className="relative flex-1 flex flex-col w-full overflow-hidden">
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_55%_45%_at_50%_50%,rgba(200,155,60,0.09),transparent_70%)] dark:bg-[radial-gradient(ellipse_55%_45%_at_50%_50%,rgba(212,175,55,0.11),transparent_70%)]"
@@ -382,7 +402,7 @@ export default function App() {
 
         {activeTab === 'home' &&
           (user ? (
-            <div className="relative w-full max-w-[1280px] flex flex-col items-center justify-center text-center gap-6">
+            <div className="relative flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-10 py-10 flex flex-col items-center justify-center text-center gap-6">
               <div
                 aria-hidden="true"
                 className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]"
@@ -413,49 +433,51 @@ export default function App() {
             <section
               dir="rtl"
               aria-label="حسابي"
-              className="relative w-full max-w-md rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] p-6 sm:p-8"
+              className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
             >
-              <div className="flex items-center justify-between gap-4 pb-4 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
-                <div>
-                  <h1 className="text-lg font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                    حسابي
-                  </h1>
-                  <p
-                    dir="ltr"
-                    className="mt-0.5 font-[family-name:var(--font-display)] text-sm font-medium text-[#9a6f1a] dark:text-[#d4af37]"
+              <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
+                <div className="flex items-center justify-between gap-4 pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
+                  <div>
+                    <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                      حسابي
+                    </h1>
+                    <p
+                      dir="ltr"
+                      className="mt-1 font-[family-name:var(--font-display)] text-sm font-medium text-[#9a6f1a] dark:text-[#d4af37]"
+                    >
+                      @{user.username}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] hover:bg-[#faf7ef] dark:hover:bg-[#1c1914] transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    @{user.username}
-                  </p>
+                    <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>خروج</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] hover:bg-[#faf7ef] dark:hover:bg-[#1c1914] transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>خروج</span>
-                </button>
-              </div>
 
-              <div className="pt-4 flex flex-col gap-3 text-sm">
-                <div className="flex items-center justify-between gap-4">
-                  <span className="text-xs text-[#655942] dark:text-[#a89f8d]">
-                    البريد الإلكتروني
-                  </span>
-                  <span dir="ltr" className="text-xs font-medium text-[#161410] dark:text-[#f6f2e9]">
-                    {user.email}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between gap-4">
-                  <span className="text-xs text-[#655942] dark:text-[#a89f8d]">
-                    الرصيد الحالي
-                  </span>
-                  <span
-                    dir="ltr"
-                    className="font-[family-name:var(--font-display)] text-lg font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
-                  >
-                    {formattedBalance} SYP
-                  </span>
+                <div className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15 text-sm">
+                  <div className="py-4 flex items-center justify-between gap-4">
+                    <span className="text-xs text-[#655942] dark:text-[#a89f8d]">
+                      البريد الإلكتروني
+                    </span>
+                    <span dir="ltr" className="text-xs sm:text-sm font-medium text-[#161410] dark:text-[#f6f2e9]">
+                      {user.email}
+                    </span>
+                  </div>
+                  <div className="py-4 flex items-center justify-between gap-4">
+                    <span className="text-xs text-[#655942] dark:text-[#a89f8d]">
+                      الرصيد الحالي
+                    </span>
+                    <span
+                      dir="ltr"
+                      className="font-[family-name:var(--font-display)] text-lg font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
+                    >
+                      {formattedBalance} SYP
+                    </span>
+                  </div>
                 </div>
               </div>
             </section>
@@ -476,35 +498,39 @@ export default function App() {
             <section
               dir="rtl"
               aria-label="الطلبات"
-              className="relative w-full max-w-md rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] p-6 sm:p-8"
+              className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
             >
-              <h1 className="text-lg font-semibold text-[#161410] dark:text-[#f6f2e9] text-center">
-                الطلبات
-              </h1>
-              {orders.length === 0 ? (
-                <p className="mt-3 text-sm text-[#655942] dark:text-[#a89f8d] text-center">
-                  لا توجد طلبات حالياً
-                </p>
-              ) : (
-                <ul className="mt-4 divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
-                  {orders.map((order) => (
-                    <li
-                      key={order.id}
-                      className="py-3 flex items-center justify-between gap-4"
-                    >
-                      <span className="text-sm font-medium text-[#161410] dark:text-[#f6f2e9]">
-                        {order.title}
-                      </span>
-                      <span
-                        dir="ltr"
-                        className="font-[family-name:var(--font-display)] text-xs font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
+              <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
+                <h1 className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                  الطلبات
+                </h1>
+                {orders.length === 0 ? (
+                  <div className="flex-1 flex items-center justify-center py-12">
+                    <p className="text-sm text-[#655942] dark:text-[#a89f8d] text-center">
+                      لا توجد طلبات حالياً
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
+                    {orders.map((order) => (
+                      <li
+                        key={order.id}
+                        className="py-4 flex items-center justify-between gap-4"
                       >
-                        {order.amountSyp.toLocaleString('en-US')} SYP
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
+                        <span className="text-sm font-medium text-[#161410] dark:text-[#f6f2e9]">
+                          {order.title}
+                        </span>
+                        <span
+                          dir="ltr"
+                          className="font-[family-name:var(--font-display)] text-xs font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
+                        >
+                          {order.amountSyp.toLocaleString('en-US')} SYP
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </section>
           ) : (
             <AuthView
@@ -520,74 +546,76 @@ export default function App() {
             <section
               dir="rtl"
               aria-label="ايداع"
-              className="relative w-full max-w-md rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] p-6 sm:p-8"
+              className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
             >
-              <h1 className="text-lg font-semibold text-[#161410] dark:text-[#f6f2e9] text-center">
-                ايداع
-              </h1>
-              {walletError && (
-                <div
-                  role="alert"
-                  className="mt-4 flex items-start gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs text-red-800 dark:text-red-200"
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                  <span>{walletError}</span>
-                </div>
-              )}
-              <form onSubmit={handleDepositSubmit} className="mt-5 flex flex-col gap-3">
-                <div className="relative flex items-center">
-                  <input
-                    type="number"
-                    min={1}
-                    step="1"
-                    dir="ltr"
-                    value={depositInput}
-                    onChange={(e) => setDepositInput(e.target.value)}
-                    placeholder="0"
-                    aria-label="مبلغ الإيداع بالليرة السورية"
-                    className="w-full h-11 pl-3 pr-14 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-sm font-medium text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                  />
-                  <span
-                    dir="ltr"
-                    className="pointer-events-none absolute right-3.5 text-xs font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]"
+              <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
+                <h1 className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                  ايداع
+                </h1>
+                {walletError && (
+                  <div
+                    role="alert"
+                    className="mt-5 flex items-start gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
                   >
-                    SYP
-                  </span>
-                </div>
-                <button
-                  type="submit"
-                  disabled={walletBusy || !depositInput || Number(depositInput) <= 0}
-                  className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                >
-                  {walletBusy ? 'جارٍ التأكيد...' : 'تأكيد الإيداع'}
-                </button>
-              </form>
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{walletError}</span>
+                  </div>
+                )}
+                <form onSubmit={handleDepositSubmit} className="mt-6 flex flex-col gap-3.5">
+                  <div className="relative flex items-center">
+                    <input
+                      type="number"
+                      min={1}
+                      step="1"
+                      dir="ltr"
+                      value={depositInput}
+                      onChange={(e) => setDepositInput(e.target.value)}
+                      placeholder="0"
+                      aria-label="مبلغ الإيداع بالليرة السورية"
+                      className="w-full h-12 pl-3 pr-14 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] font-[family-name:var(--font-display)] text-sm font-medium text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                    />
+                    <span
+                      dir="ltr"
+                      className="pointer-events-none absolute right-3.5 text-xs font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]"
+                    >
+                      SYP
+                    </span>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={walletBusy || !depositInput || Number(depositInput) <= 0}
+                    className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                  >
+                    {walletBusy ? 'جارٍ التأكيد...' : 'تأكيد الإيداع'}
+                  </button>
+                </form>
 
-              {transactions.length > 0 && (
-                <div className="mt-6 pt-4 border-t border-[#efe7d4] dark:border-[#d4af37]/15">
-                  <h2 className="text-xs font-semibold text-[#655942] dark:text-[#a89f8d] mb-2">
-                    آخر العمليات
-                  </h2>
-                  <ul className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
-                    {transactions.slice(0, 5).map((tx) => (
-                      <li
-                        key={tx.id}
-                        className="py-2 flex items-center justify-between gap-3 text-xs"
-                      >
-                        <span className="text-[#161410] dark:text-[#f6f2e9]">
-                          {tx.note || 'إيداع'}
-                        </span>
-                        <span
-                          dir="ltr"
-                          className="font-[family-name:var(--font-display)] font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
+                {transactions.length > 0 && (
+                  <div className="mt-8 pt-5 border-t border-[#efe7d4] dark:border-[#d4af37]/15">
+                    <h2 className="text-xs font-semibold text-[#655942] dark:text-[#a89f8d] mb-2">
+                      آخر العمليات
+                    </h2>
+                    <ul className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
+                      {transactions.slice(0, 5).map((tx) => (
+                        <li
+                          key={tx.id}
+                          className="py-3 flex items-center justify-between gap-3 text-xs"
                         >
-                          +{tx.amountSyp.toLocaleString('en-US')} SYP
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+                          <span className="text-[#161410] dark:text-[#f6f2e9]">
+                            {tx.note || 'إيداع'}
+                          </span>
+                          <span
+                            dir="ltr"
+                            className="font-[family-name:var(--font-display)] font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
+                          >
+                            +{tx.amountSyp.toLocaleString('en-US')} SYP
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
             </section>
           ) : (
             <AuthView
@@ -603,40 +631,44 @@ export default function App() {
             <section
               dir="rtl"
               aria-label="إشعارات"
-              className="relative w-full max-w-md rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] p-6 sm:p-8"
+              className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
             >
-              <h1 className="text-lg font-semibold text-[#161410] dark:text-[#f6f2e9] text-center">
-                إشعارات
-              </h1>
-              {notifications.length === 0 ? (
-                <p className="mt-3 text-sm text-[#655942] dark:text-[#a89f8d] text-center">
-                  لا توجد إشعارات حالياً
-                </p>
-              ) : (
-                <ul className="mt-4 divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
-                  {notifications.map((notif) => (
-                    <li key={notif.id} className="py-3 flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                          {notif.title}
-                        </p>
-                        <p className="mt-0.5 text-xs text-[#655942] dark:text-[#a89f8d]">
-                          {notif.body}
-                        </p>
-                      </div>
-                      {!notif.isRead && (
-                        <button
-                          type="button"
-                          onClick={() => handleMarkRead(notif.id)}
-                          className="shrink-0 min-h-[36px] px-2.5 text-[11px] font-medium text-[#9a6f1a] dark:text-[#d4af37] hover:underline cursor-pointer whitespace-nowrap"
-                        >
-                          تمت القراءة
-                        </button>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
+                <h1 className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                  إشعارات
+                </h1>
+                {notifications.length === 0 ? (
+                  <div className="flex-1 flex items-center justify-center py-12">
+                    <p className="text-sm text-[#655942] dark:text-[#a89f8d] text-center">
+                      لا توجد إشعارات حالياً
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
+                    {notifications.map((notif) => (
+                      <li key={notif.id} className="py-4 flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                            {notif.title}
+                          </p>
+                          <p className="mt-1 text-xs text-[#655942] dark:text-[#a89f8d]">
+                            {notif.body}
+                          </p>
+                        </div>
+                        {!notif.isRead && (
+                          <button
+                            type="button"
+                            onClick={() => handleMarkRead(notif.id)}
+                            className="shrink-0 min-h-[36px] px-2.5 text-[11px] font-medium text-[#9a6f1a] dark:text-[#d4af37] hover:underline cursor-pointer whitespace-nowrap"
+                          >
+                            تمت القراءة
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </section>
           ) : (
             <AuthView
@@ -648,88 +680,90 @@ export default function App() {
           ))}
       </main>
 
-      <nav
-        dir="rtl"
-        aria-label="التنقل السفلي"
-        className="fixed bottom-0 left-0 right-0 z-30 h-[62px] sm:h-16 bg-white/95 dark:bg-[#0f0e0c]/95 backdrop-blur-md border-t border-[#e8dfc8] dark:border-[#d4af37]/20 transition-colors duration-200"
-      >
-        <div className="mx-auto max-w-[1280px] h-full px-2 sm:px-8 grid grid-cols-5 items-center">
-          {BOTTOM_NAV_ITEMS.map(({id, label, icon: Icon}) => {
-            const isActive = activeTab === id;
-            const isCenterHome = id === 'home';
+      {user && (
+        <nav
+          dir="rtl"
+          aria-label="التنقل السفلي"
+          className="fixed bottom-0 left-0 right-0 z-30 h-[62px] sm:h-16 bg-white/95 dark:bg-[#0f0e0c]/95 backdrop-blur-md border-t border-[#e8dfc8] dark:border-[#d4af37]/20 transition-colors duration-200"
+        >
+          <div className="mx-auto max-w-[1280px] h-full px-2 sm:px-8 grid grid-cols-5 items-center">
+            {BOTTOM_NAV_ITEMS.map(({id, label, icon: Icon}) => {
+              const isActive = activeTab === id;
+              const isCenterHome = id === 'home';
 
-            if (isCenterHome) {
+              if (isCenterHome) {
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setActiveTab(id)}
+                    aria-current={isActive ? 'page' : undefined}
+                    className="group relative min-h-[44px] h-full flex flex-col items-center justify-end pb-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] rounded-xl"
+                  >
+                    <span
+                      className={`-mt-5 w-11 h-11 rounded-2xl inline-flex items-center justify-center ring-4 ring-[#fcfbf8] dark:ring-[#0a0a09] transition-all duration-150 group-active:scale-95 ${
+                        isActive
+                          ? 'bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-md shadow-[#9a6f1a]/20 dark:shadow-black/50'
+                          : 'bg-white dark:bg-[#171410] border border-[#d6c293] dark:border-[#d4af37]/45 text-[#9a6f1a] dark:text-[#d4af37] group-hover:border-[#b5882a] dark:group-hover:border-[#d4af37]'
+                      }`}
+                    >
+                      <Icon
+                        className="w-5 h-5 shrink-0"
+                        strokeWidth={isActive ? 2.25 : 1.9}
+                        aria-hidden="true"
+                      />
+                    </span>
+                    <span
+                      className={`mt-1 text-[11px] leading-none whitespace-nowrap transition-colors duration-150 ${
+                        isActive
+                          ? 'font-semibold text-[#9a6f1a] dark:text-[#d4af37]'
+                          : 'font-medium text-[#655942] dark:text-[#a89f8d] group-hover:text-[#161410] dark:group-hover:text-[#f6f2e9]'
+                      }`}
+                    >
+                      {label}
+                    </span>
+                  </button>
+                );
+              }
+
               return (
                 <button
                   key={id}
                   type="button"
                   onClick={() => setActiveTab(id)}
                   aria-current={isActive ? 'page' : undefined}
-                  className="group relative min-h-[44px] h-full flex flex-col items-center justify-end pb-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] rounded-xl"
+                  className={`relative min-h-[44px] h-full flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] ${
+                    isActive
+                      ? 'text-[#9a6f1a] dark:text-[#d4af37]'
+                      : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                  }`}
                 >
                   <span
-                    className={`-mt-5 w-11 h-11 rounded-2xl inline-flex items-center justify-center ring-4 ring-[#fcfbf8] dark:ring-[#0a0a09] transition-all duration-150 group-active:scale-95 ${
+                    aria-hidden="true"
+                    className={`absolute top-0 h-[2px] w-7 rounded-full transition-opacity duration-150 ${
                       isActive
-                        ? 'bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-md shadow-[#9a6f1a]/20 dark:shadow-black/50'
-                        : 'bg-white dark:bg-[#171410] border border-[#d6c293] dark:border-[#d4af37]/45 text-[#9a6f1a] dark:text-[#d4af37] group-hover:border-[#b5882a] dark:group-hover:border-[#d4af37]'
+                        ? 'opacity-100 bg-[#9a6f1a] dark:bg-[#d4af37]'
+                        : 'opacity-0'
                     }`}
-                  >
-                    <Icon
-                      className="w-5 h-5 shrink-0"
-                      strokeWidth={isActive ? 2.25 : 1.9}
-                      aria-hidden="true"
-                    />
-                  </span>
+                  />
+                  <Icon
+                    className="w-5 h-5 shrink-0"
+                    strokeWidth={isActive ? 2.2 : 1.8}
+                    aria-hidden="true"
+                  />
                   <span
-                    className={`mt-1 text-[11px] leading-none whitespace-nowrap transition-colors duration-150 ${
-                      isActive
-                        ? 'font-semibold text-[#9a6f1a] dark:text-[#d4af37]'
-                        : 'font-medium text-[#655942] dark:text-[#a89f8d] group-hover:text-[#161410] dark:group-hover:text-[#f6f2e9]'
+                    className={`text-[11px] leading-none whitespace-nowrap ${
+                      isActive ? 'font-semibold' : 'font-medium'
                     }`}
                   >
                     {label}
                   </span>
                 </button>
               );
-            }
-
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setActiveTab(id)}
-                aria-current={isActive ? 'page' : undefined}
-                className={`relative min-h-[44px] h-full flex flex-col items-center justify-center gap-1 rounded-xl transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] ${
-                  isActive
-                    ? 'text-[#9a6f1a] dark:text-[#d4af37]'
-                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`absolute top-0 h-[2px] w-7 rounded-full transition-opacity duration-150 ${
-                    isActive
-                      ? 'opacity-100 bg-[#9a6f1a] dark:bg-[#d4af37]'
-                      : 'opacity-0'
-                  }`}
-                />
-                <Icon
-                  className="w-5 h-5 shrink-0"
-                  strokeWidth={isActive ? 2.2 : 1.8}
-                  aria-hidden="true"
-                />
-                <span
-                  className={`text-[11px] leading-none whitespace-nowrap ${
-                    isActive ? 'font-semibold' : 'font-medium'
-                  }`}
-                >
-                  {label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+            })}
+          </div>
+        </nav>
+      )}
     </div>
   );
 }

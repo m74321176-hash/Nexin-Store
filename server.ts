@@ -130,8 +130,7 @@ async function sendResendEmail(payload: {
     throw new EmailServiceNotConfiguredError();
   }
 
-  const fromAddress =
-    process.env.RESEND_FROM_EMAIL?.trim() || 'Nexin-Store <onboarding@resend.dev>';
+  const fromAddress = 'Nexin-Store <no-reply@nexin-store.top>';
 
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
@@ -563,7 +562,7 @@ async function startServer() {
         const userRow = userResult.rows[0];
         const resetCode = generateSixDigitCode();
         const codeHash = hashToken(resetCode);
-        const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
 
         const tokenId = await withTransaction(async (client) => {
           await client.query(
@@ -581,12 +580,12 @@ async function startServer() {
           await sendResendEmail({
             to: userRow.email,
             subject: 'رمز استعادة كلمة المرور - Nexin-Store',
-            text: `مرحباً ${userRow.username}، رمز استعادة كلمة المرور الخاص بك في Nexin-Store هو: ${resetCode} (صالح لمدة 15 دقيقة).`,
+            text: `مرحباً ${userRow.username}، رمز استعادة كلمة المرور الخاص بك في Nexin-Store هو: ${resetCode} (صالح لمدة 10 دقائق).`,
             html: buildCodeEmailHtml({
               heading: 'استعادة كلمة المرور',
               intro: `مرحباً ${userRow.username}، استخدم الرمز التالي لإعادة تعيين كلمة المرور لحسابك:`,
               code: resetCode,
-              expiryText: 'هذا الرمز صالح لمدة 15 دقيقة فقط.',
+              expiryText: 'هذا الرمز صالح لمدة 10 دقائق فقط.',
             }),
           });
         } catch (mailErr) {

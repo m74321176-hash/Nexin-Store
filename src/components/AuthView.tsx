@@ -64,6 +64,7 @@ export function AuthView({
     }
     if (nextMode === 'forgot-password') {
       setResetStep('request');
+      setResetCode('');
       setResetCompleted(false);
     }
     onModeChange(nextMode);
@@ -180,6 +181,7 @@ export function AuthView({
     setSubmitting(true);
     try {
       const res = await requestPasswordReset(resetEmail.trim());
+      setResetCode('');
       setResetCompleted(false);
       setSuccessMessage(res.message);
       setResetStep('confirm');
@@ -242,43 +244,44 @@ export function AuthView({
             ? 'إنشاء حساب'
             : 'نسيان كلمة المرور'
       }
-      className="relative w-full max-w-[440px] rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] p-6 sm:p-8 shadow-sm"
+      className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col justify-center px-4 sm:px-10 py-8 sm:py-12"
     >
-      {mode !== 'forgot-password' ? (
-        <div
-          role="tablist"
-          aria-label="تبديل صفحة الحساب"
-          className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#faf7ef] dark:bg-[#0f0e0c] border border-[#efe7d4] dark:border-[#d4af37]/15 mb-6"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'login'}
-            onClick={() => switchMode('login')}
-            className={`min-h-[40px] px-3 py-2 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap ${
-              mode === 'login'
-                ? 'bg-white dark:bg-[#1b1813] text-[#9a6f1a] dark:text-[#d4af37] shadow-xs ring-1 ring-[#e3d7b8] dark:ring-[#d4af37]/30'
-                : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
-            }`}
+      <div className="w-full max-w-2xl mx-auto flex flex-col">
+        {mode !== 'forgot-password' ? (
+          <div
+            role="tablist"
+            aria-label="تبديل صفحة الحساب"
+            className="grid grid-cols-2 border-b border-[#efe7d4] dark:border-[#d4af37]/15 mb-7"
           >
-            تسجيل الدخول
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'signup'}
-            onClick={() => switchMode('signup')}
-            className={`min-h-[40px] px-3 py-2 rounded-lg text-xs font-semibold transition-all duration-150 cursor-pointer whitespace-nowrap ${
-              mode === 'signup'
-                ? 'bg-white dark:bg-[#1b1813] text-[#9a6f1a] dark:text-[#d4af37] shadow-xs ring-1 ring-[#e3d7b8] dark:ring-[#d4af37]/30'
-                : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
-            }`}
-          >
-            إنشاء حساب
-          </button>
-        </div>
-      ) : (
-        <div className="mb-6 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'login'}
+              onClick={() => switchMode('login')}
+              className={`min-h-[44px] pb-3 text-sm transition-colors duration-150 cursor-pointer whitespace-nowrap -mb-px border-b-2 ${
+                mode === 'login'
+                  ? 'border-[#9a6f1a] dark:border-[#d4af37] font-semibold text-[#9a6f1a] dark:text-[#d4af37]'
+                  : 'border-transparent font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+              }`}
+            >
+              تسجيل الدخول
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'signup'}
+              onClick={() => switchMode('signup')}
+              className={`min-h-[44px] pb-3 text-sm transition-colors duration-150 cursor-pointer whitespace-nowrap -mb-px border-b-2 ${
+                mode === 'signup'
+                  ? 'border-[#9a6f1a] dark:border-[#d4af37] font-semibold text-[#9a6f1a] dark:text-[#d4af37]'
+                  : 'border-transparent font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+              }`}
+            >
+              إنشاء حساب
+            </button>
+          </div>
+        ) : (
+          <div className="mb-7 pb-4 border-b border-[#efe7d4] dark:border-[#d4af37]/15 flex items-center justify-between gap-3">
           <h1 className="text-lg font-semibold text-[#161410] dark:text-[#f6f2e9]">
             نسيان كلمة المرور
           </h1>
@@ -350,7 +353,7 @@ export function AuthView({
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
                 placeholder="username or email"
-                className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
               />
             </div>
           </label>
@@ -380,7 +383,7 @@ export function AuthView({
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="w-full h-11 pr-10 pl-11 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                className="w-full h-11 pr-10 pl-11 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
               />
               <button
                 type="button"
@@ -439,7 +442,7 @@ export function AuthView({
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="nexin_user"
-                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                 />
               </div>
               <span className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
@@ -463,7 +466,7 @@ export function AuthView({
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@example.com"
-                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                 />
               </div>
             </label>
@@ -484,7 +487,7 @@ export function AuthView({
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full h-11 pr-10 pl-11 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                  className="w-full h-11 pr-10 pl-11 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                 />
                 <button
                   type="button"
@@ -550,7 +553,7 @@ export function AuthView({
                     setSignupCode(e.target.value.replace(/\D/g, '').slice(0, 6))
                   }
                   placeholder="123456"
-                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-base font-semibold tracking-[0.35em] text-center text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:tracking-normal placeholder:font-normal placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                  className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] font-[family-name:var(--font-display)] text-base font-semibold tracking-[0.35em] text-center text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:tracking-normal placeholder:font-normal placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                 />
               </div>
             </label>
@@ -605,7 +608,7 @@ export function AuthView({
               noValidate
             >
               <p className="text-xs text-[#655942] dark:text-[#a89f8d] leading-relaxed">
-                أدخل بريدك الإلكتروني المسجل وسنرسل لك رمز استعادة من 6 أرقام عبر البريد الإلكتروني (صالح لمدة 15 دقيقة).
+                أدخل بريدك الإلكتروني المسجل وسنرسل لك رمز استعادة من 6 أرقام عبر البريد الإلكتروني (صالح لمدة 10 دقائق).
               </p>
 
               <label className="flex flex-col gap-1.5">
@@ -624,7 +627,7 @@ export function AuthView({
                     value={resetEmail}
                     onChange={(e) => setResetEmail(e.target.value)}
                     placeholder="name@example.com"
-                    className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                    className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                   />
                 </div>
               </label>
@@ -635,18 +638,6 @@ export function AuthView({
                 className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
               >
                 {submitting ? 'جارٍ الإرسال...' : 'إرسال رمز الاستعادة'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMessage(null);
-                  setSuccessMessage(null);
-                  setResetStep('confirm');
-                }}
-                className="min-h-[40px] text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#9a6f1a] dark:hover:text-[#d4af37] cursor-pointer"
-              >
-                لدي رمز استعادة بالفعل
               </button>
             </form>
           ) : (
@@ -671,7 +662,7 @@ export function AuthView({
                     value={resetEmail}
                     onChange={(e) => setResetEmail(e.target.value)}
                     placeholder="name@example.com"
-                    className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                    className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                   />
                 </div>
               </label>
@@ -696,7 +687,7 @@ export function AuthView({
                       setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))
                     }
                     placeholder="123456"
-                    className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-base font-semibold tracking-[0.35em] text-center text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:tracking-normal placeholder:font-normal placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                    className="w-full h-11 pr-10 pl-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] font-[family-name:var(--font-display)] text-base font-semibold tracking-[0.35em] text-center text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:tracking-normal placeholder:font-normal placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                   />
                 </div>
               </label>
@@ -717,7 +708,7 @@ export function AuthView({
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full h-11 pr-10 pl-11 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#0f0e0c] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                    className="w-full h-11 pr-10 pl-11 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                   />
                   <button
                     type="button"
@@ -757,6 +748,7 @@ export function AuthView({
           )}
         </div>
       )}
+      </div>
     </section>
   );
 }
