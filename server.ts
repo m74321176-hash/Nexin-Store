@@ -5,8 +5,10 @@ import path from 'path';
 import type {NextFunction, Request, Response} from 'express';
 import {
   DatabaseNotConfiguredError,
+  ensureDatabaseSchema,
   getDb,
   withTransaction,
+  type SchemaVerificationResult,
 } from './src/server/db.ts';
 
 interface AuthenticatedUser {
@@ -2457,14 +2459,37 @@ async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
   const distDir = path.resolve(import.meta.dirname, 'dist');
+  let schemaStatus: SchemaVerificationResult | null = null;
+
+  if (process.env.DATABASE_URL?.trim()) {
+    try {
+      schemaStatus = await ensureDatabaseSchema();
+      console.log(
+        `Database schema verified (${schemaStatus.tablesCount} tables; created tables: ${schemaStatus.missingTablesCreated.length}, created columns: ${schemaStatus.missingColumnsCreated.length})`,
+      );
+    } catch (err) {
+      console.warn('Initial database schema verification deferred:', err);
+    }
+  }
 
   app.set('trust proxy', 1);
   app.use(express.json({limit: '64kb'}));
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
+    if (!schemaStatus && process.env.DATABASE_URL?.trim()) {
+      try {
+        schemaStatus = await ensureDatabaseSchema();
+      } catch {
+        // Keep null if unavailable
+      }
+    }
     res.json({
       ok: true,
       dbConfigured: Boolean(process.env.DATABASE_URL?.trim()),
+      schemaVerified: Boolean(schemaStatus?.verified),
+      tablesCount: schemaStatus?.tablesCount ?? 0,
+      createdTablesCount: schemaStatus?.missingTablesCreated.length ?? 0,
+      createdColumnsCount: schemaStatus?.missingColumnsCreated.length ?? 0,
       emailConfigured: Boolean(getResendApiKey()),
       scConfigured: Boolean(getScConfig().apiKey),
     });

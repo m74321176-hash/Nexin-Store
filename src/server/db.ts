@@ -68,6 +68,15 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
+    ALTER TABLE email_verification_codes
+      ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE email_verification_codes
+      ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ;
+
+    ALTER TABLE email_verification_codes
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
     CREATE INDEX IF NOT EXISTS idx_email_verification_email
       ON email_verification_codes(email, created_at DESC);
 
@@ -77,6 +86,9 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       expires_at TIMESTAMPTZ NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE sessions
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
     CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 
@@ -93,6 +105,12 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     ALTER TABLE password_reset_tokens
       ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
 
+    ALTER TABLE password_reset_tokens
+      ADD COLUMN IF NOT EXISTS used_at TIMESTAMPTZ;
+
+    ALTER TABLE password_reset_tokens
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
     CREATE INDEX IF NOT EXISTS idx_password_reset_user_token
       ON password_reset_tokens(user_id, token_hash);
 
@@ -104,6 +122,12 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       note TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE transactions
+      ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE transactions
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
     CREATE INDEX IF NOT EXISTS idx_transactions_user_created
       ON transactions(user_id, created_at DESC);
@@ -150,6 +174,9 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       ADD COLUMN IF NOT EXISTS qty INTEGER NOT NULL DEFAULT 1;
 
     ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'processing';
+
+    ALTER TABLE orders
       ADD COLUMN IF NOT EXISTS dynamic_fields JSONB NOT NULL DEFAULT '{}'::jsonb;
 
     ALTER TABLE orders
@@ -159,11 +186,14 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       ADD COLUMN IF NOT EXISTS refunded BOOLEAN NOT NULL DEFAULT FALSE;
 
     ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    ALTER TABLE orders
       ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
     UPDATE orders
     SET ns_order_number = 'NS-' || LPAD(id::text, 8, '0') || SUBSTR(MD5(id::text || '-' || COALESCE(order_number, '')), 1, 11)
-    WHERE ns_order_number = '';
+    WHERE ns_order_number IS NULL OR ns_order_number = '';
 
     CREATE INDEX IF NOT EXISTS idx_orders_user_created
       ON orders(user_id, created_at DESC);
@@ -189,6 +219,12 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       is_read BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE notifications
+      ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE notifications
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
     CREATE INDEX IF NOT EXISTS idx_notifications_user_created
       ON notifications(user_id, created_at DESC);
@@ -219,6 +255,42 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'SYP';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS fees_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS fee_percent DOUBLE PRECISION NOT NULL DEFAULT 0;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS rate DOUBLE PRECISION;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS status_message TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS credited BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS credited_at TIMESTAMPTZ;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS upstream_created_at TIMESTAMPTZ;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
     CREATE INDEX IF NOT EXISTS idx_deposits_user_created
       ON deposits(user_id, created_at DESC);
 
@@ -231,11 +303,17 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
+    ALTER TABLE app_settings
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
     CREATE TABLE IF NOT EXISTS admin_sessions (
       token_hash TEXT PRIMARY KEY,
       expires_at TIMESTAMPTZ NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE admin_sessions
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
     CREATE TABLE IF NOT EXISTS section_product_packages (
       id SERIAL PRIMARY KEY,
@@ -260,6 +338,57 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS game_id BIGINT;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS game_name TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS package_name TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS price DOUBLE PRECISION NOT NULL DEFAULT 0;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS available BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS availability TEXT NOT NULL DEFAULT 'unavailable';
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS availability_label TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS is_active INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS is_amount BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS min_qty INTEGER NOT NULL DEFAULT 1;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS max_qty INTEGER NOT NULL DEFAULT 1;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS image_url TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS charging_method TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS dynamic_fields JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS catalog_revision INTEGER;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+    ALTER TABLE section_product_packages
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
     CREATE INDEX IF NOT EXISTS idx_section_product_packages_section
       ON section_product_packages(section_id, game_id, product_id);
 
@@ -268,6 +397,9 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       payload JSONB NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE catalog_cache
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
     DO $$
     BEGIN
@@ -297,6 +429,86 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       END IF;
     END $$;
   `);
+}
+
+export interface SchemaVerificationResult {
+  verified: boolean;
+  tablesCount: number;
+  missingTablesCreated: string[];
+  missingColumnsCreated: string[];
+}
+
+const EXPECTED_TABLES = [
+  'users',
+  'email_verification_codes',
+  'sessions',
+  'password_reset_tokens',
+  'transactions',
+  'orders',
+  'notifications',
+  'deposits',
+  'app_settings',
+  'admin_sessions',
+  'section_product_packages',
+  'catalog_cache',
+] as const;
+
+export async function ensureDatabaseSchema(): Promise<SchemaVerificationResult> {
+  if (!pool) {
+    pool = createPool();
+  }
+
+  const beforeTablesRes = await pool.query(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
+  );
+  const beforeColsRes = await pool.query(
+    `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'`,
+  );
+
+  const beforeTables = new Set(
+    beforeTablesRes.rows.map((r) => String(r.table_name)),
+  );
+  const beforeCols = new Set(
+    beforeColsRes.rows.map((r) => `${r.table_name}.${r.column_name}`),
+  );
+
+  schemaReadyPromise = runSchemaMigrations(pool).catch((err) => {
+    schemaReadyPromise = null;
+    throw err;
+  });
+  await schemaReadyPromise;
+
+  const afterTablesRes = await pool.query(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
+  );
+  const afterColsRes = await pool.query(
+    `SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'`,
+  );
+
+  const afterTables = new Set(
+    afterTablesRes.rows.map((r) => String(r.table_name)),
+  );
+  const afterCols = new Set(
+    afterColsRes.rows.map((r) => `${r.table_name}.${r.column_name}`),
+  );
+
+  const missingTablesCreated = Array.from(afterTables).filter(
+    (t) => !beforeTables.has(t),
+  );
+  const missingColumnsCreated = Array.from(afterCols).filter(
+    (c) => !beforeCols.has(c),
+  );
+
+  const expectedPresentCount = EXPECTED_TABLES.filter((t) =>
+    afterTables.has(t),
+  ).length;
+
+  return {
+    verified: expectedPresentCount === EXPECTED_TABLES.length,
+    tablesCount: expectedPresentCount,
+    missingTablesCreated,
+    missingColumnsCreated,
+  };
 }
 
 export async function getDb(): Promise<PgPool> {
