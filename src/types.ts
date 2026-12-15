@@ -16,6 +16,11 @@ export interface UserProfile {
   phone?: string;
   balanceSyp: number;
   isAdmin?: boolean;
+  hasGoogle?: boolean;
+  hasPassword?: boolean;
+  googleEmail?: string | null;
+  authProvider?: 'email' | 'google' | 'both';
+  usernameRequired?: boolean;
   createdAt: string;
 }
 
@@ -256,6 +261,11 @@ export interface AdminUserItem {
   isBanned: boolean;
   bannedAt: string | null;
   isAdmin: boolean;
+  hasGoogle: boolean;
+  hasPassword: boolean;
+  googleEmail: string | null;
+  authProvider: 'email' | 'google' | 'both';
+  usernameRequired: boolean;
   depositsCount: number;
   approvedDepositsSyp: number;
   ordersCount: number;

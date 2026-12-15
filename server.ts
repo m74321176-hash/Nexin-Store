@@ -15,6 +15,19 @@ import {
   SupportChatHub,
   type SupportAuthenticatedUser,
 } from './src/server/supportChat.ts';
+import {
+  GOOGLE_AUTHORIZE_URL,
+  clearGoogleStateNonceCookie,
+  consumeGoogleOAuthState,
+  createGoogleOAuthState,
+  exchangeGoogleCodeForProfile,
+  extractGoogleStateNonceCookie,
+  getGoogleOAuthConfig,
+  getGoogleRedirectUri,
+  renderGoogleOAuthCallbackHtml,
+  setGoogleStateNonceCookie,
+  type GoogleOAuthIntent,
+} from './src/server/googleOAuth.ts';
 import {applyProfitMargin} from './src/format.ts';
 import type {
   AdminBroadcastAudience,
@@ -34,6 +47,11 @@ interface AuthenticatedUser {
   phone: string;
   balanceSyp: number;
   isAdmin: boolean;
+  hasGoogle: boolean;
+  hasPassword: boolean;
+  googleEmail: string | null;
+  authProvider: 'email' | 'google' | 'both';
+  usernameRequired: boolean;
   createdAt: string;
 }
 
@@ -336,6 +354,7 @@ function setNamedCookie(
   cookieName: string,
   rawToken: string,
   maxAgeSeconds = SESSION_DAYS * 24 * 60 * 60,
+  options?: {partitioned?: boolean},
 ): void {
   const attrs = [
     `${cookieName}=${encodeURIComponent(rawToken)}`,
@@ -344,7 +363,10 @@ function setNamedCookie(
     'HttpOnly',
   ];
   if (isHttpsRequest(req)) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    attrs.push('Secure', 'SameSite=None');
+    if (options?.partitioned !== false) {
+      attrs.push('Partitioned');
+    }
   } else {
     attrs.push('SameSite=Lax');
   }
@@ -364,17 +386,24 @@ function clearNamedCookie(
     'HttpOnly',
   ];
   if (isHttpsRequest(req)) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    res.append(
+      'Set-Cookie',
+      [...attrs, 'Secure', 'SameSite=None'].join('; '),
+    );
+    res.append(
+      'Set-Cookie',
+      [...attrs, 'Secure', 'SameSite=None', 'Partitioned'].join('; '),
+    );
   } else {
-    attrs.push('SameSite=Lax');
+    res.append('Set-Cookie', [...attrs, 'SameSite=Lax'].join('; '));
   }
-  res.append('Set-Cookie', attrs.join('; '));
 }
 
 function setAuthCookies(
   req: Request,
   res: Response,
   tokens: {accessToken: string; refreshToken: string},
+  options?: {partitioned?: boolean},
 ): void {
   setNamedCookie(
     req,
@@ -382,6 +411,7 @@ function setAuthCookies(
     SESSION_COOKIE_NAME,
     tokens.accessToken,
     ACCESS_TOKEN_MAX_AGE_SECONDS,
+    options,
   );
   setNamedCookie(
     req,
@@ -389,6 +419,7 @@ function setAuthCookies(
     REFRESH_COOKIE_NAME,
     tokens.refreshToken,
     REFRESH_TOKEN_MAX_AGE_SECONDS,
+    options,
   );
 }
 
@@ -512,14 +543,56 @@ function hasValidCookieMutationOrigin(req: Request): boolean {
   return false;
 }
 
+function deriveAuthFlags(row: {
+  google_sub?: unknown;
+  google_email?: unknown;
+  password_enabled?: unknown;
+  has_password_hash?: unknown;
+  password_hash?: unknown;
+}): {
+  hasGoogle: boolean;
+  hasPassword: boolean;
+  googleEmail: string | null;
+  authProvider: 'email' | 'google' | 'both';
+} {
+  const hasGoogle =
+    typeof row.google_sub === 'string' && row.google_sub.trim().length > 0;
+  const passwordEnabledFlag =
+    row.password_enabled === undefined || row.password_enabled === null
+      ? true
+      : Boolean(row.password_enabled);
+  const hasHash =
+    row.has_password_hash !== undefined && row.has_password_hash !== null
+      ? Boolean(row.has_password_hash)
+      : row.password_hash !== undefined && row.password_hash !== null
+        ? String(row.password_hash).length > 0
+        : true;
+  const hasPassword = passwordEnabledFlag && hasHash;
+  const googleEmail =
+    typeof row.google_email === 'string' && row.google_email.trim().length > 0
+      ? row.google_email.trim()
+      : null;
+  const authProvider: 'email' | 'google' | 'both' =
+    hasGoogle && hasPassword ? 'both' : hasGoogle ? 'google' : 'email';
+  return {hasGoogle, hasPassword, googleEmail, authProvider};
+}
+
 function mapUserRow(row: {
   id: number;
   username: string;
   email: string;
   phone?: string | null;
   balance_syp: string | number;
+  google_sub?: string | null;
+  google_email?: string | null;
+  password_enabled?: boolean | null;
+  has_password_hash?: boolean | null;
+  password_hash?: string | null;
+  username_required?: boolean | null;
   created_at: Date | string;
 }): AuthenticatedUser {
+  const {hasGoogle, hasPassword, googleEmail, authProvider} =
+    deriveAuthFlags(row);
   return {
     id: Number(row.id),
     username: row.username,
@@ -527,12 +600,19 @@ function mapUserRow(row: {
     phone: typeof row.phone === 'string' ? row.phone : '',
     balanceSyp: Number(row.balance_syp),
     isAdmin: isUserAdminEmail(row.email),
+    hasGoogle,
+    hasPassword,
+    googleEmail,
+    authProvider,
+    usernameRequired: Boolean(row.username_required),
     createdAt: new Date(row.created_at).toISOString(),
   };
 }
 
 function mapAdminUserRow(row: Record<string, unknown>) {
   const email = String(row.email ?? '');
+  const {hasGoogle, hasPassword, googleEmail, authProvider} =
+    deriveAuthFlags(row);
   return {
     id: Number(row.id),
     username: String(row.username ?? ''),
@@ -544,6 +624,11 @@ function mapAdminUserRow(row: Record<string, unknown>) {
       ? new Date(String(row.banned_at)).toISOString()
       : null,
     isAdmin: isUserAdminEmail(email),
+    hasGoogle,
+    hasPassword,
+    googleEmail,
+    authProvider,
+    usernameRequired: Boolean(row.username_required),
     depositsCount: Number(row.deposits_count ?? 0),
     approvedDepositsSyp: Number(row.approved_deposits_syp ?? 0),
     ordersCount: Number(row.orders_count ?? 0),
@@ -805,6 +890,9 @@ async function resolveAuthenticatedUserSession(
   const result = await db.query(
     `
     SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at,
+           u.google_sub, u.google_email, u.password_enabled,
+           (COALESCE(u.password_hash, '') <> '') AS has_password_hash,
+           u.username_required,
            s.expires_at, s.encrypted_token, rt.revoked_at AS refresh_revoked_at, rt.expires_at AS refresh_expires_at
     FROM sessions s
     JOIN users u ON u.id = s.user_id
@@ -844,7 +932,7 @@ async function resolveAuthenticatedUserSession(
   }
 
   return {
-    user: mapUserRow(row),
+    user: mapUserRow(row as Parameters<typeof mapUserRow>[0]),
     tokenHash,
     source: extracted.source,
   };
@@ -860,6 +948,9 @@ async function verifyUserAccessToken(
   const result = await db.query(
     `
     SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at,
+           u.google_sub, u.google_email, u.password_enabled,
+           (COALESCE(u.password_hash, '') <> '') AS has_password_hash,
+           u.username_required,
            s.expires_at, s.encrypted_token, rt.revoked_at AS refresh_revoked_at, rt.expires_at AS refresh_expires_at
     FROM sessions s
     JOIN users u ON u.id = s.user_id
@@ -883,16 +974,10 @@ async function verifyUserAccessToken(
     await revokeUserAuthTokens(db, Number(row.id)).catch(() => {});
     return null;
   }
-  return mapUserRow(
-    row as {
-      id: number;
-      username: string;
-      email: string;
-      phone?: string | null;
-      balance_syp: string | number;
-      created_at: Date | string;
-    },
-  );
+  if (Boolean(row.username_required)) {
+    return null;
+  }
+  return mapUserRow(row as Parameters<typeof mapUserRow>[0]);
 }
 
 async function verifyAdminPinToken(
@@ -1323,6 +1408,13 @@ async function sendResendEmail(payload: {
   throw mapResendErrorToArabic(primaryResult);
 }
 
+const USERNAME_GATE_ALLOWED_PATHS = new Set([
+  '/api/auth/me',
+  '/api/auth/logout',
+  '/api/auth/refresh',
+  '/api/account/username',
+]);
+
 async function requireAuth(
   req: AuthedRequest,
   res: Response,
@@ -1362,6 +1454,9 @@ async function requireAuth(
     const result = await db.query(
       `
       SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at,
+             u.google_sub, u.google_email, u.password_enabled,
+             (COALESCE(u.password_hash, '') <> '') AS has_password_hash,
+             u.username_required,
              s.expires_at, s.encrypted_token, rt.revoked_at AS refresh_revoked_at, rt.expires_at AS refresh_expires_at
       FROM sessions s
       JOIN users u ON u.id = s.user_id
@@ -1403,13 +1498,24 @@ async function requireAuth(
       return;
     }
 
-    const mappedUser = mapUserRow(row);
+    const mappedUser = mapUserRow(row as Parameters<typeof mapUserRow>[0]);
     const maintenance = await getMaintenanceSettings();
     if (maintenance.enabled && !isUserAdminEmail(mappedUser.email)) {
       res.status(503).json({
         error: maintenance.message,
         maintenance: true,
         maintenanceMessage: maintenance.message,
+      });
+      return;
+    }
+
+    if (
+      mappedUser.usernameRequired &&
+      !USERNAME_GATE_ALLOWED_PATHS.has(req.path)
+    ) {
+      res.status(403).json({
+        error: 'يرجى تعيين اسم مستخدم لحسابك أولاً للمتابعة إلى المتجر.',
+        code: 'USERNAME_REQUIRED',
       });
       return;
     }
@@ -5787,6 +5893,11 @@ async function startServer() {
             u.balance_syp,
             u.is_banned,
             u.banned_at,
+            u.google_sub,
+            u.google_email,
+            u.password_enabled,
+            (COALESCE(u.password_hash, '') <> '') AS has_password_hash,
+            u.username_required,
             u.created_at,
             COALESCE(dep.deposits_count, 0) AS deposits_count,
             COALESCE(dep.approved_deposits_syp, 0) AS approved_deposits_syp,
@@ -6109,7 +6220,7 @@ async function startServer() {
         const passwordHash = hashPassword(newPassword);
         await withTransaction(async (client) => {
           await client.query(
-            `UPDATE users SET password_hash = $1 WHERE id = $2`,
+            `UPDATE users SET password_hash = $1, password_enabled = TRUE WHERE id = $2`,
             [passwordHash, targetId],
           );
           if (targetId !== req.user!.id) {
@@ -6120,7 +6231,7 @@ async function startServer() {
             [
               targetId,
               'تحديث كلمة المرور',
-              'تم تغيير كلمة مرور حسابك من قبل إدارة المتجر.',
+              'تم تعيين أو تغيير كلمة مرور حسابك من قبل إدارة المتجر.',
             ],
           );
         });
@@ -6128,7 +6239,241 @@ async function startServer() {
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           ok: true,
-          message: 'تم تغيير كلمة مرور المستخدم بنجاح.',
+          message: 'تم تحديث كلمة المرور وتفعيل الدخول بالبريد وكلمة المرور بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/users/:id/enable-password',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const newPassword =
+          typeof req.body?.newPassword === 'string'
+            ? req.body.newPassword
+            : '';
+        if (newPassword.length < 8 || newPassword.length > 128) {
+          res.status(400).json({
+            error: 'كلمة المرور الجديدة يجب أن تكون بين 8 و128 محرفاً',
+          });
+          return;
+        }
+
+        const db = await getDb();
+        const exists = await db.query(
+          `SELECT id FROM users WHERE id = $1 LIMIT 1`,
+          [targetId],
+        );
+        if (exists.rows.length === 0) {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+
+        const passwordHash = hashPassword(newPassword);
+        await withTransaction(async (client) => {
+          await client.query(
+            `UPDATE users SET password_hash = $1, password_enabled = TRUE WHERE id = $2`,
+            [passwordHash, targetId],
+          );
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              targetId,
+              'تم تفعيل الدخول بالبريد وكلمة المرور',
+              'تم تعيين كلمة مرور وتفعيل الدخول بالبريد الإلكتروني لحسابك من قبل الإدارة.',
+            ],
+          );
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          message: 'تم تعيين كلمة المرور وتفعيل تسجيل الدخول بالبريد الإلكتروني بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.delete(
+    '/api/admin/users/:id/google-link',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const outcome = await withTransaction(async (client) => {
+          const userRes = await client.query(
+            `
+            SELECT id, google_sub, password_enabled,
+                   (COALESCE(password_hash, '') <> '') AS has_password_hash
+            FROM users
+            WHERE id = $1
+            LIMIT 1
+            FOR UPDATE
+            `,
+            [targetId],
+          );
+          if (userRes.rows.length === 0) {
+            return {status: 'not_found' as const};
+          }
+          const row = userRes.rows[0];
+          if (!row.google_sub) {
+            return {status: 'not_linked' as const};
+          }
+          if (!Boolean(row.password_enabled) || !Boolean(row.has_password_hash)) {
+            return {status: 'last_method' as const};
+          }
+
+          await client.query(
+            `
+            UPDATE users
+            SET google_sub = NULL,
+                google_email = NULL,
+                google_linked_at = NULL
+            WHERE id = $1
+            `,
+            [targetId],
+          );
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              targetId,
+              'إلغاء ربط حساب Google',
+              'تم إلغاء ربط حساب Google من حسابك من قبل الإدارة. يمكنك تسجيل الدخول بالبريد وكلمة المرور.',
+            ],
+          );
+          return {status: 'ok' as const};
+        });
+
+        if (outcome.status === 'not_found') {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+        if (outcome.status === 'not_linked') {
+          res.status(400).json({error: 'هذا الحساب غير مرتبط بـ Google حالياً'});
+          return;
+        }
+        if (outcome.status === 'last_method') {
+          res.status(400).json({
+            error:
+              'لا يمكن إلغاء ربط Google لأن المستخدم لا يملك كلمة مرور مفعّلة. فعّل الدخول بالبريد وكلمة المرور أولاً.',
+          });
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          message: 'تم إلغاء ربط حساب Google عن المستخدم بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.delete(
+    '/api/admin/users/:id/password-login',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const outcome = await withTransaction(async (client) => {
+          const userRes = await client.query(
+            `
+            SELECT id, email, google_sub, password_enabled,
+                   (COALESCE(password_hash, '') <> '') AS has_password_hash
+            FROM users
+            WHERE id = $1
+            LIMIT 1
+            FOR UPDATE
+            `,
+            [targetId],
+          );
+          if (userRes.rows.length === 0) {
+            return {status: 'not_found' as const};
+          }
+          const row = userRes.rows[0];
+          if (
+            Number(row.id) === req.user!.id ||
+            isUserAdminEmail(String(row.email))
+          ) {
+            return {status: 'protected_admin' as const};
+          }
+          if (!Boolean(row.password_enabled) || !Boolean(row.has_password_hash)) {
+            return {status: 'already_disabled' as const};
+          }
+          if (!row.google_sub) {
+            return {status: 'no_google' as const};
+          }
+
+          await client.query(
+            `UPDATE users SET password_hash = '', password_enabled = FALSE WHERE id = $1`,
+            [targetId],
+          );
+          if (targetId !== req.user!.id) {
+            await revokeUserAuthTokens(client, targetId);
+          }
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              targetId,
+              'تعطيل الدخول بكلمة المرور',
+              'تم إلغاء ربط تسجيل الدخول بالبريد وكلمة المرور من قبل الإدارة. يمكنك تسجيل الدخول عبر Google.',
+            ],
+          );
+          return {status: 'ok' as const};
+        });
+
+        if (outcome.status === 'not_found') {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+        if (outcome.status === 'protected_admin') {
+          res.status(400).json({
+            error: 'لا يمكن إلغاء ربط الدخول بكلمة المرور لحساب الإدارة الرئيسي.',
+          });
+          return;
+        }
+        if (outcome.status === 'already_disabled') {
+          res.status(400).json({
+            error: 'الدخول بالبريد وكلمة المرور معطّل بالفعل لهذا الحساب.',
+          });
+          return;
+        }
+        if (outcome.status === 'no_google') {
+          res.status(400).json({
+            error:
+              'لا يمكن إلغاء ربط الدخول بالبريد وكلمة المرور لأن الحساب غير مرتبط بـ Google.',
+          });
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          message: 'تم إلغاء ربط تسجيل الدخول بالبريد وكلمة المرور بنجاح.',
         });
       } catch (err) {
         next(err);
@@ -6221,7 +6566,7 @@ async function startServer() {
         }
 
         const updated = await db.query(
-          `UPDATE users SET username = $1, username_lower = $2 WHERE id = $3 RETURNING id, username`,
+          `UPDATE users SET username = $1, username_lower = $2, username_required = FALSE WHERE id = $3 RETURNING id, username`,
           [username, usernameLower, targetId],
         );
         if (updated.rows.length === 0) {
@@ -6567,9 +6912,12 @@ async function startServer() {
 
         const insertedUser = await client.query(
           `
-          INSERT INTO users (username, username_lower, email, password_hash, balance_syp)
-          VALUES ($1, $2, $3, $4, 0)
-          RETURNING id, username, email, phone, balance_syp, created_at
+          INSERT INTO users (username, username_lower, email, password_hash, password_enabled, username_required, balance_syp)
+          VALUES ($1, $2, $3, $4, TRUE, FALSE, 0)
+          RETURNING id, username, email, phone, balance_syp,
+                    google_sub, google_email, password_enabled,
+                    (COALESCE(password_hash, '') <> '') AS has_password_hash,
+                    username_required, created_at
           `,
           [
             pending.username,
@@ -6657,7 +7005,9 @@ async function startServer() {
       const db = await getDb();
       const result = await db.query(
         `
-        SELECT id, username, email, phone, password_hash, balance_syp, is_banned, created_at
+        SELECT id, username, email, phone, password_hash, password_enabled,
+               google_sub, google_email, username_required,
+               balance_syp, is_banned, created_at
         FROM users
         WHERE username_lower = $1 OR email = $1
         LIMIT 1
@@ -6672,6 +7022,15 @@ async function startServer() {
       }
 
       const row = result.rows[0];
+      if (!Boolean(row.password_enabled) || !row.password_hash) {
+        crypto.scryptSync(password, 'dummy_salt_nexin_store', 64);
+        res.status(401).json({
+          error:
+            'هذا الحساب مسجل عبر Google ولم يتم تفعيل الدخول بكلمة المرور بعد. سجّل الدخول عبر Google ثم عيّن كلمة مرور من صفحة حسابي.',
+        });
+        return;
+      }
+
       if (!verifyPassword(password, row.password_hash)) {
         res.status(401).json({error: 'بيانات الدخول غير صحيحة'});
         return;
@@ -6714,7 +7073,7 @@ async function startServer() {
         refreshToken: tokens.refreshToken,
         expiresIn: ACCESS_TOKEN_MAX_AGE_SECONDS,
         refreshExpiresIn: REFRESH_TOKEN_MAX_AGE_SECONDS,
-        user: mapUserRow(row),
+        user: mapUserRow(row as Parameters<typeof mapUserRow>[0]),
       });
     } catch (err) {
       next(err);
@@ -6759,7 +7118,10 @@ async function startServer() {
           `
           SELECT rt.id AS refresh_id, rt.user_id, rt.family_id, rt.encrypted_token,
                  rt.revoked_at, rt.expires_at,
-                 u.id AS u_id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at
+                 u.id AS u_id, u.username, u.email, u.phone, u.balance_syp, u.is_banned,
+                 u.google_sub, u.google_email, u.password_enabled,
+                 (COALESCE(u.password_hash, '') <> '') AS has_password_hash,
+                 u.username_required, u.created_at
           FROM refresh_tokens rt
           JOIN users u ON u.id = rt.user_id
           WHERE rt.token_hash = $1 AND rt.user_id = $2
@@ -6850,6 +7212,13 @@ async function startServer() {
             email: String(row.email),
             phone: typeof row.phone === 'string' ? row.phone : '',
             balance_syp: row.balance_syp as string | number,
+            google_sub:
+              typeof row.google_sub === 'string' ? row.google_sub : null,
+            google_email:
+              typeof row.google_email === 'string' ? row.google_email : null,
+            password_enabled: Boolean(row.password_enabled),
+            has_password_hash: Boolean(row.has_password_hash),
+            username_required: Boolean(row.username_required),
             created_at: row.created_at as Date | string,
           }),
         };
@@ -7012,6 +7381,406 @@ async function startServer() {
     res.json({user: req.user});
   });
 
+  app.get('/api/auth/google/url', async (req, res, next) => {
+    try {
+      const {clientId, clientSecret} = getGoogleOAuthConfig();
+      if (!clientId || !clientSecret) {
+        res.status(500).json({
+          error:
+            'تسجيل الدخول عبر Google غير مفعّل بعد. يرجى ضبط GOOGLE_CLIENT_ID و GOOGLE_CLIENT_SECRET في إعدادات الخادم.',
+        });
+        return;
+      }
+
+      const rawIntent =
+        typeof req.query['intent'] === 'string'
+          ? req.query['intent'].trim().toLowerCase()
+          : 'login';
+      const intent: GoogleOAuthIntent =
+        rawIntent === 'link' ? 'link' : 'login';
+
+      let linkUserId: number | null = null;
+      if (intent === 'link') {
+        const session = await resolveAuthenticatedUserSession(req, res);
+        if (!session) {
+          res.status(401).json({error: 'يرجى تسجيل الدخول أولاً'});
+          return;
+        }
+        if (session.user.usernameRequired) {
+          res.status(403).json({
+            error: 'يرجى تعيين اسم مستخدم لحسابك أولاً للمتابعة إلى المتجر.',
+            code: 'USERNAME_REQUIRED',
+          });
+          return;
+        }
+        if (session.user.hasGoogle) {
+          res.status(400).json({
+            error: 'هذا الحساب مرتبط بالفعل بحساب Google.',
+          });
+          return;
+        }
+        linkUserId = session.user.id;
+      }
+
+      const redirectUri = getGoogleRedirectUri(req, '/auth/callback');
+      const {state, cookieNonce, codeChallenge, oidcNonce} =
+        createGoogleOAuthState({
+          intent,
+          linkUserId,
+          redirectUri,
+        });
+
+      setGoogleStateNonceCookie(req, res, cookieNonce);
+
+      const params = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        response_type: 'code',
+        scope: 'openid email profile',
+        state,
+        nonce: oidcNonce,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+        prompt: 'select_account',
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({url: `${GOOGLE_AUTHORIZE_URL}?${params.toString()}`});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+    const errorParam =
+      typeof req.query['error'] === 'string' ? req.query['error'].trim() : '';
+    const code =
+      typeof req.query['code'] === 'string' ? req.query['code'].trim() : '';
+    const state =
+      typeof req.query['state'] === 'string' ? req.query['state'].trim() : '';
+    const cookieNonce = extractGoogleStateNonceCookie(req);
+
+    clearGoogleStateNonceCookie(req, res);
+
+    if (errorParam) {
+      const friendlyError =
+        errorParam === 'access_denied'
+          ? 'تم إلغاء عملية المصادقة عبر Google.'
+          : 'تعذر إتمام المصادقة عبر Google.';
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderGoogleOAuthCallbackHtml(false, {
+            errorMessage: friendlyError,
+            intent: 'login',
+          }),
+        );
+      return;
+    }
+
+    const pendingState = consumeGoogleOAuthState(state, cookieNonce);
+    if (!code || !pendingState) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderGoogleOAuthCallbackHtml(false, {
+            errorMessage:
+              'انتهت صلاحية جلسة التحقق أو أن الرابط غير صالح، يرجى المحاولة مجدداً.',
+            intent: 'login',
+          }),
+        );
+      return;
+    }
+
+    const intent = pendingState.intent;
+    try {
+      const {clientId, clientSecret} = getGoogleOAuthConfig();
+      if (!clientId || !clientSecret) {
+        throw new Error('إعدادات Google OAuth غير مكتملة على الخادم');
+      }
+
+      const profile = await exchangeGoogleCodeForProfile({
+        code,
+        redirectUri: pendingState.redirectUri,
+        codeVerifier: pendingState.codeVerifier,
+        expectedNonce: pendingState.oidcNonce,
+        clientId,
+        clientSecret,
+      });
+
+      const maintenance = await getMaintenanceSettings();
+
+      if (intent === 'link') {
+        const targetUserId = pendingState.linkUserId;
+        if (!targetUserId) {
+          throw new Error('جلسة ربط الحساب غير صالحة');
+        }
+
+        const linkOutcome = await withTransaction(async (client) => {
+          const userRes = await client.query(
+            `
+            SELECT id, email, is_banned, google_sub
+            FROM users
+            WHERE id = $1
+            LIMIT 1
+            FOR UPDATE
+            `,
+            [targetUserId],
+          );
+          if (userRes.rows.length === 0) {
+            return {
+              status: 'error' as const,
+              message: 'الحساب المستهدف غير موجود.',
+            };
+          }
+
+          const targetRow = userRes.rows[0];
+          if (Boolean(targetRow.is_banned)) {
+            return {
+              status: 'error' as const,
+              message: 'تم حظر هذا الحساب من قبل الإدارة.',
+            };
+          }
+
+          if (
+            maintenance.enabled &&
+            !isUserAdminEmail(String(targetRow.email))
+          ) {
+            return {
+              status: 'error' as const,
+              message: maintenance.message,
+            };
+          }
+
+          if (
+            typeof targetRow.google_sub === 'string' &&
+            targetRow.google_sub.trim().length > 0 &&
+            targetRow.google_sub.trim() !== profile.sub
+          ) {
+            return {
+              status: 'error' as const,
+              message: 'هذا الحساب مرتبط بالفعل بحساب Google آخر.',
+            };
+          }
+
+          const subConflict = await client.query(
+            `SELECT id FROM users WHERE google_sub = $1 AND id <> $2 LIMIT 1`,
+            [profile.sub, targetUserId],
+          );
+          if (subConflict.rows.length > 0) {
+            return {
+              status: 'error' as const,
+              message: 'حساب Google هذا مرتبط بحساب مستخدم آخر بالفعل.',
+            };
+          }
+
+          const emailConflict = await client.query(
+            `SELECT id FROM users WHERE email = $1 AND id <> $2 LIMIT 1`,
+            [profile.email, targetUserId],
+          );
+          if (emailConflict.rows.length > 0) {
+            return {
+              status: 'error' as const,
+              message:
+                'البريد الإلكتروني لحساب Google هذا مسجل لحساب مستخدم آخر بالفعل.',
+            };
+          }
+
+          await client.query(
+            `
+            UPDATE users
+            SET google_sub = $1,
+                google_email = $2,
+                google_linked_at = COALESCE(google_linked_at, NOW())
+            WHERE id = $3
+            `,
+            [profile.sub, profile.email, targetUserId],
+          );
+
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              targetUserId,
+              'تم ربط حساب Google بنجاح',
+              `تم ربط حسابك ببريد Google (${profile.email}) بنجاح.`,
+            ],
+          );
+
+          return {status: 'ok' as const};
+        });
+
+        if (linkOutcome.status !== 'ok') {
+          res
+            .status(400)
+            .type('html')
+            .send(
+              renderGoogleOAuthCallbackHtml(false, {
+                errorMessage: linkOutcome.message,
+                intent: 'link',
+              }),
+            );
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res
+          .status(200)
+          .type('html')
+          .send(renderGoogleOAuthCallbackHtml(true, {intent: 'link'}));
+        return;
+      }
+
+      const loginOutcome = await withTransaction(async (client) => {
+        const existingRes = await client.query(
+          `
+          SELECT id, username, email, phone, password_hash, password_enabled,
+                 google_sub, google_email, username_required,
+                 balance_syp, is_banned, created_at
+          FROM users
+          WHERE google_sub = $1 OR email = $2
+          ORDER BY CASE WHEN google_sub = $1 THEN 0 ELSE 1 END
+          LIMIT 1
+          FOR UPDATE
+          `,
+          [profile.sub, profile.email],
+        );
+
+        let userId: number;
+
+        if (existingRes.rows.length > 0) {
+          const existing = existingRes.rows[0];
+          if (Boolean(existing.is_banned)) {
+            return {
+              status: 'error' as const,
+              message: 'تم حظر هذا الحساب من قبل الإدارة، لا يمكن تسجيل الدخول.',
+            };
+          }
+
+          if (
+            maintenance.enabled &&
+            !isUserAdminEmail(String(existing.email))
+          ) {
+            return {
+              status: 'error' as const,
+              message: maintenance.message,
+            };
+          }
+
+          userId = Number(existing.id);
+
+          if (!existing.google_sub) {
+            await client.query(
+              `
+              UPDATE users
+              SET google_sub = $1,
+                  google_email = $2,
+                  google_linked_at = NOW()
+              WHERE id = $3
+              `,
+              [profile.sub, profile.email, userId],
+            );
+          } else if (existing.google_email !== profile.email) {
+            await client.query(
+              `UPDATE users SET google_email = $1 WHERE id = $2`,
+              [profile.email, userId],
+            );
+          }
+        } else {
+          if (maintenance.enabled && !isUserAdminEmail(profile.email)) {
+            return {
+              status: 'error' as const,
+              message: maintenance.message,
+            };
+          }
+
+          let tempUsername = `pending_${crypto.randomBytes(6).toString('hex')}`;
+          const dupCheck = await client.query(
+            `SELECT id FROM users WHERE username_lower = $1 LIMIT 1`,
+            [tempUsername.toLowerCase()],
+          );
+          if (dupCheck.rows.length > 0) {
+            tempUsername = `pending_${crypto.randomBytes(8).toString('hex')}`;
+          }
+
+          const inserted = await client.query(
+            `
+            INSERT INTO users
+              (username, username_lower, email, password_hash, password_enabled,
+               google_sub, google_email, google_linked_at, username_required, balance_syp)
+            VALUES ($1, $2, $3, '', FALSE, $4, $5, NOW(), TRUE, 0)
+            RETURNING id
+            `,
+            [
+              tempUsername,
+              tempUsername.toLowerCase(),
+              profile.email,
+              profile.sub,
+              profile.email,
+            ],
+          );
+          userId = Number(inserted.rows[0].id);
+
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              userId,
+              'مرحباً بك في Nexin-Store',
+              'تم إنشاء حسابك عبر Google بنجاح. يرجى تعيين اسم مستخدم لإكمال تفعيل حسابك.',
+            ],
+          );
+        }
+
+        await client.query(
+          `DELETE FROM sessions WHERE user_id = $1 AND expires_at <= NOW()`,
+          [userId],
+        );
+        await client.query(
+          `DELETE FROM refresh_tokens WHERE user_id = $1 AND expires_at <= NOW()`,
+          [userId],
+        );
+        const tokens = await createEncryptedSessionPair(client, userId);
+        return {status: 'ok' as const, tokens};
+      });
+
+      if (loginOutcome.status !== 'ok') {
+        res
+          .status(403)
+          .type('html')
+          .send(
+            renderGoogleOAuthCallbackHtml(false, {
+              errorMessage: loginOutcome.message,
+              intent: 'login',
+            }),
+          );
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      setAuthCookies(req, res, loginOutcome.tokens, {partitioned: false});
+      res
+        .status(200)
+        .type('html')
+        .send(renderGoogleOAuthCallbackHtml(true, {intent: 'login'}));
+    } catch (err) {
+      console.error('Google OAuth callback error:', err);
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'تعذر إتمام تسجيل الدخول عبر Google';
+      res
+        .status(500)
+        .type('html')
+        .send(
+          renderGoogleOAuthCallbackHtml(false, {
+            errorMessage: message,
+            intent,
+          }),
+        );
+    }
+  });
+
   app.post('/api/auth/forgot-password', async (req, res, next) => {
     try {
       const maintenance = await getMaintenanceSettings();
@@ -7039,11 +7808,21 @@ async function startServer() {
 
       const db = await getDb();
       const userResult = await db.query(
-        `SELECT id, username, email FROM users WHERE email = $1 LIMIT 1`,
+        `
+        SELECT id, username, email, password_enabled,
+               (COALESCE(password_hash, '') <> '') AS has_password_hash
+        FROM users
+        WHERE email = $1
+        LIMIT 1
+        `,
         [email],
       );
 
-      if (userResult.rows.length > 0) {
+      if (
+        userResult.rows.length > 0 &&
+        Boolean(userResult.rows[0].password_enabled) &&
+        Boolean(userResult.rows[0].has_password_hash)
+      ) {
         const userRow = userResult.rows[0];
         const resetCode = generateSixDigitCode();
         const codeHash = hashToken(resetCode);
@@ -7138,6 +7917,7 @@ async function startServer() {
           FROM password_reset_tokens prt
           JOIN users u ON u.id = prt.user_id
           WHERE u.email = $1
+            AND u.password_enabled = TRUE
             AND prt.used_at IS NULL
             AND prt.expires_at > NOW()
           ORDER BY prt.created_at DESC
@@ -7244,6 +8024,463 @@ async function startServer() {
       next(err);
     }
   });
+
+  app.post(
+    '/api/account/username',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const currentUser = req.user!;
+        if (!currentUser.usernameRequired) {
+          res.status(400).json({
+            error: 'تم تعيين اسم المستخدم لهذا الحساب مسبقاً.',
+          });
+          return;
+        }
+
+        const username =
+          typeof req.body?.username === 'string'
+            ? req.body.username.trim()
+            : '';
+        if (!USERNAME_REGEX.test(username)) {
+          res.status(400).json({
+            error:
+              'اسم المستخدم يجب أن يكون بين 3 و30 حرفاً (أحرف إنجليزية، أرقام، أو _ . - فقط)',
+          });
+          return;
+        }
+
+        const usernameLower = username.toLowerCase();
+        const outcome = await withTransaction(async (client) => {
+          const conflict = await client.query(
+            `SELECT id FROM users WHERE username_lower = $1 AND id <> $2 LIMIT 1`,
+            [usernameLower, currentUser.id],
+          );
+          if (conflict.rows.length > 0) {
+            return {status: 'conflict' as const};
+          }
+
+          const updated = await client.query(
+            `
+            UPDATE users
+            SET username = $1,
+                username_lower = $2,
+                username_required = FALSE
+            WHERE id = $3
+            RETURNING id, username, email, phone, balance_syp,
+                      google_sub, google_email, password_enabled,
+                      (COALESCE(password_hash, '') <> '') AS has_password_hash,
+                      username_required, created_at
+            `,
+            [username, usernameLower, currentUser.id],
+          );
+          if (updated.rows.length === 0) {
+            return {status: 'not_found' as const};
+          }
+
+          return {
+            status: 'ok' as const,
+            user: mapUserRow(updated.rows[0] as Parameters<typeof mapUserRow>[0]),
+          };
+        });
+
+        if (outcome.status === 'conflict') {
+          res.status(409).json({
+            error: 'اسم المستخدم مستخدم بالفعل، يرجى اختيار اسم آخر.',
+          });
+          return;
+        }
+        if (outcome.status === 'not_found') {
+          res.status(404).json({error: 'الحساب غير موجود'});
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          user: outcome.user,
+          message: 'تم حفظ اسم المستخدم بنجاح، أهلاً بك في Nexin-Store!',
+        });
+      } catch (err) {
+        const pgCode = (err as {code?: string})?.code;
+        if (pgCode === '23505') {
+          res.status(409).json({
+            error: 'اسم المستخدم مستخدم بالفعل، يرجى اختيار اسم آخر.',
+          });
+          return;
+        }
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/account/password/enable',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const currentUser = req.user!;
+        const newPassword =
+          typeof req.body?.newPassword === 'string'
+            ? req.body.newPassword
+            : '';
+
+        if (newPassword.length < 8 || newPassword.length > 128) {
+          res.status(400).json({
+            error: 'كلمة المرور يجب أن تكون بين 8 و128 محرفاً.',
+          });
+          return;
+        }
+
+        const passwordHash = hashPassword(newPassword);
+        const outcome = await withTransaction(async (client) => {
+          const userRes = await client.query(
+            `
+            SELECT id, password_enabled,
+                   (COALESCE(password_hash, '') <> '') AS has_password_hash
+            FROM users
+            WHERE id = $1
+            LIMIT 1
+            FOR UPDATE
+            `,
+            [currentUser.id],
+          );
+          if (userRes.rows.length === 0) {
+            return {status: 'not_found' as const};
+          }
+          const row = userRes.rows[0];
+          if (Boolean(row.password_enabled) && Boolean(row.has_password_hash)) {
+            return {status: 'already_enabled' as const};
+          }
+
+          const updated = await client.query(
+            `
+            UPDATE users
+            SET password_hash = $1,
+                password_enabled = TRUE
+            WHERE id = $2
+            RETURNING id, username, email, phone, balance_syp,
+                      google_sub, google_email, password_enabled,
+                      (COALESCE(password_hash, '') <> '') AS has_password_hash,
+                      username_required, created_at
+            `,
+            [passwordHash, currentUser.id],
+          );
+
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              currentUser.id,
+              'تم تفعيل الدخول بالبريد وكلمة المرور',
+              'أصبح بإمكانك الآن تسجيل الدخول باستخدام بريدك الإلكتروني أو اسم المستخدم وكلمة المرور.',
+            ],
+          );
+
+          return {
+            status: 'ok' as const,
+            user: mapUserRow(updated.rows[0] as Parameters<typeof mapUserRow>[0]),
+          };
+        });
+
+        if (outcome.status === 'not_found') {
+          res.status(404).json({error: 'الحساب غير موجود'});
+          return;
+        }
+        if (outcome.status === 'already_enabled') {
+          res.status(400).json({
+            error:
+              'الدخول بكلمة المرور مفعّل بالفعل، يمكنك استخدام خيار تغيير كلمة المرور.',
+          });
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          user: outcome.user,
+          message:
+            'تم تعيين كلمة المرور وتفعيل الدخول بالبريد الإلكتروني وكلمة المرور بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/account/password/request-change-code',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const currentUser = req.user!;
+        if (!currentUser.hasPassword) {
+          res.status(400).json({
+            error: 'يرجى تعيين كلمة مرور للحساب أولاً.',
+          });
+          return;
+        }
+
+        if (!getResendApiKey()) {
+          throw new EmailServiceNotConfiguredError();
+        }
+
+        const db = await getDb();
+        const recentRes = await db.query(
+          `
+          SELECT id
+          FROM password_change_tokens
+          WHERE user_id = $1
+            AND used_at IS NULL
+            AND created_at > NOW() - INTERVAL '45 seconds'
+          LIMIT 1
+          `,
+          [currentUser.id],
+        );
+        if (recentRes.rows.length > 0) {
+          res.status(429).json({
+            error:
+              'تم إرسال رمز التحقق مؤخراً، يرجى الانتظار 45 ثانية قبل طلب رمز جديد.',
+          });
+          return;
+        }
+
+        const code = generateSixDigitCode();
+        const codeHash = hashToken(code);
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+        const tokenId = await withTransaction(async (client) => {
+          await client.query(
+            `UPDATE password_change_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL`,
+            [currentUser.id],
+          );
+          const inserted = await client.query(
+            `INSERT INTO password_change_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3) RETURNING id`,
+            [currentUser.id, codeHash, expiresAt],
+          );
+          return Number(inserted.rows[0].id);
+        });
+
+        try {
+          await sendResendEmail({
+            to: currentUser.email,
+            subject: 'رمز تأكيد تغيير كلمة المرور - Nexin-Store',
+            text: `مرحباً ${currentUser.username}، رمز تأكيد تغيير كلمة المرور لحسابك في Nexin-Store هو: ${code} (صالح لمدة 10 دقائق).`,
+            html: buildCodeEmailHtml({
+              heading: 'تأكيد تغيير كلمة المرور',
+              intro: `مرحباً ${currentUser.username}، أدخل الرمز التالي لإتمام تغيير كلمة المرور لحسابك:`,
+              code,
+              expiryText:
+                'هذا الرمز صالح لمدة 10 دقائق فقط. إذا لم تطلب تغيير كلمة المرور فتجاهل هذه الرسالة.',
+            }),
+            idempotencyKey: `change-password-${tokenId}`,
+          });
+        } catch (mailErr) {
+          await db
+            .query(`DELETE FROM password_change_tokens WHERE id = $1`, [
+              tokenId,
+            ])
+            .catch(() => {});
+          throw mailErr;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          message:
+            'تم إرسال رمز التحقق المكون من 6 أرقام إلى بريدك الإلكتروني.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/account/password/change',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const currentUser = req.user!;
+        if (!currentUser.hasPassword) {
+          res.status(400).json({
+            error: 'يرجى تعيين كلمة مرور للحساب أولاً.',
+          });
+          return;
+        }
+
+        const currentPassword =
+          typeof req.body?.currentPassword === 'string'
+            ? req.body.currentPassword
+            : '';
+        const code =
+          typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+        const newPassword =
+          typeof req.body?.newPassword === 'string'
+            ? req.body.newPassword
+            : '';
+        const explicitMethod =
+          req.body?.method === 'current-password' ||
+          req.body?.method === 'email-code'
+            ? req.body.method
+            : code
+              ? 'email-code'
+              : 'current-password';
+
+        if (newPassword.length < 8 || newPassword.length > 128) {
+          res.status(400).json({
+            error: 'كلمة المرور الجديدة يجب أن تكون بين 8 و128 محرفاً.',
+          });
+          return;
+        }
+
+        if (explicitMethod === 'current-password') {
+          if (!currentPassword) {
+            res.status(400).json({
+              error: 'يرجى إدخال كلمة المرور الحالية.',
+            });
+            return;
+          }
+        } else if (!SIX_DIGIT_CODE_REGEX.test(code)) {
+          res.status(400).json({
+            error: 'يرجى إدخال رمز التحقق المكون من 6 أرقام.',
+          });
+          return;
+        }
+
+        const newPasswordHash = hashPassword(newPassword);
+        const providedCodeHash = code ? hashToken(code) : '';
+
+        const outcome = await withTransaction(async (client) => {
+          const userRes = await client.query(
+            `
+            SELECT id, password_hash, password_enabled
+            FROM users
+            WHERE id = $1
+            LIMIT 1
+            FOR UPDATE
+            `,
+            [currentUser.id],
+          );
+          if (userRes.rows.length === 0) {
+            return {status: 'not_found' as const};
+          }
+          const userRow = userRes.rows[0];
+          if (!Boolean(userRow.password_enabled) || !userRow.password_hash) {
+            return {status: 'no_password' as const};
+          }
+
+          if (explicitMethod === 'current-password') {
+            if (!verifyPassword(currentPassword, String(userRow.password_hash))) {
+              return {status: 'wrong_password' as const};
+            }
+          } else {
+            const tokenRes = await client.query(
+              `
+              SELECT id, token_hash, attempts
+              FROM password_change_tokens
+              WHERE user_id = $1
+                AND used_at IS NULL
+                AND expires_at > NOW()
+              ORDER BY created_at DESC
+              LIMIT 1
+              FOR UPDATE
+              `,
+              [currentUser.id],
+            );
+            if (tokenRes.rows.length === 0) {
+              return {status: 'invalid_code' as const};
+            }
+            const tokenRow = tokenRes.rows[0];
+            if (Number(tokenRow.attempts) >= MAX_CODE_ATTEMPTS) {
+              await client.query(
+                `UPDATE password_change_tokens SET used_at = NOW() WHERE id = $1`,
+                [tokenRow.id],
+              );
+              return {status: 'too_many_attempts' as const};
+            }
+            if (!constantTimeHashEquals(providedCodeHash, tokenRow.token_hash)) {
+              await client.query(
+                `UPDATE password_change_tokens SET attempts = attempts + 1 WHERE id = $1`,
+                [tokenRow.id],
+              );
+              return {status: 'invalid_code' as const};
+            }
+            await client.query(
+              `UPDATE password_change_tokens SET used_at = NOW() WHERE id = $1`,
+              [tokenRow.id],
+            );
+          }
+
+          await client.query(
+            `UPDATE users SET password_hash = $1, password_enabled = TRUE WHERE id = $2`,
+            [newPasswordHash, currentUser.id],
+          );
+
+          if (req.tokenHash) {
+            await client.query(
+              `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`,
+              [currentUser.id, req.tokenHash],
+            );
+            await client.query(
+              `
+              UPDATE refresh_tokens
+              SET revoked_at = NOW()
+              WHERE user_id = $1
+                AND revoked_at IS NULL
+                AND id NOT IN (
+                  SELECT refresh_token_id
+                  FROM sessions
+                  WHERE token_hash = $2 AND refresh_token_id IS NOT NULL
+                )
+              `,
+              [currentUser.id, req.tokenHash],
+            );
+          }
+
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              currentUser.id,
+              'تم تغيير كلمة المرور',
+              'تم تحديث كلمة مرور حسابك بنجاح.',
+            ],
+          );
+
+          return {status: 'ok' as const};
+        });
+
+        if (outcome.status === 'not_found') {
+          res.status(404).json({error: 'الحساب غير موجود'});
+          return;
+        }
+        if (outcome.status === 'no_password') {
+          res.status(400).json({error: 'يرجى تعيين كلمة مرور للحساب أولاً.'});
+          return;
+        }
+        if (outcome.status === 'wrong_password') {
+          res.status(400).json({error: 'كلمة المرور الحالية غير صحيحة.'});
+          return;
+        }
+        if (outcome.status === 'too_many_attempts') {
+          res.status(429).json({
+            error: 'تم تجاوز عدد المحاولات المسموح به، يرجى طلب رمز جديد.',
+          });
+          return;
+        }
+        if (outcome.status === 'invalid_code') {
+          res.status(400).json({
+            error: 'رمز التحقق غير صحيح أو منتهي الصلاحية.',
+          });
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          message: 'تم تغيير كلمة المرور بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   app.post(
     '/api/account/delete/request-code',
@@ -7507,8 +8744,9 @@ async function startServer() {
   const supportChatHub = new SupportChatHub({
     getDb,
     withTransaction,
-    requireAuth,
-    requireAdminAuth,
+    requireAuth: (req, res, next) => requireAuth(req as AuthedRequest, res, next),
+    requireAdminAuth: (req, res, next) =>
+      requireAdminAuth(req as AdminAuthedRequest, res, next),
     hasValidCookieMutationOrigin,
     extractAccessTokenFromUpgrade: (req) =>
       extractNamedCookieFromHeader(req.headers.cookie, SESSION_COOKIE_NAME),

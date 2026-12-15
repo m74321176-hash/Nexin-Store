@@ -78,6 +78,7 @@ function shouldAttemptTokenRefresh(url: string, errorMessage?: string): boolean 
     url.startsWith('/api/auth/register/') ||
     url.startsWith('/api/auth/forgot-password') ||
     url.startsWith('/api/auth/reset-password') ||
+    (url.startsWith('/api/auth/google/') && !url.includes('intent=link')) ||
     url.startsWith('/api/admin/login') ||
     url.startsWith('/api/admin/claim') ||
     url.startsWith('/api/admin/logout') ||
@@ -277,11 +278,68 @@ export async function logoutAccount(token?: string | null) {
   }
 }
 
+export function getGoogleAuthUrl(
+  intent: 'login' | 'link' = 'login',
+  token?: string | null,
+) {
+  return requestJson<{url: string}>(
+    `/api/auth/google/url?intent=${encodeURIComponent(intent)}`,
+    {method: 'GET'},
+    intent === 'link' ? token : undefined,
+  );
+}
+
 export function fetchCurrentSession() {
   return requestJson<{user: UserProfile}>(
     '/api/auth/me',
     {method: 'GET'},
     COOKIE_SESSION_TOKEN,
+  );
+}
+
+export function completeGoogleUsername(token: string, username: string) {
+  return requestJson<{user: UserProfile; message: string}>(
+    '/api/account/username',
+    {
+      method: 'POST',
+      body: JSON.stringify({username}),
+    },
+    token,
+  );
+}
+
+export function enableAccountPassword(token: string, newPassword: string) {
+  return requestJson<{user: UserProfile; message: string}>(
+    '/api/account/password/enable',
+    {
+      method: 'POST',
+      body: JSON.stringify({newPassword}),
+    },
+    token,
+  );
+}
+
+export function requestPasswordChangeCode(token: string) {
+  return requestJson<{message: string}>(
+    '/api/account/password/request-change-code',
+    {method: 'POST'},
+    token,
+  );
+}
+
+export function changeAccountPassword(
+  token: string,
+  payload:
+    | {method: 'current-password'; currentPassword: string; newPassword: string}
+    | {method: 'email-code'; code: string; newPassword: string},
+) {
+  return requestJson<{ok: boolean; message: string}>(
+    '/api/account/password/change',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    token,
   );
 }
 
@@ -799,6 +857,53 @@ export function updateAdminUserPassword(
       method: 'PATCH',
       headers: adminHeaders(adminToken),
       body: JSON.stringify({newPassword}),
+    },
+    authToken,
+  );
+}
+
+export function enableAdminUserPassword(
+  userId: number,
+  newPassword: string,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; message: string}>(
+    `/api/admin/users/${userId}/enable-password`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({newPassword}),
+    },
+    authToken,
+  );
+}
+
+export function unlinkAdminUserGoogle(
+  userId: number,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; message: string}>(
+    `/api/admin/users/${userId}/google-link`,
+    {
+      method: 'DELETE',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function disableAdminUserPassword(
+  userId: number,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; message: string}>(
+    `/api/admin/users/${userId}/password-login`,
+    {
+      method: 'DELETE',
+      headers: adminHeaders(adminToken),
     },
     authToken,
   );

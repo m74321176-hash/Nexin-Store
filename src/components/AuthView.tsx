@@ -1,4 +1,4 @@
-import {FormEvent, useState} from 'react';
+import {FormEvent, useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -11,12 +11,14 @@ import {
   User,
 } from 'lucide-react';
 import {
+  COOKIE_SESSION_TOKEN,
   confirmPasswordReset,
   loginAccount,
   requestPasswordReset,
   requestRegisterCode,
   verifyRegisterCode,
 } from '../api';
+import {runGoogleOAuthPopup} from '../lib/googlePopup';
 import type {AuthMode, UserProfile} from '../types';
 
 interface AuthViewProps {
@@ -51,8 +53,40 @@ export function AuthView({
   const [resetCompleted, setResetCompleted] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const googleCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      googleCleanupRef.current?.();
+      googleCleanupRef.current = null;
+    };
+  }, []);
+
+  async function handleGoogleAuth() {
+    if (submitting || googleLoading) return;
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setGoogleLoading(true);
+    googleCleanupRef.current?.();
+    const cancel = await runGoogleOAuthPopup({
+      intent: 'login',
+      onSuccess: (loggedUser) => {
+        if (loggedUser) {
+          onAuthSuccess(COOKIE_SESSION_TOKEN, loggedUser);
+        }
+      },
+      onError: (msg) => {
+        setErrorMessage(msg);
+      },
+      onFinish: () => {
+        setGoogleLoading(false);
+      },
+    });
+    googleCleanupRef.current = cancel;
+  }
 
   function switchMode(nextMode: AuthMode) {
     setErrorMessage(null);
@@ -402,10 +436,47 @@ export function AuthView({
 
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || googleLoading}
             className="mt-1 w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
           >
             {submitting ? 'جارٍ تسجيل الدخول...' : 'تسجيل الدخول'}
+          </button>
+
+          <div className="relative flex items-center py-1">
+            <div className="flex-1 border-t border-[#efe7d4] dark:border-[#d4af37]/15" />
+            <span className="px-3 text-[11px] font-medium text-[#655942] dark:text-[#a89f8d]">
+              أو
+            </span>
+            <div className="flex-1 border-t border-[#efe7d4] dark:border-[#d4af37]/15" />
+          </div>
+
+          <button
+            type="button"
+            disabled={submitting || googleLoading}
+            onClick={() => void handleGoogleAuth()}
+            className="w-full h-11 px-4 inline-flex items-center justify-center gap-2.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+          >
+            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="#4285F4"
+                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.08.72-2.46 1.15-4.22 1.15-3.24 0-5.99-2.19-6.97-5.14H1.02v3.14C3.03 21.14 7.21 24 12 24Z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5.03 14a7.17 7.17 0 0 1 0-4.57V6.29H1.02a11.99 11.99 0 0 0 0 10.85L5.03 14Z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.75c1.79 0 3.4.62 4.66 1.82l3.5-3.5C18.07 1.19 15.3 0 12 0 7.21 0 3.03 2.86 1.02 7.01l4.01 3.14C6.01 6.94 8.76 4.75 12 4.75Z"
+              />
+            </svg>
+            <span>
+              {googleLoading ? 'جارٍ المتابعة عبر Google...' : 'تسجيل الدخول عبر Google'}
+            </span>
           </button>
         </form>
       )}
@@ -509,10 +580,47 @@ export function AuthView({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || googleLoading}
               className="mt-1 w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
             >
               {submitting ? 'جارٍ إرسال الرمز...' : 'إرسال رمز التحقق'}
+            </button>
+
+            <div className="relative flex items-center py-1">
+              <div className="flex-1 border-t border-[#efe7d4] dark:border-[#d4af37]/15" />
+              <span className="px-3 text-[11px] font-medium text-[#655942] dark:text-[#a89f8d]">
+                أو
+              </span>
+              <div className="flex-1 border-t border-[#efe7d4] dark:border-[#d4af37]/15" />
+            </div>
+
+            <button
+              type="button"
+              disabled={submitting || googleLoading}
+              onClick={() => void handleGoogleAuth()}
+              className="w-full h-11 px-4 inline-flex items-center justify-center gap-2.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+            >
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 24c3.3 0 6.08-1.09 8.1-2.96l-3.88-3.05c-1.08.72-2.46 1.15-4.22 1.15-3.24 0-5.99-2.19-6.97-5.14H1.02v3.14C3.03 21.14 7.21 24 12 24Z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.03 14a7.17 7.17 0 0 1 0-4.57V6.29H1.02a11.99 11.99 0 0 0 0 10.85L5.03 14Z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 4.75c1.79 0 3.4.62 4.66 1.82l3.5-3.5C18.07 1.19 15.3 0 12 0 7.21 0 3.03 2.86 1.02 7.01l4.01 3.14C6.01 6.94 8.76 4.75 12 4.75Z"
+                />
+              </svg>
+              <span>
+                {googleLoading ? 'جارٍ المتابعة عبر Google...' : 'إنشاء حساب أو الدخول عبر Google'}
+              </span>
             </button>
           </form>
         ) : (

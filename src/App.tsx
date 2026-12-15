@@ -34,9 +34,11 @@ import {
   logoutAccount,
   markNotificationRead,
 } from './api';
+import {AccountSecuritySection} from './components/AccountSecuritySection';
 import {CACHED_NEWS_KEY} from './components/AdminNewsTab';
 import {AdminView} from './components/AdminView';
 import {AuthView} from './components/AuthView';
+import {CompleteUsernameView} from './components/CompleteUsernameView';
 import {DeleteAccountModal} from './components/DeleteAccountModal';
 import {DepositHistoryView} from './components/DepositHistoryView';
 import {DepositView} from './components/DepositView';
@@ -573,7 +575,10 @@ export default function App() {
     if (isAdminRoute) return;
     let active = true;
     const epoch = sessionEpochRef.current;
-    const hadOptimisticUser = Boolean(initialCachedUserRef.current);
+    const hadOptimisticUser = Boolean(
+      initialCachedUserRef.current &&
+        !initialCachedUserRef.current.usernameRequired,
+    );
 
     if (hadOptimisticUser) {
       void Promise.all([
@@ -591,7 +596,7 @@ export default function App() {
         setUser(res.user);
         writeCachedUser(res.user);
         setAuthNotice(null);
-        if (!hadOptimisticUser) {
+        if (!hadOptimisticUser && !res.user.usernameRequired) {
           void Promise.all([
             loadAccountData(COOKIE_SESSION_TOKEN),
             loadSections(COOKIE_SESSION_TOKEN),
@@ -616,9 +621,16 @@ export default function App() {
   }, [clearClientSessionState, isAdminRoute, loadAccountData, loadSections]);
 
   useEffect(() => {
-    if (isAdminRoute || !authToken || !user) return;
+    if (isAdminRoute || !authToken || !user || user.usernameRequired) return;
     void loadAccountData(authToken);
-  }, [activeTab, authToken, isAdminRoute, loadAccountData, user?.id]);
+  }, [
+    activeTab,
+    authToken,
+    isAdminRoute,
+    loadAccountData,
+    user?.id,
+    user?.usernameRequired,
+  ]);
 
   function openAuthPage(mode: AuthMode, noticeMessage?: string) {
     setAuthMode(mode);
@@ -634,7 +646,9 @@ export default function App() {
     writeCachedUser(loggedInUser);
     setAuthNotice(null);
     setActiveTab('home');
-    await Promise.all([loadAccountData(token), loadSections(token)]);
+    if (!loggedInUser.usernameRequired) {
+      await Promise.all([loadAccountData(token), loadSections(token)]);
+    }
   }
 
   async function handleLogout() {
@@ -732,10 +746,12 @@ export default function App() {
 
   const hasUnreadNotifications = notifications.some((item) => !item.isRead);
 
+  const needsUsernameSetup = Boolean(user && user.usernameRequired);
+
   return (
     <div
       className={`min-h-screen flex flex-col bg-[#fcfbf8] dark:bg-[#0a0a09] text-[#161410] dark:text-[#f6f2e9] transition-colors duration-200 selection:bg-[#9c6f19] selection:text-white dark:selection:bg-[#d4af37] dark:selection:text-[#0a0a09] ${
-        user ? 'pb-[62px] sm:pb-16' : ''
+        user && !needsUsernameSetup ? 'pb-[62px] sm:pb-16' : ''
       }`}
     >
       <header className="sticky top-0 z-30 w-full bg-white/90 dark:bg-[#0f0e0c]/90 backdrop-blur-md border-b border-[#e8dfc8] dark:border-[#d4af37]/20 transition-colors duration-200">
@@ -744,6 +760,7 @@ export default function App() {
             href="/"
             onClick={(e) => {
               e.preventDefault();
+              if (needsUsernameSetup) return;
               setSelectedSection(null);
               setActiveTab('home');
             }}
@@ -762,7 +779,7 @@ export default function App() {
           </a>
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-            {user && (
+            {user && !needsUsernameSetup && (
               <div className="relative shrink-0">
                 <div className="inline-flex items-center h-[40px] p-1 rounded-full border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#f4eedf] dark:bg-[#171410] hover:border-[#cbb57e] dark:hover:border-[#d4af37]/50 transition-colors duration-200">
                   <div
@@ -861,6 +878,24 @@ export default function App() {
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_55%_45%_at_50%_50%,rgba(200,155,60,0.09),transparent_70%)] dark:bg-[radial-gradient(ellipse_55%_45%_at_50%_50%,rgba(212,175,55,0.11),transparent_70%)]"
         />
 
+        {needsUsernameSetup && user && authToken ? (
+          <CompleteUsernameView
+            user={user}
+            authToken={authToken}
+            loggingOut={loggingOut}
+            onCompleted={(updatedUser) => {
+              setUser(updatedUser);
+              writeCachedUser(updatedUser);
+              setActiveTab('home');
+              void Promise.all([
+                loadAccountData(authToken),
+                loadSections(authToken),
+              ]);
+            }}
+            onLogout={() => void handleLogout()}
+          />
+        ) : (
+          <>
         {activeTab === 'home' &&
           (user ? (
             selectedSection && authToken ? (
@@ -1082,6 +1117,18 @@ export default function App() {
                     </span>
                   </div>
                 </div>
+
+                {authToken && (
+                  <AccountSecuritySection
+                    user={user}
+                    authToken={authToken}
+                    onUserUpdated={(nextUser) => {
+                      setUser(nextUser);
+                      writeCachedUser(nextUser);
+                    }}
+                    onRefreshAccount={() => loadAccountData(authToken)}
+                  />
+                )}
 
                 <div className="pt-6 flex flex-col gap-3">
                   <button
@@ -1313,9 +1360,11 @@ export default function App() {
               notice="سجّل الدخول لعرض إشعاراتك"
             />
           ))}
+          </>
+        )}
       </main>
 
-      {user && (
+      {user && !needsUsernameSetup && (
         <nav
           dir="rtl"
           aria-label="التنقل السفلي"
@@ -1414,7 +1463,7 @@ export default function App() {
         </nav>
       )}
 
-      {deleteAccountOpen && user && authToken && (
+      {deleteAccountOpen && user && !needsUsernameSetup && authToken && (
         <DeleteAccountModal
           user={user}
           authToken={authToken}

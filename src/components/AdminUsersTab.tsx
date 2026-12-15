@@ -5,6 +5,7 @@ import {
   Bell,
   CheckCircle2,
   KeyRound,
+  Link2Off,
   Mail,
   Minus,
   Phone,
@@ -18,9 +19,12 @@ import {
 import {
   adjustAdminUserBalance,
   deleteAdminUser,
+  disableAdminUserPassword,
+  enableAdminUserPassword,
   fetchAdminUsers,
   sendAdminUserNotification,
   setAdminUserBan,
+  unlinkAdminUserGoogle,
   updateAdminUserEmail,
   updateAdminUserPassword,
   updateAdminUserPhone,
@@ -47,6 +51,16 @@ function formatDate(iso: string): string {
     hour: '2-digit',
     minute: '2-digit',
   }).format(date);
+}
+
+function getAuthMethodLabel(userItem: AdminUserItem): string {
+  if (userItem.hasGoogle && userItem.hasPassword) {
+    return 'Google + البريد';
+  }
+  if (userItem.hasGoogle) {
+    return 'Google فقط';
+  }
+  return 'البريد وكلمة المرور';
 }
 
 export function AdminUsersTab({
@@ -81,6 +95,7 @@ export function AdminUsersTab({
   const [emailInput, setEmailInput] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
+  const [enablePasswordInput, setEnablePasswordInput] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const [actionBusy, setActionBusy] = useState<string | null>(null);
@@ -127,6 +142,7 @@ export function AdminUsersTab({
     setEmailInput(userItem.email);
     setPhoneInput(userItem.phone);
     setPasswordInput('');
+    setEnablePasswordInput('');
     setConfirmDelete(false);
     setDrawerFeedback(null);
   }
@@ -334,10 +350,94 @@ export function AdminUsersTab({
       );
       setPasswordInput('');
       setDrawerFeedback({type: 'success', text: res.message});
+      await loadUsers();
     } catch (err) {
       setDrawerFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'تعذر تغيير كلمة المرور',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
+  async function handleEnablePasswordSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!selectedUser || actionBusy) return;
+    if (enablePasswordInput.length < 8) {
+      setDrawerFeedback({
+        type: 'error',
+        text: 'كلمة المرور يجب أن تكون 8 أحرف على الأقل.',
+      });
+      return;
+    }
+
+    setActionBusy('enable-password');
+    setDrawerFeedback(null);
+    try {
+      const res = await enableAdminUserPassword(
+        selectedUser.id,
+        enablePasswordInput,
+        authToken,
+        adminToken,
+      );
+      setEnablePasswordInput('');
+      setDrawerFeedback({type: 'success', text: res.message});
+      await loadUsers();
+    } catch (err) {
+      setDrawerFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'تعذر تفعيل الدخول بالبريد وكلمة المرور',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
+  async function handleUnlinkGoogle() {
+    if (!selectedUser || actionBusy) return;
+    setActionBusy('unlink-google');
+    setDrawerFeedback(null);
+    try {
+      const res = await unlinkAdminUserGoogle(
+        selectedUser.id,
+        authToken,
+        adminToken,
+      );
+      setDrawerFeedback({type: 'success', text: res.message});
+      await loadUsers();
+    } catch (err) {
+      setDrawerFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'تعذر إلغاء ربط Google',
+      });
+    } finally {
+      setActionBusy(null);
+    }
+  }
+
+  async function handleDisablePasswordLogin() {
+    if (!selectedUser || actionBusy) return;
+    setActionBusy('disable-password');
+    setDrawerFeedback(null);
+    try {
+      const res = await disableAdminUserPassword(
+        selectedUser.id,
+        authToken,
+        adminToken,
+      );
+      setDrawerFeedback({type: 'success', text: res.message});
+      await loadUsers();
+    } catch (err) {
+      setDrawerFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'تعذر إلغاء ربط الدخول بالبريد وكلمة المرور',
       });
     } finally {
       setActionBusy(null);
@@ -515,6 +615,7 @@ export function AdminUsersTab({
                 <tr className="border-b border-[#efe7d4] dark:border-[#d4af37]/15 text-[11px] font-semibold text-[#655942] dark:text-[#a89f8d] bg-[#faf7ef] dark:bg-[#171410]">
                   <th className="py-3 px-4">المستخدم</th>
                   <th className="py-3 px-4">البريد والرقم</th>
+                  <th className="py-3 px-4">طريقة التسجيل</th>
                   <th className="py-3 px-4">الرصيد (SYP)</th>
                   <th className="py-3 px-4">الحالة</th>
                   <th className="py-3 px-4">تاريخ التسجيل</th>
@@ -553,6 +654,16 @@ export function AdminUsersTab({
                       >
                         {u.phone || 'بدون رقم'}
                       </div>
+                    </td>
+                    <td className="py-3.5 px-4">
+                      <div className="font-medium text-[#161410] dark:text-[#f6f2e9] whitespace-nowrap">
+                        {getAuthMethodLabel(u)}
+                      </div>
+                      {u.usernameRequired && (
+                        <div className="text-[11px] text-amber-700 dark:text-amber-400 whitespace-nowrap">
+                          بانتظار اسم المستخدم
+                        </div>
+                      )}
                     </td>
                     <td
                       dir="ltr"
@@ -632,6 +743,15 @@ export function AdminUsersTab({
                   </div>
                   <div dir="ltr" className="font-mono text-right tabular-nums">
                     {u.phone || 'بدون رقم'}
+                  </div>
+                  <div className="text-[#161410] dark:text-[#e7dec8] font-medium">
+                    طريقة التسجيل: {getAuthMethodLabel(u)}
+                    {u.usernameRequired && (
+                      <span className="text-amber-700 dark:text-amber-400">
+                        {' '}
+                        (بانتظار اسم المستخدم)
+                      </span>
+                    )}
                   </div>
                   <div className="flex items-center justify-between pt-1">
                     <span
@@ -921,7 +1041,11 @@ export function AdminUsersTab({
                     className="inline-flex items-center gap-1.5 text-[11px] text-[#655942] dark:text-[#a89f8d]"
                   >
                     <KeyRound className="w-3 h-3" aria-hidden="true" />
-                    <span>تغيير كلمة المرور</span>
+                    <span>
+                      {selectedUser.hasPassword
+                        ? 'تغيير كلمة المرور'
+                        : 'تعيين كلمة مرور'}
+                    </span>
                   </label>
                   <div className="flex gap-2">
                     <input
@@ -947,7 +1071,129 @@ export function AdminUsersTab({
                 </form>
               </section>
 
-              {/* 4. الحظر وحذف الحساب */}
+              {/* 4. طرق تسجيل الدخول والربط */}
+              <section className="py-5 space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                    طرق تسجيل الدخول والربط
+                  </h3>
+                  <span className="text-[11px] font-semibold text-[#9a6f1a] dark:text-[#d4af37]">
+                    {getAuthMethodLabel(selectedUser)}
+                  </span>
+                </div>
+
+                {selectedUser.usernameRequired && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                    هذا الحساب مسجل عبر Google ولم يكمل تعيين اسم المستخدم بعد.
+                  </p>
+                )}
+
+                <div className="rounded-xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-white dark:bg-[#13110e] p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                        تسجيل الدخول عبر Google
+                      </p>
+                      <p className="text-[11px] text-[#655942] dark:text-[#a89f8d] truncate">
+                        {selectedUser.hasGoogle
+                          ? `مرتبط (${selectedUser.googleEmail || selectedUser.email})`
+                          : 'غير مرتبط بحساب Google'}
+                      </p>
+                    </div>
+                    {selectedUser.hasGoogle && (
+                      <button
+                        type="button"
+                        disabled={
+                          actionBusy !== null || !selectedUser.hasPassword
+                        }
+                        onClick={() => void handleUnlinkGoogle()}
+                        className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg border border-red-300 dark:border-red-500/35 bg-white dark:bg-[#151310] text-[11px] font-semibold text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Link2Off className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          {actionBusy === 'unlink-google'
+                            ? 'جارٍ الإلغاء...'
+                            : 'إلغاء ربط Google'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                  {selectedUser.hasGoogle && !selectedUser.hasPassword && (
+                    <p className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
+                      فعّل الدخول بالبريد وكلمة المرور أولاً قبل إلغاء ربط Google حتى لا يفقد المستخدم إمكانية الدخول.
+                    </p>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-white dark:bg-[#13110e] p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                        الدخول بالبريد الإلكتروني وكلمة المرور
+                      </p>
+                      <p className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
+                        {selectedUser.hasPassword
+                          ? 'مفعّل حالياً'
+                          : 'معطّل (الحساب يعتمد على Google فقط)'}
+                      </p>
+                    </div>
+                    {selectedUser.hasPassword && !selectedUser.isAdmin && (
+                      <button
+                        type="button"
+                        disabled={
+                          actionBusy !== null || !selectedUser.hasGoogle
+                        }
+                        onClick={() => void handleDisablePasswordLogin()}
+                        className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-white dark:bg-[#151310] text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <span>
+                          {actionBusy === 'disable-password'
+                            ? 'جارٍ الإلغاء...'
+                            : 'إلغاء ربط الدخول بالبريد'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {selectedUser.hasPassword &&
+                    !selectedUser.hasGoogle &&
+                    !selectedUser.isAdmin && (
+                      <p className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
+                        لا يمكن إلغاء ربط الدخول بالبريد وكلمة المرور إلا إذا كان الحساب مرتبطاً بـ Google.
+                      </p>
+                    )}
+
+                  {!selectedUser.hasPassword && (
+                    <form
+                      onSubmit={handleEnablePasswordSubmit}
+                      className="flex gap-2 pt-1"
+                    >
+                      <input
+                        type="password"
+                        minLength={8}
+                        maxLength={128}
+                        required
+                        dir="ltr"
+                        value={enablePasswordInput}
+                        onChange={(e) => setEnablePasswordInput(e.target.value)}
+                        placeholder="عيّن كلمة مرور (8+ أحرف) لتفعيل الدخول بالبريد"
+                        className="flex-1 h-9 px-3 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] text-xs text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={actionBusy !== null}
+                        className="h-9 px-3.5 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-[11px] font-semibold hover:brightness-105 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        {actionBusy === 'enable-password'
+                          ? 'جارٍ التفعيل...'
+                          : 'تفعيل الدخول بالبريد'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              </section>
+
+              {/* 5. الحظر وحذف الحساب */}
               <section className="py-5 space-y-3">
                 <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#161410] dark:text-[#f6f2e9]">
                   <ShieldCheck className="w-3.5 h-3.5 text-[#9a6f1a] dark:text-[#d4af37]" aria-hidden="true" />
