@@ -6,22 +6,26 @@ import type {
   UserProfile,
 } from './types';
 
+export const COOKIE_SESSION_TOKEN = '__cookie_session__';
+
 async function requestJson<T>(
   url: string,
   options: RequestInit = {},
   token?: string | null,
 ): Promise<T> {
   const headers = new Headers(options.headers);
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (token) {
+  if (token && token !== COOKIE_SESSION_TOKEN) {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
   const response = await fetch(url, {
     ...options,
     headers,
+    credentials: 'include',
   });
 
   const data = (await response.json().catch(() => ({}))) as {
@@ -69,6 +73,10 @@ export function logoutAccount(token: string) {
     {method: 'POST'},
     token,
   );
+}
+
+export function fetchCurrentSession() {
+  return requestJson<{user: UserProfile}>('/api/auth/me', {method: 'GET'});
 }
 
 export function requestPasswordReset(email: string) {

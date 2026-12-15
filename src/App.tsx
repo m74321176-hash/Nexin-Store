@@ -20,8 +20,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  COOKIE_SESSION_TOKEN,
   depositSyp,
   fetchAccountSummary,
+  fetchCurrentSession,
   fetchStoreSections,
   logoutAccount,
   markNotificationRead,
@@ -153,6 +155,30 @@ export default function App() {
     }
   }, []);
 
+  const manualAuthRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    fetchCurrentSession()
+      .then((res) => {
+        if (!active || manualAuthRef.current) return;
+        setAuthToken(COOKIE_SESSION_TOKEN);
+        setUser(res.user);
+        setAuthNotice(null);
+        setWalletError(null);
+        void Promise.all([
+          loadAccountData(COOKIE_SESSION_TOKEN),
+          loadSections(COOKIE_SESSION_TOKEN),
+        ]);
+      })
+      .catch(() => {
+        // No active server session cookie
+      });
+    return () => {
+      active = false;
+    };
+  }, [loadAccountData, loadSections]);
+
   useEffect(() => {
     if (!addOpen) return;
 
@@ -188,6 +214,7 @@ export default function App() {
   }
 
   async function handleAuthSuccess(token: string, loggedInUser: UserProfile) {
+    manualAuthRef.current = true;
     setAuthToken(token);
     setUser(loggedInUser);
     setAuthNotice(null);
@@ -309,23 +336,15 @@ export default function App() {
             }}
             aria-label="الرئيسية"
             title="الرئيسية"
-            className="inline-flex items-center justify-center min-w-[42px] min-h-[42px] shrink-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-4 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
+            className="inline-flex items-center justify-center min-h-[42px] shrink-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-4 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
           >
-            <span
-              aria-hidden="true"
-              className="inline-flex items-center justify-center w-[34px] h-[34px] rounded-[11px] bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-xs ring-1 ring-[#9a6f1a]/25 dark:ring-[#f0d67a]/30"
-            >
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                className="w-[15px] h-[15px]"
-                stroke="currentColor"
-                strokeWidth="2.3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M6 18V6l12 12V6" />
-              </svg>
+            <span className="relative inline-flex items-center justify-center w-[58px] h-[35px] sm:w-[64px] sm:h-[39px] overflow-hidden shrink-0">
+              <img
+                src="/assets/aistudio/Picsart_26-12-15_19-59-43-854_9b406b01.png"
+                alt="Nexin-Store"
+                className="w-[74px] h-[74px] sm:w-[82px] sm:h-[82px] max-w-none shrink-0 object-contain -translate-x-[1.5px] pointer-events-none select-none"
+                draggable={false}
+              />
             </span>
           </a>
 
@@ -511,12 +530,12 @@ export default function App() {
                 </div>
 
                 {sectionsLoading ? (
-                  <div className="pt-7 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-7">
+                  <div className="pt-6 grid grid-cols-3 gap-3 sm:gap-5 lg:gap-7">
                     {[0, 1, 2].map((skeleton) => (
-                      <div key={skeleton} className="flex flex-col gap-3 animate-pulse">
-                        <div className="aspect-video w-full rounded-xl bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
-                        <div className="h-4 w-1/2 rounded bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
-                        <div className="h-3 w-2/3 rounded bg-[#efe7d4]/50 dark:bg-[#1b1813]/70" />
+                      <div key={skeleton} className="flex flex-col gap-2.5 animate-pulse">
+                        <div className="aspect-square w-full rounded-xl bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
+                        <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
+                        <div className="h-3 w-1/2 rounded bg-[#efe7d4]/50 dark:bg-[#1b1813]/70" />
                       </div>
                     ))}
                   </div>
@@ -546,7 +565,7 @@ export default function App() {
                     </p>
                   </div>
                 ) : (
-                  <div className="pt-7 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-7 gap-y-9">
+                  <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
                     {sections.map((section, index) => {
                       const title = section.title || section.name;
                       const imageUrl = getSectionImage(section, index);
@@ -555,9 +574,9 @@ export default function App() {
                       return (
                         <article
                           key={section.id || `${title}-${index}`}
-                          className="group flex flex-col pb-5 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15"
+                          className="group flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15 min-w-0"
                         >
-                          <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-[#f4eedf] dark:bg-[#151310]">
+                          <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-[#f4eedf] dark:bg-[#151310]">
                             {!imageFailed ? (
                               <img
                                 src={imageUrl}
@@ -572,32 +591,23 @@ export default function App() {
                                 className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
                               />
                             ) : (
-                              <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37]">
-                                <Layers className="w-7 h-7" aria-hidden="true" />
-                                <span className="text-xs font-medium">{title}</span>
+                              <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37] p-2 text-center">
+                                <Layers className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true" />
+                                <span className="text-[11px] sm:text-xs font-medium line-clamp-2">{title}</span>
                               </div>
                             )}
                           </div>
 
-                          <div className="pt-3.5 flex flex-col gap-1.5 min-w-0">
-                            <h2 className="text-base font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
+                          <div className="pt-2.5 sm:pt-3 flex flex-col gap-1 min-w-0">
+                            <h2 className="text-xs sm:text-sm md:text-base font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
                               {title}
                             </h2>
-                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums">
-                              <span>
-                                متوفر:{' '}
-                                <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                                  {section.availableProductsCount.toLocaleString('en-US')}
-                                </strong>
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span>
-                                غير متوفر:{' '}
-                                <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                                  {section.unavailableProductsCount.toLocaleString('en-US')}
-                                </strong>
-                              </span>
-                            </div>
+                            <p className="text-[11px] sm:text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums truncate">
+                              متوفر:{' '}
+                              <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                                {section.availableProductsCount.toLocaleString('en-US')}
+                              </strong>
+                            </p>
                           </div>
                         </article>
                       );

@@ -42,7 +42,10 @@ const USERNAME_REGEX = /^[a-zA-Z0-9_.-]{3,30}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SIX_DIGIT_CODE_REGEX = /^\d{6}$/;
 const MAX_CODE_ATTEMPTS = 5;
-const SESSION_DAYS = 7;
+const SESSION_DAYS = 30;
+const SESSION_TTL_MS = SESSION_DAYS * 24 * 60 * 60 * 1000;
+const SESSION_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
+const SESSION_COOKIE_NAME = 'nexin_session';
 const PRIMARY_FROM_ADDRESS = 'Nexin-Store <no-reply@nexin-store.top>';
 const TESTING_FALLBACK_FROM_ADDRESS = 'Nexin-Store <onboarding@resend.dev>';
 
@@ -101,6 +104,117 @@ function extractBearerToken(req: Request): string | null {
   if (!header || !header.startsWith('Bearer ')) return null;
   const token = header.slice(7).trim();
   return token.length > 0 ? token : null;
+}
+
+function extractCookieToken(req: Request): string | null {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    if (name !== SESSION_COOKIE_NAME) continue;
+    const rawValue = part.slice(idx + 1).trim();
+    if (!rawValue) return null;
+    try {
+      const decoded = decodeURIComponent(rawValue).trim();
+      return decoded.length > 0 ? decoded : null;
+    } catch {
+      return rawValue.length > 0 ? rawValue : null;
+    }
+  }
+  return null;
+}
+
+function extractSessionToken(req: Request): {
+  token: string;
+  source: 'bearer' | 'cookie';
+} | null {
+  const bearer = extractBearerToken(req);
+  if (bearer) {
+    return {token: bearer, source: 'bearer'};
+  }
+  const cookieToken = extractCookieToken(req);
+  if (cookieToken) {
+    return {token: cookieToken, source: 'cookie'};
+  }
+  return null;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return forwardedProto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+  const maxAgeSeconds = SESSION_DAYS * 24 * 60 * 60;
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSeconds}`,
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function hasValidCookieMutationOrigin(req: Request): boolean {
+  const requestedWith = String(req.headers['x-requested-with'] ?? '').trim();
+  if (requestedWith.length > 0) {
+    return true;
+  }
+
+  const expectedHost = String(
+    req.headers['x-forwarded-host'] ?? req.headers.host ?? '',
+  )
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (!expectedHost) return false;
+
+  const originHeader = String(req.headers.origin ?? '').trim();
+  if (originHeader) {
+    try {
+      return new URL(originHeader).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  const refererHeader = String(req.headers.referer ?? '').trim();
+  if (refererHeader) {
+    try {
+      return new URL(refererHeader).host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
 }
 
 function mapUserRow(row: {
@@ -396,17 +510,30 @@ async function requireAuth(
   next: NextFunction,
 ): Promise<void> {
   try {
-    const rawToken = extractBearerToken(req);
-    if (!rawToken) {
+    const extracted = extractSessionToken(req);
+    if (!extracted) {
       res.status(401).json({error: 'يرجى تسجيل الدخول أولاً'});
       return;
     }
 
-    const tokenHash = hashToken(rawToken);
+    const method = req.method.toUpperCase();
+    if (
+      extracted.source === 'cookie' &&
+      (method === 'POST' ||
+        method === 'PUT' ||
+        method === 'PATCH' ||
+        method === 'DELETE') &&
+      !hasValidCookieMutationOrigin(req)
+    ) {
+      res.status(403).json({error: 'طلب غير مصرح به'});
+      return;
+    }
+
+    const tokenHash = hashToken(extracted.token);
     const db = await getDb();
     const result = await db.query(
       `
-      SELECT u.id, u.username, u.email, u.balance_syp, u.created_at
+      SELECT u.id, u.username, u.email, u.balance_syp, u.created_at, s.expires_at
       FROM sessions s
       JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = $1 AND s.expires_at > NOW()
@@ -416,11 +543,32 @@ async function requireAuth(
     );
 
     if (result.rows.length === 0) {
+      if (extracted.source === 'cookie') {
+        clearSessionCookie(req, res);
+      }
       res.status(401).json({error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول'});
       return;
     }
 
-    req.user = mapUserRow(result.rows[0]);
+    const row = result.rows[0];
+    const expiresAtMs = new Date(row.expires_at).getTime();
+    if (
+      Number.isFinite(expiresAtMs) &&
+      expiresAtMs - Date.now() < SESSION_RENEW_THRESHOLD_MS
+    ) {
+      const nextExpiresAt = new Date(Date.now() + SESSION_TTL_MS);
+      await db
+        .query(`UPDATE sessions SET expires_at = $1 WHERE token_hash = $2`, [
+          nextExpiresAt,
+          tokenHash,
+        ])
+        .catch(() => {});
+      if (extracted.source === 'cookie') {
+        setSessionCookie(req, res, extracted.token);
+      }
+    }
+
+    req.user = mapUserRow(row);
     req.tokenHash = tokenHash;
     next();
   } catch (err) {
@@ -776,6 +924,8 @@ async function startServer() {
         return;
       }
 
+      res.setHeader('Cache-Control', 'no-store');
+      setSessionCookie(req, res, rawToken);
       res.status(201).json({token: rawToken, user: outcome.user});
     } catch (err) {
       const pgCode = (err as {code?: string; constraint?: string})?.code;
@@ -832,15 +982,19 @@ async function startServer() {
 
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashToken(rawToken);
-      const expiresAt = new Date(
-        Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000,
-      );
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
 
+      await db.query(
+        `DELETE FROM sessions WHERE user_id = $1 AND expires_at <= NOW()`,
+        [row.id],
+      );
       await db.query(
         `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
         [tokenHash, row.id, expiresAt],
       );
 
+      res.setHeader('Cache-Control', 'no-store');
+      setSessionCookie(req, res, rawToken);
       res.json({token: rawToken, user: mapUserRow(row)});
     } catch (err) {
       next(err);
@@ -855,6 +1009,8 @@ async function startServer() {
           req.tokenHash,
         ]);
       }
+      res.setHeader('Cache-Control', 'no-store');
+      clearSessionCookie(req, res);
       res.json({ok: true});
     } catch (err) {
       next(err);
@@ -862,6 +1018,7 @@ async function startServer() {
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({user: req.user});
   });
 
@@ -1029,6 +1186,8 @@ async function startServer() {
         return;
       }
 
+      res.setHeader('Cache-Control', 'no-store');
+      clearSessionCookie(req, res);
       res.json({
         message: 'تم تحديث كلمة المرور بنجاح، يمكنك تسجيل الدخول الآن.',
       });
