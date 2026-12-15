@@ -4,7 +4,6 @@ import {
   BadgeCheck,
   CheckCircle2,
   Mail,
-  RefreshCw,
   ShieldCheck,
   ShoppingBag,
   User as UserIcon,
@@ -92,19 +91,6 @@ export function AdminMerchantTab({
             </p>
           )}
         </div>
-
-        <button
-          type="button"
-          onClick={() => void loadAccount()}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 h-10 px-4 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
-        >
-          <RefreshCw
-            className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`}
-            aria-hidden="true"
-          />
-          <span>{loading ? 'جارٍ التحديث...' : 'تحديث'}</span>
-        </button>
       </div>
 
       {error && (
@@ -123,11 +109,11 @@ export function AdminMerchantTab({
             {[0, 1, 2].map((i) => (
               <div
                 key={i}
-                className="h-24 rounded-xl bg-[#f7f2e6]/70 dark:bg-[#151310] animate-pulse"
+                className="h-24 rounded-xl bg-[#f7f2e6]/70 dark:bg-[#151310]"
               />
             ))}
           </div>
-          <div className="h-48 rounded-xl bg-[#f7f2e6]/70 dark:bg-[#151310] animate-pulse" />
+          <div className="h-48 rounded-xl bg-[#f7f2e6]/70 dark:bg-[#151310]" />
         </div>
       ) : account ? (
         <>

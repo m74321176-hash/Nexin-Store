@@ -4,7 +4,6 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
-  RefreshCw,
   XCircle,
 } from 'lucide-react';
 import {fetchUserDeposits} from '../api';
@@ -108,19 +107,6 @@ export function DepositHistoryView({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={loadDeposits}
-              disabled={loading}
-              aria-label="تحديث سجل الإيداع"
-              title="تحديث"
-              className="inline-flex items-center justify-center w-[38px] h-[38px] rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-            </button>
-            <button
-              type="button"
               onClick={onBack}
               className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] transition-colors cursor-pointer whitespace-nowrap"
             >
@@ -135,7 +121,7 @@ export function DepositHistoryView({
             {[0, 1, 2].map((idx) => (
               <div
                 key={idx}
-                className="h-16 rounded-xl bg-[#f7f2e6]/70 dark:bg-[#151310] animate-pulse"
+                className="h-16 rounded-xl bg-[#f7f2e6]/70 dark:bg-[#151310]"
               />
             ))}
           </div>

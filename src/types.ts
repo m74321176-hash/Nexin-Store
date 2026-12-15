@@ -318,3 +318,29 @@ export interface AdminMerchantAccountResponse {
   user: AdminMerchantAccount;
   fetchedAt: string;
 }
+
+export interface AdminSyncCounts {
+  sections: number;
+  products: number;
+  packages: number;
+  paymentMethods: number;
+  failedSections: number;
+}
+
+export interface AdminSyncState {
+  lastSyncAt: string | null;
+  lastStatus: 'idle' | 'success' | 'partial' | 'error';
+  lastError: string | null;
+  lastReason: 'startup' | 'scheduled' | 'manual' | null;
+  durationMs: number | null;
+  counts: AdminSyncCounts;
+}
+
+export interface AdminSyncStatusResponse {
+  intervalMinutes: number;
+  syncInProgress: boolean;
+  nextSyncAt: string | null;
+  state: AdminSyncState;
+  message?: string;
+}
+

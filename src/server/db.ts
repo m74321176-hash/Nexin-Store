@@ -263,6 +263,12 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_section_product_packages_section
       ON section_product_packages(section_id, game_id, product_id);
 
+    CREATE TABLE IF NOT EXISTS catalog_cache (
+      cache_key TEXT PRIMARY KEY,
+      payload JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
     DO $$
     BEGIN
       IF EXISTS (

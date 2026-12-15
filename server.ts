@@ -1129,6 +1129,1330 @@ async function requireAuth(
   }
 }
 
+class ScUpstreamError extends Error {
+  statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.name = 'ScUpstreamError';
+    this.statusCode = statusCode;
+  }
+}
+
+const DEFAULT_CATALOG_SYNC_INTERVAL_MINUTES = 60;
+const MIN_CATALOG_SYNC_INTERVAL_MINUTES = 1;
+const MAX_CATALOG_SYNC_INTERVAL_MINUTES = 10080;
+const CATALOG_SYNC_INTERVAL_SETTING_KEY = 'catalog_sync_interval_minutes';
+const CATALOG_SYNC_STATE_SETTING_KEY = 'catalog_sync_state';
+const CATALOG_CACHE_SECTIONS_KEY = 'sections';
+const CATALOG_CACHE_PAYMENT_METHODS_KEY = 'payment-methods';
+const CATALOG_CACHE_SECTION_PRODUCTS_PREFIX = 'section-products:';
+
+interface CatalogSyncCounts {
+  sections: number;
+  products: number;
+  packages: number;
+  paymentMethods: number;
+  failedSections: number;
+}
+
+interface CatalogSyncState {
+  lastSyncAt: string | null;
+  lastStatus: 'idle' | 'success' | 'partial' | 'error';
+  lastError: string | null;
+  lastReason: 'startup' | 'scheduled' | 'manual' | null;
+  durationMs: number | null;
+  counts: CatalogSyncCounts;
+}
+
+interface CachedSectionsPayload {
+  error: false;
+  count: number;
+  catalogRevision?: number;
+  updatedAt?: string;
+  sections: Array<{
+    id: string;
+    name: string;
+    title: string;
+    order: number;
+    status: string;
+    productsCount: number;
+    availableProductsCount: number;
+    unavailableProductsCount: number;
+    groupsCount: number;
+  }>;
+}
+
+interface CachedSectionProductsPayload {
+  error: false;
+  catalogRevision?: number;
+  updatedAt?: string;
+  section: {
+    id: string;
+    name: string;
+    title: string;
+    order: number;
+    status: string;
+    productsCount: number;
+    availableProductsCount: number;
+    unavailableProductsCount: number;
+    groupsCount: number;
+  };
+  count: number;
+  availableCount: number;
+  unavailableCount: number;
+  products: Array<Record<string, unknown>>;
+  groupedProducts: Array<{
+    groupId: string;
+    gameId: number | null;
+    sectionId: string;
+    sectionName: string;
+    name: string;
+    imageUrl: string;
+    chargingMethod: string;
+    dynamicFields: Array<{
+      name: string;
+      label: string;
+      placeholder?: string;
+      required: boolean;
+      type?: string;
+    }>;
+    packagesCount: number;
+    availablePackagesCount: number;
+    unavailablePackagesCount: number;
+    minPrice: number;
+    packages: Array<Record<string, unknown>>;
+  }>;
+}
+
+interface CachedPaymentMethodsPayload {
+  error: false;
+  count: number;
+  paymentMethods: Array<Record<string, unknown>>;
+}
+
+let memorySectionsCache: CachedSectionsPayload | null = null;
+const memorySectionProductsCache = new Map<
+  string,
+  CachedSectionProductsPayload
+>();
+let memoryPaymentMethodsCache: CachedPaymentMethodsPayload | null = null;
+
+let configuredSyncIntervalMinutes = DEFAULT_CATALOG_SYNC_INTERVAL_MINUTES;
+let nextCatalogSyncAtMs: number | null = null;
+let catalogSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let activeCatalogSyncPromise: Promise<CatalogSyncState> | null = null;
+let memorySyncState: CatalogSyncState = {
+  lastSyncAt: null,
+  lastStatus: 'idle',
+  lastError: null,
+  lastReason: null,
+  durationMs: null,
+  counts: {
+    sections: 0,
+    products: 0,
+    packages: 0,
+    paymentMethods: 0,
+    failedSections: 0,
+  },
+};
+
+function clampSyncIntervalMinutes(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return DEFAULT_CATALOG_SYNC_INTERVAL_MINUTES;
+  const rounded = Math.trunc(num);
+  return Math.max(
+    MIN_CATALOG_SYNC_INTERVAL_MINUTES,
+    Math.min(MAX_CATALOG_SYNC_INTERVAL_MINUTES, rounded),
+  );
+}
+
+async function readCatalogCache<T>(cacheKey: string): Promise<T | null> {
+  try {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT payload FROM catalog_cache WHERE cache_key = $1 LIMIT 1`,
+      [cacheKey],
+    );
+    if (res.rows.length === 0) return null;
+    const payload = res.rows[0].payload;
+    if (!payload || typeof payload !== 'object') return null;
+    return payload as T;
+  } catch (err) {
+    if (!(err instanceof DatabaseNotConfiguredError)) {
+      console.warn(`Failed to read catalog_cache (${cacheKey}):`, err);
+    }
+    return null;
+  }
+}
+
+async function writeCatalogCache(cacheKey: string, payload: unknown): Promise<void> {
+  try {
+    const db = await getDb();
+    await db.query(
+      `
+      INSERT INTO catalog_cache (cache_key, payload, updated_at)
+      VALUES ($1, $2::jsonb, NOW())
+      ON CONFLICT (cache_key) DO UPDATE SET
+        payload = EXCLUDED.payload,
+        updated_at = NOW()
+      `,
+      [cacheKey, JSON.stringify(payload)],
+    );
+  } catch (err) {
+    if (!(err instanceof DatabaseNotConfiguredError)) {
+      console.warn(`Failed to write catalog_cache (${cacheKey}):`, err);
+    }
+  }
+}
+
+async function readCatalogSyncSettingsFromDb(): Promise<{
+  intervalMinutes: number;
+  state: CatalogSyncState;
+}> {
+  try {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT key, value FROM app_settings WHERE key = ANY($1::text[])`,
+      [[CATALOG_SYNC_INTERVAL_SETTING_KEY, CATALOG_SYNC_STATE_SETTING_KEY]],
+    );
+    let intervalMinutes = DEFAULT_CATALOG_SYNC_INTERVAL_MINUTES;
+    let state: CatalogSyncState = {...memorySyncState};
+
+    for (const row of res.rows) {
+      if (row.key === CATALOG_SYNC_INTERVAL_SETTING_KEY) {
+        intervalMinutes = clampSyncIntervalMinutes(row.value);
+      } else if (row.key === CATALOG_SYNC_STATE_SETTING_KEY) {
+        try {
+          const parsed = JSON.parse(String(row.value)) as Partial<CatalogSyncState>;
+          if (parsed && typeof parsed === 'object') {
+            state = {
+              lastSyncAt:
+                typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : null,
+              lastStatus:
+                parsed.lastStatus === 'success' ||
+                parsed.lastStatus === 'partial' ||
+                parsed.lastStatus === 'error'
+                  ? parsed.lastStatus
+                  : 'idle',
+              lastError:
+                typeof parsed.lastError === 'string' ? parsed.lastError : null,
+              lastReason:
+                parsed.lastReason === 'startup' ||
+                parsed.lastReason === 'scheduled' ||
+                parsed.lastReason === 'manual'
+                  ? parsed.lastReason
+                  : null,
+              durationMs:
+                typeof parsed.durationMs === 'number' &&
+                Number.isFinite(parsed.durationMs)
+                  ? parsed.durationMs
+                  : null,
+              counts: {
+                sections: Number(parsed.counts?.sections ?? 0) || 0,
+                products: Number(parsed.counts?.products ?? 0) || 0,
+                packages: Number(parsed.counts?.packages ?? 0) || 0,
+                paymentMethods: Number(parsed.counts?.paymentMethods ?? 0) || 0,
+                failedSections: Number(parsed.counts?.failedSections ?? 0) || 0,
+              },
+            };
+          }
+        } catch {
+          // Ignore malformed JSON state
+        }
+      }
+    }
+
+    return {intervalMinutes, state};
+  } catch (err) {
+    if (!(err instanceof DatabaseNotConfiguredError)) {
+      console.warn('Failed to read catalog sync settings from DB:', err);
+    }
+    return {
+      intervalMinutes: configuredSyncIntervalMinutes,
+      state: memorySyncState,
+    };
+  }
+}
+
+async function persistCatalogSyncState(state: CatalogSyncState): Promise<void> {
+  memorySyncState = state;
+  try {
+    const db = await getDb();
+    await db.query(
+      `
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET
+        value = EXCLUDED.value,
+        updated_at = NOW()
+      `,
+      [CATALOG_SYNC_STATE_SETTING_KEY, JSON.stringify(state)],
+    );
+  } catch (err) {
+    if (!(err instanceof DatabaseNotConfiguredError)) {
+      console.warn('Failed to persist catalog sync state:', err);
+    }
+  }
+}
+
+async function fetchAndCacheSectionsFromSc(): Promise<CachedSectionsPayload> {
+  const {baseUrl, apiKey} = getScConfig();
+  if (!apiKey) {
+    throw new ScUpstreamError(
+      503,
+      'خدمة الأقسام غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+    );
+  }
+
+  const upstreamRes = await fetch(`${baseUrl}/sections`, {
+    method: 'GET',
+    headers: {
+      'X-Api-Key': apiKey,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (!upstreamRes.ok) {
+    const bodyText = await upstreamRes.text().catch(() => '');
+    console.error('SC sections API error:', upstreamRes.status, bodyText);
+    if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+      throw new ScUpstreamError(
+        502,
+        'تعذر التحقق من مفتاح SC_API لدى مزود الأقسام.',
+      );
+    }
+    throw new ScUpstreamError(
+      502,
+      'تعذر جلب الأقسام المتاحة حالياً، يرجى المحاولة لاحقاً.',
+    );
+  }
+
+  const payload = (await upstreamRes.json()) as {
+    error?: boolean;
+    catalogRevision?: number;
+    updatedAt?: string;
+    sections?: Array<Record<string, unknown>>;
+  };
+
+  if (payload?.error || !Array.isArray(payload?.sections)) {
+    throw new ScUpstreamError(502, 'استجابة غير متوقعة من خدمة الأقسام.');
+  }
+
+  const activeSections = payload.sections
+    .filter((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const status =
+        typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+      const isHidden =
+        item.hidden === true ||
+        item.isHidden === true ||
+        item.is_hidden === true ||
+        item.disabled === true ||
+        item.isDisabled === true ||
+        item.visible === false ||
+        item.isVisible === false;
+      return status === 'active' && !isHidden;
+    })
+    .map((item) => ({
+      id: String(item.id ?? ''),
+      name: String(item.name ?? item.title ?? ''),
+      title: String(item.title ?? item.name ?? ''),
+      order: Number(item.order ?? 0),
+      status: String(item.status ?? 'active'),
+      productsCount: Number(item.productsCount ?? 0),
+      availableProductsCount: Number(item.availableProductsCount ?? 0),
+      unavailableProductsCount: Number(item.unavailableProductsCount ?? 0),
+      groupsCount: Number(item.groupsCount ?? 0),
+    }))
+    .filter((item) => item.id.length > 0)
+    .sort((a, b) => a.order - b.order);
+
+  const responsePayload: CachedSectionsPayload = {
+    error: false,
+    count: activeSections.length,
+    catalogRevision: payload.catalogRevision,
+    updatedAt: payload.updatedAt,
+    sections: activeSections,
+  };
+
+  memorySectionsCache = responsePayload;
+  await writeCatalogCache(CATALOG_CACHE_SECTIONS_KEY, responsePayload);
+  return responsePayload;
+}
+
+async function fetchAndCacheSectionProductsFromSc(
+  sectionId: string,
+): Promise<CachedSectionProductsPayload> {
+  const {baseUrl, apiKey} = getScConfig();
+  if (!apiKey) {
+    throw new ScUpstreamError(
+      503,
+      'خدمة المنتجات غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+    );
+  }
+
+  let upstreamRes = await fetch(
+    `${baseUrl}/sections/${encodeURIComponent(sectionId)}/products`,
+    {
+      method: 'GET',
+      headers: {
+        'X-Api-Key': apiKey,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+
+  if (upstreamRes.status === 404) {
+    upstreamRes = await fetch(
+      `${baseUrl}/products?sectionId=${encodeURIComponent(sectionId)}`,
+      {
+        method: 'GET',
+        headers: {
+          'X-Api-Key': apiKey,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+  }
+
+  if (!upstreamRes.ok) {
+    const bodyText = await upstreamRes.text().catch(() => '');
+    console.error(
+      'SC section products API error:',
+      upstreamRes.status,
+      bodyText,
+    );
+    if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+      throw new ScUpstreamError(
+        502,
+        'تعذر التحقق من مفتاح SC_API لدى مزود المنتجات.',
+      );
+    }
+    throw new ScUpstreamError(
+      502,
+      'تعذر جلب منتجات هذا القسم حالياً، يرجى المحاولة لاحقاً.',
+    );
+  }
+
+  const payload = (await upstreamRes.json()) as {
+    error?: boolean;
+    catalogRevision?: number;
+    updatedAt?: string;
+    section?: Record<string, unknown>;
+    count?: number;
+    availableCount?: number;
+    unavailableCount?: number;
+    products?: Array<Record<string, unknown>>;
+  };
+
+  if (payload?.error || !Array.isArray(payload?.products)) {
+    throw new ScUpstreamError(502, 'استجابة غير متوقعة من خدمة المنتجات.');
+  }
+
+  const baseOrigin = (() => {
+    try {
+      return new URL(baseUrl).origin;
+    } catch {
+      return '';
+    }
+  })();
+
+  function resolveProductImageUrl(
+    raw: unknown,
+    fallbackSectionId: string,
+    fallbackGameId: number | null,
+  ): string {
+    let resolved = '';
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed) {
+        if (trimmed.startsWith('/') && baseOrigin) {
+          resolved = sanitizeHttpUrl(`${baseOrigin}${trimmed}`);
+        } else {
+          resolved = sanitizeHttpUrl(trimmed);
+        }
+      }
+    }
+
+    if (!resolved && fallbackGameId !== null && baseOrigin) {
+      resolved = sanitizeHttpUrl(
+        `${baseOrigin}/api/icons/${encodeURIComponent(fallbackSectionId)}/${fallbackGameId}`,
+      );
+    }
+
+    if (!resolved) return '';
+
+    try {
+      const parsed = new URL(resolved);
+      if (baseOrigin && parsed.origin === baseOrigin) {
+        return `/api/product-icon?url=${encodeURIComponent(resolved)}`;
+      }
+    } catch {
+      // Keep sanitized URL if parsing fails
+    }
+    return resolved;
+  }
+
+  const rawSection =
+    payload.section && typeof payload.section === 'object'
+      ? payload.section
+      : {};
+
+  const normalizedSection = {
+    id: String(rawSection.id ?? sectionId),
+    name: String(rawSection.name ?? rawSection.title ?? sectionId),
+    title: String(rawSection.title ?? rawSection.name ?? sectionId),
+    order: Number(rawSection.order ?? 0),
+    status: String(rawSection.status ?? 'active'),
+    productsCount: Number(rawSection.productsCount ?? payload.products.length),
+    availableProductsCount: Number(
+      rawSection.availableProductsCount ?? payload.availableCount ?? 0,
+    ),
+    unavailableProductsCount: Number(
+      rawSection.unavailableProductsCount ?? payload.unavailableCount ?? 0,
+    ),
+    groupsCount: Number(rawSection.groupsCount ?? 0),
+  };
+
+  const stoppedStatuses = new Set([
+    'unavailable',
+    'stopped',
+    'paused',
+    'disabled',
+    'inactive',
+    'offline',
+    'off',
+    'false',
+    '0',
+  ]);
+
+  const normalizedProducts = payload.products
+    .filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item && typeof item === 'object'),
+    )
+    .map((item) => {
+      const rawGameId = item.game_id ?? item.gameId;
+      const parsedGameId =
+        rawGameId !== null &&
+        rawGameId !== undefined &&
+        rawGameId !== '' &&
+        Number.isFinite(Number(rawGameId))
+          ? Number(rawGameId)
+          : null;
+
+      const rawIsActive = item.is_active ?? item.isActive;
+      const hasIsActive =
+        rawIsActive !== undefined &&
+        rawIsActive !== null &&
+        rawIsActive !== '';
+      const isActiveVal = Number(
+        hasIsActive ? rawIsActive : item.available ? 1 : 0,
+      );
+      const availabilityRaw =
+        typeof item.availability === 'string'
+          ? item.availability.trim().toLowerCase()
+          : '';
+      const statusRaw =
+        typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+
+      const explicitlyStopped =
+        (hasIsActive && isActiveVal === 0) ||
+        stoppedStatuses.has(availabilityRaw) ||
+        stoppedStatuses.has(statusRaw) ||
+        item.available === false ||
+        item.stopped === true ||
+        item.isStopped === true ||
+        item.is_stopped === true ||
+        item.paused === true;
+
+      const isAvailable =
+        !explicitlyStopped &&
+        (typeof item.available === 'boolean'
+          ? item.available
+          : availabilityRaw === 'available' || isActiveVal === 1);
+
+      const rawDynamicFields = Array.isArray(item.dynamicFields)
+        ? item.dynamicFields
+        : Array.isArray(item.dynamic_fields)
+          ? item.dynamic_fields
+          : [];
+
+      const dynamicFields = rawDynamicFields
+        .filter(
+          (field): field is Record<string, unknown> =>
+            Boolean(field && typeof field === 'object'),
+        )
+        .map((field) => ({
+          name: String(field.name ?? ''),
+          label: String(field.label ?? field.name ?? ''),
+          placeholder:
+            typeof field.placeholder === 'string'
+              ? field.placeholder
+              : undefined,
+          required: Boolean(field.required ?? false),
+          type: typeof field.type === 'string' ? field.type : undefined,
+        }))
+        .filter((field) => field.name.length > 0);
+
+      const productName = String(item.name ?? '');
+      const gameName = String(
+        item.gameName ?? item.game_name ?? productName,
+      );
+
+      const parsedMinQty = Math.max(
+        1,
+        Math.trunc(Number(item.minQty ?? item.min_qty ?? 1) || 1),
+      );
+      const parsedMaxQty = Math.max(
+        parsedMinQty,
+        Math.trunc(
+          Number(item.maxQty ?? item.max_qty ?? parsedMinQty) || parsedMinQty,
+        ),
+      );
+
+      const itemSectionId = String(item.sectionId ?? normalizedSection.id);
+
+      return {
+        id: Number(item.id ?? 0),
+        gameId: parsedGameId,
+        sectionId: itemSectionId,
+        sectionName: String(item.sectionName ?? normalizedSection.name),
+        gameName,
+        name: productName,
+        price: roundSypAmount(Number(item.price ?? 0), 10),
+        available: isAvailable,
+        availability: isAvailable ? 'available' : 'unavailable',
+        availabilityLabel: isAvailable ? 'متوفر' : 'متوقف حالياً',
+        isActive: Number.isFinite(isActiveVal) ? isActiveVal : 0,
+        isAmount: Boolean(item.isAmount ?? item.is_amount ?? false),
+        minQty: parsedMinQty,
+        maxQty: parsedMaxQty,
+        imageUrl: resolveProductImageUrl(
+          item.image_url ??
+            item.imageUrl ??
+            item.icon ??
+            item.icon_url ??
+            item.image ??
+            item.gameImage ??
+            item.game_image ??
+            item.thumbnail ??
+            item.logo,
+          itemSectionId,
+          parsedGameId,
+        ),
+        chargingMethod: String(
+          item.chargingMethod ?? item.charging_method ?? '',
+        ),
+        dynamicFields,
+      };
+    })
+    .filter((item) => Number.isFinite(item.id) && item.id > 0);
+
+  const groupMap = new Map<
+    string,
+    {
+      groupId: string;
+      gameId: number | null;
+      sectionId: string;
+      sectionName: string;
+      name: string;
+      imageUrl: string;
+      chargingMethod: string;
+      dynamicFields: Array<{
+        name: string;
+        label: string;
+        placeholder?: string;
+        required: boolean;
+        type?: string;
+      }>;
+      packages: typeof normalizedProducts;
+    }
+  >();
+
+  for (const pkg of normalizedProducts) {
+    const groupKey =
+      pkg.gameId !== null
+        ? `game:${pkg.gameId}`
+        : `name:${pkg.gameName.trim().toLowerCase() || String(pkg.id)}`;
+
+    let group = groupMap.get(groupKey);
+    if (!group) {
+      group = {
+        groupId: groupKey,
+        gameId: pkg.gameId,
+        sectionId: pkg.sectionId,
+        sectionName: pkg.sectionName,
+        name: pkg.gameName || pkg.name,
+        imageUrl: pkg.imageUrl,
+        chargingMethod: pkg.chargingMethod,
+        dynamicFields: pkg.dynamicFields,
+        packages: [],
+      };
+      groupMap.set(groupKey, group);
+    } else {
+      if (!group.imageUrl && pkg.imageUrl) {
+        group.imageUrl = pkg.imageUrl;
+      }
+      if (!group.chargingMethod && pkg.chargingMethod) {
+        group.chargingMethod = pkg.chargingMethod;
+      }
+      if (group.dynamicFields.length === 0 && pkg.dynamicFields.length > 0) {
+        group.dynamicFields = pkg.dynamicFields;
+      }
+    }
+
+    group.packages.push(pkg);
+  }
+
+  const groupedProducts = Array.from(groupMap.values()).map((group) => {
+    const enrichedPackages = group.packages
+      .map((pkg) => ({
+        ...pkg,
+        imageUrl: pkg.imageUrl || group.imageUrl,
+        chargingMethod: pkg.chargingMethod || group.chargingMethod,
+        dynamicFields:
+          pkg.dynamicFields.length > 0
+            ? pkg.dynamicFields
+            : group.dynamicFields,
+      }))
+      .sort((a, b) => {
+        if (a.available !== b.available) return a.available ? -1 : 1;
+        if (a.price !== b.price) return a.price - b.price;
+        return a.id - b.id;
+      });
+
+    const availablePackagesCount = enrichedPackages.filter(
+      (p) => p.available,
+    ).length;
+    const prices = enrichedPackages
+      .map((p) => p.price)
+      .filter((p) => Number.isFinite(p) && p > 0);
+
+    return {
+      groupId: group.groupId,
+      gameId: group.gameId,
+      sectionId: group.sectionId,
+      sectionName: group.sectionName,
+      name: group.name,
+      imageUrl: group.imageUrl,
+      chargingMethod: group.chargingMethod,
+      dynamicFields: group.dynamicFields,
+      packagesCount: enrichedPackages.length,
+      availablePackagesCount,
+      unavailablePackagesCount:
+        enrichedPackages.length - availablePackagesCount,
+      minPrice: prices.length > 0 ? Math.min(...prices) : 0,
+      packages: enrichedPackages,
+    };
+  });
+
+  if (normalizedProducts.length > 0) {
+    const allPackagesToSave = groupedProducts.flatMap((g) => g.packages);
+    const revision =
+      typeof payload.catalogRevision === 'number' &&
+      Number.isFinite(payload.catalogRevision)
+        ? payload.catalogRevision
+        : null;
+
+    await withTransaction(async (client) => {
+      const productIds = allPackagesToSave.map((p) => p.id);
+      await client.query(
+        `DELETE FROM section_product_packages WHERE section_id = $1 AND NOT (product_id = ANY($2::bigint[]))`,
+        [normalizedSection.id, productIds],
+      );
+
+      for (const pkg of allPackagesToSave) {
+        await client.query(
+          `
+          INSERT INTO section_product_packages (
+            section_id, product_id, game_id, game_name, package_name,
+            price, available, availability, availability_label, is_active,
+            is_amount, min_qty, max_qty, image_url, charging_method,
+            dynamic_fields, catalog_revision, raw_payload, updated_at
+          )
+          VALUES (
+            $1, $2, $3, $4, $5,
+            $6, $7, $8, $9, $10,
+            $11, $12, $13, $14, $15,
+            $16::jsonb, $17, $18::jsonb, NOW()
+          )
+          ON CONFLICT (product_id) DO UPDATE SET
+            section_id = EXCLUDED.section_id,
+            game_id = EXCLUDED.game_id,
+            game_name = EXCLUDED.game_name,
+            package_name = EXCLUDED.package_name,
+            price = EXCLUDED.price,
+            available = EXCLUDED.available,
+            availability = EXCLUDED.availability,
+            availability_label = EXCLUDED.availability_label,
+            is_active = EXCLUDED.is_active,
+            is_amount = EXCLUDED.is_amount,
+            min_qty = EXCLUDED.min_qty,
+            max_qty = EXCLUDED.max_qty,
+            image_url = EXCLUDED.image_url,
+            charging_method = EXCLUDED.charging_method,
+            dynamic_fields = EXCLUDED.dynamic_fields,
+            catalog_revision = EXCLUDED.catalog_revision,
+            raw_payload = EXCLUDED.raw_payload,
+            updated_at = NOW()
+          `,
+          [
+            pkg.sectionId,
+            pkg.id,
+            pkg.gameId,
+            pkg.gameName,
+            pkg.name,
+            pkg.price,
+            pkg.available,
+            pkg.availability,
+            pkg.availabilityLabel,
+            pkg.isActive,
+            pkg.isAmount,
+            pkg.minQty,
+            pkg.maxQty,
+            pkg.imageUrl,
+            pkg.chargingMethod,
+            JSON.stringify(pkg.dynamicFields),
+            revision,
+            JSON.stringify(pkg),
+          ],
+        );
+      }
+    }).catch((dbErr) => {
+      if (!(dbErr instanceof DatabaseNotConfiguredError)) {
+        console.warn('Failed to persist section product packages:', dbErr);
+      }
+    });
+  }
+
+  const availableCount = normalizedProducts.filter((p) => p.available).length;
+  const responsePayload: CachedSectionProductsPayload = {
+    error: false,
+    catalogRevision: payload.catalogRevision,
+    updatedAt: payload.updatedAt,
+    section: {
+      ...normalizedSection,
+      groupsCount: normalizedSection.groupsCount || groupedProducts.length,
+    },
+    count: normalizedProducts.length,
+    availableCount,
+    unavailableCount: normalizedProducts.length - availableCount,
+    products: normalizedProducts,
+    groupedProducts,
+  };
+
+  memorySectionProductsCache.set(sectionId, responsePayload);
+  await writeCatalogCache(
+    `${CATALOG_CACHE_SECTION_PRODUCTS_PREFIX}${sectionId}`,
+    responsePayload,
+  );
+  return responsePayload;
+}
+
+async function fetchAndCachePaymentMethodsFromSc(): Promise<CachedPaymentMethodsPayload> {
+  const {baseUrl, apiKey} = getScConfig();
+  if (!apiKey) {
+    throw new ScUpstreamError(
+      503,
+      'خدمة طرق الإيداع غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+    );
+  }
+
+  const upstreamRes = await fetch(`${baseUrl}/payment-methods`, {
+    method: 'GET',
+    headers: {
+      'X-Api-Key': apiKey,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+
+  if (!upstreamRes.ok) {
+    const bodyText = await upstreamRes.text().catch(() => '');
+    console.error(
+      'SC payment-methods API error:',
+      upstreamRes.status,
+      bodyText,
+    );
+    if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+      throw new ScUpstreamError(
+        502,
+        'تعذر التحقق من مفتاح SC_API لدى مزود طرق الدفع.',
+      );
+    }
+    throw new ScUpstreamError(
+      502,
+      'تعذر جلب طرق الإيداع المتاحة حالياً، يرجى المحاولة لاحقاً.',
+    );
+  }
+
+  const payload = (await upstreamRes.json()) as {
+    error?: boolean;
+    paymentMethods?: Array<Record<string, unknown>>;
+  };
+
+  if (payload?.error || !Array.isArray(payload?.paymentMethods)) {
+    throw new ScUpstreamError(502, 'استجابة غير متوقعة من خدمة طرق الإيداع.');
+  }
+
+  const methods = payload.paymentMethods
+    .filter((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const status =
+        typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+      if (status && status !== 'active' && status !== 'enabled') {
+        return false;
+      }
+      if (
+        item.enabled === false ||
+        item.disabled === true ||
+        item.hidden === true
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .map((item) => {
+      const rawFields = Array.isArray(item.depositFields)
+        ? item.depositFields
+        : [];
+      const depositFields = rawFields
+        .filter(
+          (f): f is Record<string, unknown> =>
+            Boolean(f && typeof f === 'object'),
+        )
+        .map((f) => ({
+          name: String(f.name ?? ''),
+          label: String(f.label ?? f.name ?? ''),
+          labelEn: typeof f.labelEn === 'string' ? f.labelEn : undefined,
+          type: String(f.type ?? 'string'),
+          required: Boolean(f.required ?? true),
+          currency: typeof f.currency === 'string' ? f.currency : undefined,
+          min:
+            typeof f.min === 'number' && Number.isFinite(f.min)
+              ? f.min
+              : undefined,
+          max:
+            typeof f.max === 'number' && Number.isFinite(f.max)
+              ? f.max
+              : undefined,
+          minLength:
+            typeof f.minLength === 'number' && Number.isFinite(f.minLength)
+              ? f.minLength
+              : undefined,
+          maxLength:
+            typeof f.maxLength === 'number' && Number.isFinite(f.maxLength)
+              ? f.maxLength
+              : undefined,
+        }));
+
+      return {
+        id: String(item.id ?? ''),
+        name: String(item.name ?? ''),
+        nameAr: String(item.nameAr ?? item.name ?? ''),
+        currency: String(item.currency ?? 'SYP').toUpperCase(),
+        icon: sanitizeHttpUrl(item.icon),
+        minAmount: Number(item.minAmount ?? 0),
+        maxAmount: Number(item.maxAmount ?? 0),
+        feesEnabled: Boolean(item.feesEnabled),
+        feePercent: Number(item.feePercent ?? 0),
+        rate:
+          item.rate !== null &&
+          item.rate !== undefined &&
+          Number.isFinite(Number(item.rate))
+            ? Number(item.rate)
+            : null,
+        paymentAddress: String(item.paymentAddress ?? ''),
+        detailsText: String(item.detailsText ?? ''),
+        depositFields,
+      };
+    })
+    .filter((m) => m.id.length > 0);
+
+  const responsePayload: CachedPaymentMethodsPayload = {
+    error: false,
+    count: methods.length,
+    paymentMethods: methods,
+  };
+
+  memoryPaymentMethodsCache = responsePayload;
+  await writeCatalogCache(CATALOG_CACHE_PAYMENT_METHODS_KEY, responsePayload);
+  return responsePayload;
+}
+
+async function getCachedSectionsFirst(): Promise<CachedSectionsPayload> {
+  if (memorySectionsCache) {
+    return memorySectionsCache;
+  }
+  const dbCached = await readCatalogCache<CachedSectionsPayload>(
+    CATALOG_CACHE_SECTIONS_KEY,
+  );
+  if (dbCached && Array.isArray(dbCached.sections)) {
+    memorySectionsCache = dbCached;
+    return dbCached;
+  }
+  return await fetchAndCacheSectionsFromSc();
+}
+
+async function getCachedSectionProductsFirst(
+  sectionId: string,
+): Promise<CachedSectionProductsPayload> {
+  const mem = memorySectionProductsCache.get(sectionId);
+  if (mem) {
+    return mem;
+  }
+  const dbCached = await readCatalogCache<CachedSectionProductsPayload>(
+    `${CATALOG_CACHE_SECTION_PRODUCTS_PREFIX}${sectionId}`,
+  );
+  if (dbCached && Array.isArray(dbCached.products)) {
+    memorySectionProductsCache.set(sectionId, dbCached);
+    return dbCached;
+  }
+  return await fetchAndCacheSectionProductsFromSc(sectionId);
+}
+
+async function getCachedPaymentMethodsFirst(): Promise<CachedPaymentMethodsPayload> {
+  if (memoryPaymentMethodsCache) {
+    return memoryPaymentMethodsCache;
+  }
+  const dbCached = await readCatalogCache<CachedPaymentMethodsPayload>(
+    CATALOG_CACHE_PAYMENT_METHODS_KEY,
+  );
+  if (dbCached && Array.isArray(dbCached.paymentMethods)) {
+    memoryPaymentMethodsCache = dbCached;
+    return dbCached;
+  }
+  return await fetchAndCachePaymentMethodsFromSc();
+}
+
+function scheduleNextCatalogSync(delayMs?: number): void {
+  if (catalogSyncTimer) {
+    clearTimeout(catalogSyncTimer);
+    catalogSyncTimer = null;
+  }
+  const intervalMs =
+    clampSyncIntervalMinutes(configuredSyncIntervalMinutes) * 60_000;
+  const effectiveDelay = Math.max(1_000, delayMs ?? intervalMs);
+  nextCatalogSyncAtMs = Date.now() + effectiveDelay;
+  catalogSyncTimer = setTimeout(() => {
+    catalogSyncTimer = null;
+    void runFullCatalogSync('scheduled');
+  }, effectiveDelay);
+  if (typeof catalogSyncTimer.unref === 'function') {
+    catalogSyncTimer.unref();
+  }
+}
+
+async function runFullCatalogSync(
+  reason: 'startup' | 'scheduled' | 'manual',
+): Promise<CatalogSyncState> {
+  if (activeCatalogSyncPromise) {
+    return activeCatalogSyncPromise;
+  }
+
+  activeCatalogSyncPromise = (async () => {
+    const startedAt = Date.now();
+    const errors: string[] = [];
+    let sectionsCount = 0;
+    let productsCount = 0;
+    let packagesCount = 0;
+    let paymentMethodsCount = 0;
+    let failedSections = 0;
+
+    try {
+      const {apiKey} = getScConfig();
+      if (!apiKey) {
+        throw new ScUpstreamError(
+          503,
+          'مفتاح SC_API غير مضبوط في متغيرات البيئة.',
+        );
+      }
+
+      let syncedSectionIds: string[] = [];
+      try {
+        const sectionsPayload = await fetchAndCacheSectionsFromSc();
+        sectionsCount = sectionsPayload.sections.length;
+        syncedSectionIds = sectionsPayload.sections.map((s) => s.id);
+      } catch (secErr) {
+        errors.push(
+          secErr instanceof Error ? secErr.message : 'تعذر مزامنة الأقسام',
+        );
+        if (memorySectionsCache) {
+          sectionsCount = memorySectionsCache.sections.length;
+          syncedSectionIds = memorySectionsCache.sections.map((s) => s.id);
+        }
+      }
+
+      if (syncedSectionIds.length > 0) {
+        const concurrency = 3;
+        let cursor = 0;
+        const workers = Array.from(
+          {length: Math.min(concurrency, syncedSectionIds.length)},
+          async () => {
+            while (cursor < syncedSectionIds.length) {
+              const idx = cursor;
+              cursor += 1;
+              const secId = syncedSectionIds[idx];
+              try {
+                const secProducts =
+                  await fetchAndCacheSectionProductsFromSc(secId);
+                productsCount += secProducts.groupedProducts.length;
+                packagesCount += secProducts.products.length;
+              } catch (prodErr) {
+                failedSections += 1;
+                const existing = memorySectionProductsCache.get(secId);
+                if (existing) {
+                  productsCount += existing.groupedProducts.length;
+                  packagesCount += existing.products.length;
+                }
+                console.warn(
+                  `Catalog sync failed for section ${secId}:`,
+                  prodErr,
+                );
+              }
+            }
+          },
+        );
+        await Promise.all(workers);
+
+        if (failedSections > 0) {
+          errors.push(`تعذر تحديث ${failedSections} قسم من المنتجات`);
+        }
+
+        // Clean up section-products cache entries for removed sections when sections sync succeeded
+        if (failedSections === 0) {
+          const activeSet = new Set(syncedSectionIds);
+          for (const cachedKey of Array.from(memorySectionProductsCache.keys())) {
+            if (!activeSet.has(cachedKey)) {
+              memorySectionProductsCache.delete(cachedKey);
+            }
+          }
+          const cacheKeys = syncedSectionIds.map(
+            (id) => `${CATALOG_CACHE_SECTION_PRODUCTS_PREFIX}${id}`,
+          );
+          try {
+            const db = await getDb();
+            await db.query(
+              `
+              DELETE FROM catalog_cache
+              WHERE cache_key LIKE $1 AND NOT (cache_key = ANY($2::text[]))
+              `,
+              [`${CATALOG_CACHE_SECTION_PRODUCTS_PREFIX}%`, cacheKeys],
+            );
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
+
+      try {
+        const pmPayload = await fetchAndCachePaymentMethodsFromSc();
+        paymentMethodsCount = pmPayload.paymentMethods.length;
+      } catch (pmErr) {
+        errors.push(
+          pmErr instanceof Error ? pmErr.message : 'تعذر مزامنة طرق الدفع',
+        );
+        if (memoryPaymentMethodsCache) {
+          paymentMethodsCount = memoryPaymentMethodsCache.paymentMethods.length;
+        }
+      }
+
+      const lastStatus: CatalogSyncState['lastStatus'] =
+        errors.length === 0
+          ? 'success'
+          : sectionsCount > 0 || paymentMethodsCount > 0 || packagesCount > 0
+            ? 'partial'
+            : 'error';
+
+      const nextState: CatalogSyncState = {
+        lastSyncAt: new Date().toISOString(),
+        lastStatus,
+        lastError: errors.length > 0 ? errors.join(' · ') : null,
+        lastReason: reason,
+        durationMs: Date.now() - startedAt,
+        counts: {
+          sections: sectionsCount,
+          products: productsCount,
+          packages: packagesCount,
+          paymentMethods: paymentMethodsCount,
+          failedSections,
+        },
+      };
+
+      await persistCatalogSyncState(nextState);
+      return nextState;
+    } catch (err) {
+      const nextState: CatalogSyncState = {
+        lastSyncAt: new Date().toISOString(),
+        lastStatus: 'error',
+        lastError:
+          err instanceof Error ? err.message : 'فشلت عملية المزامنة في الخلفية',
+        lastReason: reason,
+        durationMs: Date.now() - startedAt,
+        counts: memorySyncState.counts,
+      };
+      await persistCatalogSyncState(nextState);
+      return nextState;
+    } finally {
+      activeCatalogSyncPromise = null;
+      scheduleNextCatalogSync();
+    }
+  })();
+
+  return activeCatalogSyncPromise;
+}
+
+async function getAdminSyncStatusPayload() {
+  const {intervalMinutes, state} = await readCatalogSyncSettingsFromDb();
+  configuredSyncIntervalMinutes = intervalMinutes;
+  if (state.lastSyncAt) {
+    memorySyncState = state;
+  }
+
+  let cachedSectionsCount = state.counts.sections;
+  let cachedProductsCount = state.counts.products;
+  let cachedPackagesCount = state.counts.packages;
+  let cachedPaymentMethodsCount = state.counts.paymentMethods;
+
+  try {
+    const db = await getDb();
+    const [secRes, pmRes, prodRowsRes] = await Promise.all([
+      db.query(
+        `SELECT payload FROM catalog_cache WHERE cache_key = $1 LIMIT 1`,
+        [CATALOG_CACHE_SECTIONS_KEY],
+      ),
+      db.query(
+        `SELECT payload FROM catalog_cache WHERE cache_key = $1 LIMIT 1`,
+        [CATALOG_CACHE_PAYMENT_METHODS_KEY],
+      ),
+      db.query(
+        `SELECT payload FROM catalog_cache WHERE cache_key LIKE $1`,
+        [`${CATALOG_CACHE_SECTION_PRODUCTS_PREFIX}%`],
+      ),
+    ]);
+
+    if (secRes.rows.length > 0) {
+      const secPayload = secRes.rows[0].payload as CachedSectionsPayload;
+      if (Array.isArray(secPayload?.sections)) {
+        cachedSectionsCount = secPayload.sections.length;
+      }
+    }
+    if (pmRes.rows.length > 0) {
+      const pmPayload = pmRes.rows[0].payload as CachedPaymentMethodsPayload;
+      if (Array.isArray(pmPayload?.paymentMethods)) {
+        cachedPaymentMethodsCount = pmPayload.paymentMethods.length;
+      }
+    }
+    if (prodRowsRes.rows.length > 0) {
+      let totalGroups = 0;
+      let totalPackages = 0;
+      for (const row of prodRowsRes.rows) {
+        const sp = row.payload as CachedSectionProductsPayload;
+        if (Array.isArray(sp?.groupedProducts)) {
+          totalGroups += sp.groupedProducts.length;
+        }
+        if (Array.isArray(sp?.products)) {
+          totalPackages += sp.products.length;
+        }
+      }
+      cachedProductsCount = totalGroups;
+      cachedPackagesCount = totalPackages;
+    }
+  } catch {
+    // Fallback to state.counts
+  }
+
+  return {
+    intervalMinutes: configuredSyncIntervalMinutes,
+    syncInProgress: Boolean(activeCatalogSyncPromise),
+    nextSyncAt:
+      nextCatalogSyncAtMs !== null
+        ? new Date(nextCatalogSyncAtMs).toISOString()
+        : null,
+    state: {
+      ...state,
+      counts: {
+        sections: cachedSectionsCount,
+        products: cachedProductsCount,
+        packages: cachedPackagesCount,
+        paymentMethods: cachedPaymentMethodsCount,
+        failedSections: state.counts.failedSections,
+      },
+    },
+  };
+}
+
+function startCatalogSyncScheduler(): void {
+  void (async () => {
+    try {
+      const {intervalMinutes, state} = await readCatalogSyncSettingsFromDb();
+      configuredSyncIntervalMinutes = intervalMinutes;
+      memorySyncState = state;
+
+      // Pre-warm memory caches from PostgreSQL immediately on boot
+      const [cachedSections, cachedPaymentMethods] = await Promise.all([
+        readCatalogCache<CachedSectionsPayload>(CATALOG_CACHE_SECTIONS_KEY),
+        readCatalogCache<CachedPaymentMethodsPayload>(
+          CATALOG_CACHE_PAYMENT_METHODS_KEY,
+        ),
+      ]);
+      if (cachedSections && Array.isArray(cachedSections.sections)) {
+        memorySectionsCache = cachedSections;
+      }
+      if (
+        cachedPaymentMethods &&
+        Array.isArray(cachedPaymentMethods.paymentMethods)
+      ) {
+        memoryPaymentMethodsCache = cachedPaymentMethods;
+      }
+      try {
+        const db = await getDb();
+        const sectionRows = await db.query(
+          `SELECT cache_key, payload FROM catalog_cache WHERE cache_key LIKE $1`,
+          [`${CATALOG_CACHE_SECTION_PRODUCTS_PREFIX}%`],
+        );
+        for (const row of sectionRows.rows) {
+          const secId = String(row.cache_key).slice(
+            CATALOG_CACHE_SECTION_PRODUCTS_PREFIX.length,
+          );
+          const payload = row.payload as CachedSectionProductsPayload;
+          if (secId && payload && Array.isArray(payload.products)) {
+            memorySectionProductsCache.set(secId, payload);
+          }
+        }
+      } catch {
+        // Ignore warm-up failure
+      }
+
+      const intervalMs = intervalMinutes * 60_000;
+      const lastSyncMs = state.lastSyncAt
+        ? new Date(state.lastSyncAt).getTime()
+        : 0;
+      const elapsedMs = Number.isFinite(lastSyncMs) && lastSyncMs > 0
+        ? Date.now() - lastSyncMs
+        : Number.POSITIVE_INFINITY;
+
+      const cacheMissing =
+        !memorySectionsCache ||
+        !memoryPaymentMethodsCache ||
+        memorySectionProductsCache.size === 0;
+
+      if (cacheMissing || elapsedMs >= intervalMs) {
+        scheduleNextCatalogSync(1_500);
+      } else {
+        scheduleNextCatalogSync(Math.max(5_000, intervalMs - elapsedMs));
+      }
+    } catch (err) {
+      console.warn('Failed to initialize catalog sync scheduler:', err);
+      scheduleNextCatalogSync(5_000);
+    }
+  })();
+}
+
 async function startServer() {
   const app = express();
   const port = Number(process.env.PORT) || 3000;
@@ -1148,90 +2472,13 @@ async function startServer() {
 
   app.get('/api/sections', requireAuth, async (_req: AuthedRequest, res, next) => {
     try {
-      const {baseUrl, apiKey} = getScConfig();
-      if (!apiKey) {
-        res.status(503).json({
-          error: 'خدمة الأقسام غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
-        });
-        return;
-      }
-
-      const upstreamRes = await fetch(`${baseUrl}/sections`, {
-        method: 'GET',
-        headers: {
-          'X-Api-Key': apiKey,
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(15_000),
-      });
-
-      if (!upstreamRes.ok) {
-        const bodyText = await upstreamRes.text().catch(() => '');
-        console.error('SC sections API error:', upstreamRes.status, bodyText);
-        if (upstreamRes.status === 401 || upstreamRes.status === 403) {
-          res.status(502).json({
-            error: 'تعذر التحقق من مفتاح SC_API لدى مزود الأقسام.',
-          });
-          return;
-        }
-        res.status(502).json({
-          error: 'تعذر جلب الأقسام المتاحة حالياً، يرجى المحاولة لاحقاً.',
-        });
-        return;
-      }
-
-      const payload = (await upstreamRes.json()) as {
-        error?: boolean;
-        catalogRevision?: number;
-        updatedAt?: string;
-        sections?: Array<Record<string, unknown>>;
-      };
-
-      if (payload?.error || !Array.isArray(payload?.sections)) {
-        res.status(502).json({
-          error: 'استجابة غير متوقعة من خدمة الأقسام.',
-        });
-        return;
-      }
-
-      const activeSections = payload.sections
-        .filter((item) => {
-          if (!item || typeof item !== 'object') return false;
-          const status =
-            typeof item.status === 'string'
-              ? item.status.trim().toLowerCase()
-              : '';
-          const isHidden =
-            item.hidden === true ||
-            item.isHidden === true ||
-            item.is_hidden === true ||
-            item.disabled === true ||
-            item.isDisabled === true ||
-            item.visible === false ||
-            item.isVisible === false;
-          return status === 'active' && !isHidden;
-        })
-        .map((item) => ({
-          id: String(item.id ?? ''),
-          name: String(item.name ?? item.title ?? ''),
-          title: String(item.title ?? item.name ?? ''),
-          order: Number(item.order ?? 0),
-          status: String(item.status ?? 'active'),
-          productsCount: Number(item.productsCount ?? 0),
-          availableProductsCount: Number(item.availableProductsCount ?? 0),
-          unavailableProductsCount: Number(item.unavailableProductsCount ?? 0),
-          groupsCount: Number(item.groupsCount ?? 0),
-        }))
-        .sort((a, b) => a.order - b.order);
-
-      res.json({
-        error: false,
-        count: activeSections.length,
-        catalogRevision: payload.catalogRevision,
-        updatedAt: payload.updatedAt,
-        sections: activeSections,
-      });
+      const cached = await getCachedSectionsFirst();
+      res.json(cached);
     } catch (err) {
+      if (err instanceof ScUpstreamError) {
+        res.status(err.statusCode).json({error: err.message});
+        return;
+      }
       console.error('Failed to fetch SC sections:', err);
       next(err);
     }
@@ -1323,480 +2570,13 @@ async function startServer() {
           return;
         }
 
-        const {baseUrl, apiKey} = getScConfig();
-        if (!apiKey) {
-          res.status(503).json({
-            error: 'خدمة المنتجات غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
-          });
-          return;
-        }
-
-        let upstreamRes = await fetch(
-          `${baseUrl}/sections/${encodeURIComponent(sectionId)}/products`,
-          {
-            method: 'GET',
-            headers: {
-              'X-Api-Key': apiKey,
-              Accept: 'application/json',
-            },
-            signal: AbortSignal.timeout(15_000),
-          },
-        );
-
-        if (upstreamRes.status === 404) {
-          upstreamRes = await fetch(
-            `${baseUrl}/products?sectionId=${encodeURIComponent(sectionId)}`,
-            {
-              method: 'GET',
-              headers: {
-                'X-Api-Key': apiKey,
-                Accept: 'application/json',
-              },
-              signal: AbortSignal.timeout(15_000),
-            },
-          );
-        }
-
-        if (!upstreamRes.ok) {
-          const bodyText = await upstreamRes.text().catch(() => '');
-          console.error(
-            'SC section products API error:',
-            upstreamRes.status,
-            bodyText,
-          );
-          if (upstreamRes.status === 401 || upstreamRes.status === 403) {
-            res.status(502).json({
-              error: 'تعذر التحقق من مفتاح SC_API لدى مزود المنتجات.',
-            });
-            return;
-          }
-          res.status(502).json({
-            error: 'تعذر جلب منتجات هذا القسم حالياً، يرجى المحاولة لاحقاً.',
-          });
-          return;
-        }
-
-        const payload = (await upstreamRes.json()) as {
-          error?: boolean;
-          catalogRevision?: number;
-          updatedAt?: string;
-          section?: Record<string, unknown>;
-          count?: number;
-          availableCount?: number;
-          unavailableCount?: number;
-          products?: Array<Record<string, unknown>>;
-        };
-
-        if (payload?.error || !Array.isArray(payload?.products)) {
-          res.status(502).json({
-            error: 'استجابة غير متوقعة من خدمة المنتجات.',
-          });
-          return;
-        }
-
-        const baseOrigin = (() => {
-          try {
-            return new URL(baseUrl).origin;
-          } catch {
-            return '';
-          }
-        })();
-
-        function resolveProductImageUrl(
-          raw: unknown,
-          fallbackSectionId: string,
-          fallbackGameId: number | null,
-        ): string {
-          let resolved = '';
-          if (typeof raw === 'string') {
-            const trimmed = raw.trim();
-            if (trimmed) {
-              if (trimmed.startsWith('/') && baseOrigin) {
-                resolved = sanitizeHttpUrl(`${baseOrigin}${trimmed}`);
-              } else {
-                resolved = sanitizeHttpUrl(trimmed);
-              }
-            }
-          }
-
-          if (!resolved && fallbackGameId !== null && baseOrigin) {
-            resolved = sanitizeHttpUrl(
-              `${baseOrigin}/api/icons/${encodeURIComponent(fallbackSectionId)}/${fallbackGameId}`,
-            );
-          }
-
-          if (!resolved) return '';
-
-          try {
-            const parsed = new URL(resolved);
-            if (baseOrigin && parsed.origin === baseOrigin) {
-              return `/api/product-icon?url=${encodeURIComponent(resolved)}`;
-            }
-          } catch {
-            // Keep sanitized URL if parsing fails
-          }
-          return resolved;
-        }
-
-        const rawSection =
-          payload.section && typeof payload.section === 'object'
-            ? payload.section
-            : {};
-
-        const normalizedSection = {
-          id: String(rawSection.id ?? sectionId),
-          name: String(rawSection.name ?? rawSection.title ?? sectionId),
-          title: String(rawSection.title ?? rawSection.name ?? sectionId),
-          order: Number(rawSection.order ?? 0),
-          status: String(rawSection.status ?? 'active'),
-          productsCount: Number(
-            rawSection.productsCount ?? payload.products.length,
-          ),
-          availableProductsCount: Number(
-            rawSection.availableProductsCount ?? payload.availableCount ?? 0,
-          ),
-          unavailableProductsCount: Number(
-            rawSection.unavailableProductsCount ??
-              payload.unavailableCount ??
-              0,
-          ),
-          groupsCount: Number(rawSection.groupsCount ?? 0),
-        };
-
-        const stoppedStatuses = new Set([
-          'unavailable',
-          'stopped',
-          'paused',
-          'disabled',
-          'inactive',
-          'offline',
-          'off',
-          'false',
-          '0',
-        ]);
-
-        const normalizedProducts = payload.products
-          .filter(
-            (item): item is Record<string, unknown> =>
-              Boolean(item && typeof item === 'object'),
-          )
-          .map((item) => {
-            const rawGameId = item.game_id ?? item.gameId;
-            const parsedGameId =
-              rawGameId !== null &&
-              rawGameId !== undefined &&
-              rawGameId !== '' &&
-              Number.isFinite(Number(rawGameId))
-                ? Number(rawGameId)
-                : null;
-
-            const rawIsActive = item.is_active ?? item.isActive;
-            const hasIsActive =
-              rawIsActive !== undefined &&
-              rawIsActive !== null &&
-              rawIsActive !== '';
-            const isActiveVal = Number(
-              hasIsActive ? rawIsActive : item.available ? 1 : 0,
-            );
-            const availabilityRaw =
-              typeof item.availability === 'string'
-                ? item.availability.trim().toLowerCase()
-                : '';
-            const statusRaw =
-              typeof item.status === 'string'
-                ? item.status.trim().toLowerCase()
-                : '';
-
-            const explicitlyStopped =
-              (hasIsActive && isActiveVal === 0) ||
-              stoppedStatuses.has(availabilityRaw) ||
-              stoppedStatuses.has(statusRaw) ||
-              item.available === false ||
-              item.stopped === true ||
-              item.isStopped === true ||
-              item.is_stopped === true ||
-              item.paused === true;
-
-            const isAvailable =
-              !explicitlyStopped &&
-              (typeof item.available === 'boolean'
-                ? item.available
-                : availabilityRaw === 'available' || isActiveVal === 1);
-
-            const rawDynamicFields = Array.isArray(item.dynamicFields)
-              ? item.dynamicFields
-              : Array.isArray(item.dynamic_fields)
-                ? item.dynamic_fields
-                : [];
-
-            const dynamicFields = rawDynamicFields
-              .filter(
-                (field): field is Record<string, unknown> =>
-                  Boolean(field && typeof field === 'object'),
-              )
-              .map((field) => ({
-                name: String(field.name ?? ''),
-                label: String(field.label ?? field.name ?? ''),
-                placeholder:
-                  typeof field.placeholder === 'string'
-                    ? field.placeholder
-                    : undefined,
-                required: Boolean(field.required ?? false),
-                type: typeof field.type === 'string' ? field.type : undefined,
-              }))
-              .filter((field) => field.name.length > 0);
-
-            const productName = String(item.name ?? '');
-            const gameName = String(
-              item.gameName ?? item.game_name ?? productName,
-            );
-
-            const parsedMinQty = Math.max(
-              1,
-              Math.trunc(Number(item.minQty ?? item.min_qty ?? 1) || 1),
-            );
-            const parsedMaxQty = Math.max(
-              parsedMinQty,
-              Math.trunc(Number(item.maxQty ?? item.max_qty ?? parsedMinQty) || parsedMinQty),
-            );
-
-            const itemSectionId = String(item.sectionId ?? normalizedSection.id);
-
-            return {
-              id: Number(item.id ?? 0),
-              gameId: parsedGameId,
-              sectionId: itemSectionId,
-              sectionName: String(
-                item.sectionName ?? normalizedSection.name,
-              ),
-              gameName,
-              name: productName,
-              price: roundSypAmount(Number(item.price ?? 0), 10),
-              available: isAvailable,
-              availability: isAvailable ? 'available' : 'unavailable',
-              availabilityLabel: isAvailable ? 'متوفر' : 'متوقف حالياً',
-              isActive: Number.isFinite(isActiveVal) ? isActiveVal : 0,
-              isAmount: Boolean(item.isAmount ?? item.is_amount ?? false),
-              minQty: parsedMinQty,
-              maxQty: parsedMaxQty,
-              imageUrl: resolveProductImageUrl(
-                item.image_url ??
-                  item.imageUrl ??
-                  item.icon ??
-                  item.icon_url ??
-                  item.image ??
-                  item.gameImage ??
-                  item.game_image ??
-                  item.thumbnail ??
-                  item.logo,
-                itemSectionId,
-                parsedGameId,
-              ),
-              chargingMethod: String(
-                item.chargingMethod ?? item.charging_method ?? '',
-              ),
-              dynamicFields,
-            };
-          })
-          .filter((item) => Number.isFinite(item.id) && item.id > 0);
-
-        // Group packages by game_id (or gameName) so each product square holds all its packages
-        const groupMap = new Map<
-          string,
-          {
-            groupId: string;
-            gameId: number | null;
-            sectionId: string;
-            sectionName: string;
-            name: string;
-            imageUrl: string;
-            chargingMethod: string;
-            dynamicFields: Array<{
-              name: string;
-              label: string;
-              placeholder?: string;
-              required: boolean;
-              type?: string;
-            }>;
-            packages: typeof normalizedProducts;
-          }
-        >();
-
-        for (const pkg of normalizedProducts) {
-          const groupKey =
-            pkg.gameId !== null
-              ? `game:${pkg.gameId}`
-              : `name:${pkg.gameName.trim().toLowerCase() || String(pkg.id)}`;
-
-          let group = groupMap.get(groupKey);
-          if (!group) {
-            group = {
-              groupId: groupKey,
-              gameId: pkg.gameId,
-              sectionId: pkg.sectionId,
-              sectionName: pkg.sectionName,
-              name: pkg.gameName || pkg.name,
-              imageUrl: pkg.imageUrl,
-              chargingMethod: pkg.chargingMethod,
-              dynamicFields: pkg.dynamicFields,
-              packages: [],
-            };
-            groupMap.set(groupKey, group);
-          } else {
-            if (!group.imageUrl && pkg.imageUrl) {
-              group.imageUrl = pkg.imageUrl;
-            }
-            if (!group.chargingMethod && pkg.chargingMethod) {
-              group.chargingMethod = pkg.chargingMethod;
-            }
-            if (group.dynamicFields.length === 0 && pkg.dynamicFields.length > 0) {
-              group.dynamicFields = pkg.dynamicFields;
-            }
-          }
-
-          group.packages.push(pkg);
-        }
-
-        const groupedProducts = Array.from(groupMap.values()).map((group) => {
-          const enrichedPackages = group.packages
-            .map((pkg) => ({
-              ...pkg,
-              imageUrl: pkg.imageUrl || group.imageUrl,
-              chargingMethod: pkg.chargingMethod || group.chargingMethod,
-              dynamicFields:
-                pkg.dynamicFields.length > 0
-                  ? pkg.dynamicFields
-                  : group.dynamicFields,
-            }))
-            .sort((a, b) => {
-              if (a.available !== b.available) return a.available ? -1 : 1;
-              if (a.price !== b.price) return a.price - b.price;
-              return a.id - b.id;
-            });
-
-          const availablePackagesCount = enrichedPackages.filter(
-            (p) => p.available,
-          ).length;
-          const prices = enrichedPackages
-            .map((p) => p.price)
-            .filter((p) => Number.isFinite(p) && p > 0);
-
-          return {
-            groupId: group.groupId,
-            gameId: group.gameId,
-            sectionId: group.sectionId,
-            sectionName: group.sectionName,
-            name: group.name,
-            imageUrl: group.imageUrl,
-            chargingMethod: group.chargingMethod,
-            dynamicFields: group.dynamicFields,
-            packagesCount: enrichedPackages.length,
-            availablePackagesCount,
-            unavailablePackagesCount:
-              enrichedPackages.length - availablePackagesCount,
-            minPrice: prices.length > 0 ? Math.min(...prices) : 0,
-            packages: enrichedPackages,
-          };
-        });
-
-        // Save/upsert packages of each product into PostgreSQL (best-effort)
-        if (normalizedProducts.length > 0) {
-          const allPackagesToSave = groupedProducts.flatMap((g) => g.packages);
-          const revision =
-            typeof payload.catalogRevision === 'number' &&
-            Number.isFinite(payload.catalogRevision)
-              ? payload.catalogRevision
-              : null;
-
-          await withTransaction(async (client) => {
-            const productIds = allPackagesToSave.map((p) => p.id);
-            await client.query(
-              `DELETE FROM section_product_packages WHERE section_id = $1 AND NOT (product_id = ANY($2::bigint[]))`,
-              [normalizedSection.id, productIds],
-            );
-
-            for (const pkg of allPackagesToSave) {
-              await client.query(
-                `
-                INSERT INTO section_product_packages (
-                  section_id, product_id, game_id, game_name, package_name,
-                  price, available, availability, availability_label, is_active,
-                  is_amount, min_qty, max_qty, image_url, charging_method,
-                  dynamic_fields, catalog_revision, raw_payload, updated_at
-                )
-                VALUES (
-                  $1, $2, $3, $4, $5,
-                  $6, $7, $8, $9, $10,
-                  $11, $12, $13, $14, $15,
-                  $16::jsonb, $17, $18::jsonb, NOW()
-                )
-                ON CONFLICT (product_id) DO UPDATE SET
-                  section_id = EXCLUDED.section_id,
-                  game_id = EXCLUDED.game_id,
-                  game_name = EXCLUDED.game_name,
-                  package_name = EXCLUDED.package_name,
-                  price = EXCLUDED.price,
-                  available = EXCLUDED.available,
-                  availability = EXCLUDED.availability,
-                  availability_label = EXCLUDED.availability_label,
-                  is_active = EXCLUDED.is_active,
-                  is_amount = EXCLUDED.is_amount,
-                  min_qty = EXCLUDED.min_qty,
-                  max_qty = EXCLUDED.max_qty,
-                  image_url = EXCLUDED.image_url,
-                  charging_method = EXCLUDED.charging_method,
-                  dynamic_fields = EXCLUDED.dynamic_fields,
-                  catalog_revision = EXCLUDED.catalog_revision,
-                  raw_payload = EXCLUDED.raw_payload,
-                  updated_at = NOW()
-                `,
-                [
-                  pkg.sectionId,
-                  pkg.id,
-                  pkg.gameId,
-                  pkg.gameName,
-                  pkg.name,
-                  pkg.price,
-                  pkg.available,
-                  pkg.availability,
-                  pkg.availabilityLabel,
-                  pkg.isActive,
-                  pkg.isAmount,
-                  pkg.minQty,
-                  pkg.maxQty,
-                  pkg.imageUrl,
-                  pkg.chargingMethod,
-                  JSON.stringify(pkg.dynamicFields),
-                  revision,
-                  JSON.stringify(pkg),
-                ],
-              );
-            }
-          }).catch((dbErr) => {
-            console.warn('Failed to persist section product packages:', dbErr);
-          });
-        }
-
-        const availableCount = normalizedProducts.filter(
-          (p) => p.available,
-        ).length;
-
-        res.json({
-          error: false,
-          catalogRevision: payload.catalogRevision,
-          updatedAt: payload.updatedAt,
-          section: {
-            ...normalizedSection,
-            groupsCount:
-              normalizedSection.groupsCount || groupedProducts.length,
-          },
-          count: normalizedProducts.length,
-          availableCount,
-          unavailableCount: normalizedProducts.length - availableCount,
-          products: normalizedProducts,
-          groupedProducts,
-        });
+        const cached = await getCachedSectionProductsFirst(sectionId);
+        res.json(cached);
       } catch (err) {
+        if (err instanceof ScUpstreamError) {
+          res.status(err.statusCode).json({error: err.message});
+          return;
+        }
         console.error('Failed to fetch SC section products:', err);
         next(err);
       }
@@ -2469,138 +3249,13 @@ async function startServer() {
     requireAuth,
     async (_req: AuthedRequest, res, next) => {
       try {
-        const {baseUrl, apiKey} = getScConfig();
-        if (!apiKey) {
-          res.status(503).json({
-            error: 'خدمة طرق الإيداع غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
-          });
-          return;
-        }
-
-        const upstreamRes = await fetch(`${baseUrl}/payment-methods`, {
-          method: 'GET',
-          headers: {
-            'X-Api-Key': apiKey,
-            Accept: 'application/json',
-          },
-          signal: AbortSignal.timeout(15_000),
-        });
-
-        if (!upstreamRes.ok) {
-          const bodyText = await upstreamRes.text().catch(() => '');
-          console.error(
-            'SC payment-methods API error:',
-            upstreamRes.status,
-            bodyText,
-          );
-          if (upstreamRes.status === 401 || upstreamRes.status === 403) {
-            res.status(502).json({
-              error: 'تعذر التحقق من مفتاح SC_API لدى مزود طرق الدفع.',
-            });
-            return;
-          }
-          res.status(502).json({
-            error: 'تعذر جلب طرق الإيداع المتاحة حالياً، يرجى المحاولة لاحقاً.',
-          });
-          return;
-        }
-
-        const payload = (await upstreamRes.json()) as {
-          error?: boolean;
-          paymentMethods?: Array<Record<string, unknown>>;
-        };
-
-        if (payload?.error || !Array.isArray(payload?.paymentMethods)) {
-          res.status(502).json({
-            error: 'استجابة غير متوقعة من خدمة طرق الإيداع.',
-          });
-          return;
-        }
-
-        const methods = payload.paymentMethods
-          .filter((item) => {
-            if (!item || typeof item !== 'object') return false;
-            const status =
-              typeof item.status === 'string'
-                ? item.status.trim().toLowerCase()
-                : '';
-            if (status && status !== 'active' && status !== 'enabled') {
-              return false;
-            }
-            if (
-              item.enabled === false ||
-              item.disabled === true ||
-              item.hidden === true
-            ) {
-              return false;
-            }
-            return true;
-          })
-          .map((item) => {
-            const rawFields = Array.isArray(item.depositFields)
-              ? item.depositFields
-              : [];
-            const depositFields = rawFields
-              .filter(
-                (f): f is Record<string, unknown> =>
-                  Boolean(f && typeof f === 'object'),
-              )
-              .map((f) => ({
-                name: String(f.name ?? ''),
-                label: String(f.label ?? f.name ?? ''),
-                labelEn:
-                  typeof f.labelEn === 'string' ? f.labelEn : undefined,
-                type: String(f.type ?? 'string'),
-                required: Boolean(f.required ?? true),
-                currency:
-                  typeof f.currency === 'string' ? f.currency : undefined,
-                min:
-                  typeof f.min === 'number' && Number.isFinite(f.min)
-                    ? f.min
-                    : undefined,
-                max:
-                  typeof f.max === 'number' && Number.isFinite(f.max)
-                    ? f.max
-                    : undefined,
-                minLength:
-                  typeof f.minLength === 'number' && Number.isFinite(f.minLength)
-                    ? f.minLength
-                    : undefined,
-                maxLength:
-                  typeof f.maxLength === 'number' && Number.isFinite(f.maxLength)
-                    ? f.maxLength
-                    : undefined,
-              }));
-
-            return {
-              id: String(item.id ?? ''),
-              name: String(item.name ?? ''),
-              nameAr: String(item.nameAr ?? item.name ?? ''),
-              currency: String(item.currency ?? 'SYP').toUpperCase(),
-              icon: sanitizeHttpUrl(item.icon),
-              minAmount: Number(item.minAmount ?? 0),
-              maxAmount: Number(item.maxAmount ?? 0),
-              feesEnabled: Boolean(item.feesEnabled),
-              feePercent: Number(item.feePercent ?? 0),
-              rate:
-                item.rate !== null &&
-                item.rate !== undefined &&
-                Number.isFinite(Number(item.rate))
-                  ? Number(item.rate)
-                  : null,
-              paymentAddress: String(item.paymentAddress ?? ''),
-              detailsText: String(item.detailsText ?? ''),
-              depositFields,
-            };
-          })
-          .filter((m) => m.id.length > 0);
-
-        res.json({
-          error: false,
-          count: methods.length,
-          paymentMethods: methods,
-        });
+        const cached = await getCachedPaymentMethodsFirst();
+        res.json(cached);
       } catch (err) {
+        if (err instanceof ScUpstreamError) {
+          res.status(err.statusCode).json({error: err.message});
+          return;
+        }
         console.error('Failed to fetch SC payment methods:', err);
         next(err);
       }
@@ -3571,6 +4226,98 @@ async function startServer() {
         });
       } catch (err) {
         console.error('Failed to fetch SC merchant account (/me):', err);
+        next(err);
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/sync',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const status = await getAdminSyncStatusPayload();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(status);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/admin/sync/settings',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const rawInterval = Number(req.body?.intervalMinutes);
+        if (
+          !Number.isFinite(rawInterval) ||
+          !Number.isInteger(rawInterval) ||
+          rawInterval < MIN_CATALOG_SYNC_INTERVAL_MINUTES ||
+          rawInterval > MAX_CATALOG_SYNC_INTERVAL_MINUTES
+        ) {
+          res.status(400).json({
+            error: `يرجى إدخال مدة صحيحة بالدقائق (من ${MIN_CATALOG_SYNC_INTERVAL_MINUTES} إلى ${MAX_CATALOG_SYNC_INTERVAL_MINUTES} دقيقة)`,
+          });
+          return;
+        }
+
+        const db = await getDb();
+        await db.query(
+          `
+          INSERT INTO app_settings (key, value, updated_at)
+          VALUES ($1, $2, NOW())
+          ON CONFLICT (key) DO UPDATE SET
+            value = EXCLUDED.value,
+            updated_at = NOW()
+          `,
+          [CATALOG_SYNC_INTERVAL_SETTING_KEY, String(rawInterval)],
+        );
+
+        configuredSyncIntervalMinutes = rawInterval;
+        const lastSyncMs = memorySyncState.lastSyncAt
+          ? new Date(memorySyncState.lastSyncAt).getTime()
+          : 0;
+        const elapsedMs =
+          Number.isFinite(lastSyncMs) && lastSyncMs > 0
+            ? Date.now() - lastSyncMs
+            : 0;
+        const intervalMs = rawInterval * 60_000;
+        const remainingMs =
+          lastSyncMs > 0 ? Math.max(5_000, intervalMs - elapsedMs) : intervalMs;
+        scheduleNextCatalogSync(remainingMs);
+
+        const status = await getAdminSyncStatusPayload();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ...status,
+          message: `تم حفظ مدة المزامنة التلقائية (كل ${rawInterval} دقيقة).`,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/sync/run',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const finalState = await runFullCatalogSync('manual');
+        const status = await getAdminSyncStatusPayload();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ...status,
+          message:
+            finalState.lastStatus === 'success'
+              ? 'تمت مزامنة الأقسام والمنتجات وطرق الدفع بنجاح.'
+              : finalState.lastStatus === 'partial'
+                ? 'تمت المزامنة بشكل جزئي مع تعذر تحديث بعض العناصر.'
+                : finalState.lastError || 'تعذرت المزامنة الحالية.',
+        });
+      } catch (err) {
         next(err);
       }
     },
@@ -4842,6 +5589,7 @@ async function startServer() {
 
   app.listen(port, '0.0.0.0', () => {
     console.log(`Nexin-Store server listening on http://0.0.0.0:${port}`);
+    startCatalogSyncScheduler();
   });
 }
 

@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   Copy,
   CreditCard,
-  Loader2,
 } from 'lucide-react';
 import {createDeposit, fetchPaymentMethods} from '../api';
 import type {PaymentMethod} from '../types';
@@ -18,13 +17,43 @@ interface DepositViewProps {
   onViewHistory?: () => void;
 }
 
+const CACHED_PAYMENT_METHODS_KEY = 'nexin-cached-payment-methods-v1';
+
+function readCachedPaymentMethods(): PaymentMethod[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CACHED_PAYMENT_METHODS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as PaymentMethod[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedPaymentMethods(methods: PaymentMethod[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(
+      CACHED_PAYMENT_METHODS_KEY,
+      JSON.stringify(methods),
+    );
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
 export function DepositView({
   authToken,
   onDepositUpdated,
   onViewHistory,
 }: DepositViewProps) {
-  const [methods, setMethods] = useState<PaymentMethod[]>([]);
-  const [methodsLoading, setMethodsLoading] = useState(true);
+  const [methods, setMethods] = useState<PaymentMethod[]>(() =>
+    readCachedPaymentMethods(),
+  );
+  const [methodsLoading, setMethodsLoading] = useState(
+    () => readCachedPaymentMethods().length === 0,
+  );
   const [methodsError, setMethodsError] = useState<string | null>(null);
   const [selectedMethodId, setSelectedMethodId] = useState<string | null>(null);
   const [failedIcons, setFailedIcons] = useState<Record<string, boolean>>({});
@@ -37,18 +66,24 @@ export function DepositView({
   const [copiedAddress, setCopiedAddress] = useState(false);
 
   const loadMethods = useCallback(async () => {
-    setMethodsLoading(true);
+    const hasCached = readCachedPaymentMethods().length > 0;
+    if (!hasCached) {
+      setMethodsLoading(true);
+    }
     setMethodsError(null);
     try {
       const res = await fetchPaymentMethods(authToken);
       setMethods(res.paymentMethods);
+      writeCachedPaymentMethods(res.paymentMethods);
       setSelectedMethodId((prev) =>
         prev && res.paymentMethods.some((m) => m.id === prev) ? prev : null,
       );
     } catch (err) {
-      setMethodsError(
-        err instanceof Error ? err.message : 'تعذر جلب طرق الإيداع المتاحة',
-      );
+      if (!hasCached) {
+        setMethodsError(
+          err instanceof Error ? err.message : 'تعذر جلب طرق الإيداع المتاحة',
+        );
+      }
     } finally {
       setMethodsLoading(false);
     }
@@ -415,14 +450,9 @@ export function DepositView({
               <button
                 type="submit"
                 disabled={submitting || !amountInput || !txIdInput.trim()}
-                className="mt-1 w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] whitespace-nowrap"
+                className="mt-1 w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] whitespace-nowrap"
               >
-                {submitting && (
-                  <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
-                )}
-                <span>
-                  {submitting ? 'جارٍ إرسال الطلب...' : 'تأكيد طلب الإيداع'}
-                </span>
+                {submitting ? 'جارٍ إرسال الطلب...' : 'تأكيد طلب الإيداع'}
               </button>
             </form>
           </div>
@@ -455,7 +485,7 @@ export function DepositView({
               {[0, 1, 2].map((idx) => (
                 <div
                   key={idx}
-                  className="h-36 rounded-2xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#f7f2e6]/70 dark:bg-[#151310] animate-pulse"
+                  className="h-36 rounded-2xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#f7f2e6]/70 dark:bg-[#151310]"
                 />
               ))}
             </div>

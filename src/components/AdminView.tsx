@@ -4,10 +4,8 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
-  Loader2,
   LogOut,
   Moon,
-  RefreshCw,
   Search,
   ShieldCheck,
   Sun,
@@ -23,8 +21,8 @@ import {
 } from '../api';
 import {AdminMerchantTab} from './AdminMerchantTab';
 import {AdminOrdersTab} from './AdminOrdersTab';
+import {AdminSyncTab} from './AdminSyncTab';
 import {AdminUsersTab} from './AdminUsersTab';
-import {ApiLoadingBadge} from './ApiLoadingBadge';
 import {formatSypAmount} from '../format';
 import type {
   AdminDepositItem,
@@ -40,7 +38,7 @@ interface AdminViewProps {
   onExitAdmin: () => void;
 }
 
-type AdminSectionTab = 'deposits' | 'orders' | 'users' | 'merchant';
+type AdminSectionTab = 'deposits' | 'orders' | 'users' | 'merchant' | 'sync';
 type StatusFilter = 'all' | 'pending' | 'approved' | 'rejected';
 
 function getStatusInfo(status: DepositStatus) {
@@ -368,18 +366,12 @@ export function AdminView({
         </div>
       </header>
 
-      <ApiLoadingBadge />
-
       <main className="mx-auto w-full max-w-[1280px] flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12">
         {statusLoading ? (
           <div className="flex-1 flex items-center justify-center">
-            <div className="inline-flex items-center gap-2.5 px-4 py-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] text-sm text-[#655942] dark:text-[#a89f8d]">
-              <Loader2
-                className="w-4 h-4 animate-spin text-[#9a6f1a] dark:text-[#d4af37]"
-                aria-hidden="true"
-              />
-              <span>جارٍ تحميل لوحة التحكم...</span>
-            </div>
+            <p className="text-sm text-[#655942] dark:text-[#a89f8d]">
+              جارٍ تحميل لوحة التحكم...
+            </p>
           </div>
         ) : !authorized ? (
           <div className="w-full max-w-md mx-auto flex-1 flex flex-col justify-center">
@@ -569,6 +561,19 @@ export function AdminView({
               >
                 حسابي التجاري
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSectionTab === 'sync'}
+                onClick={() => setActiveSectionTab('sync')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'sync'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                المزامنة
+              </button>
             </div>
 
             {activeSectionTab === 'users' ? (
@@ -585,6 +590,12 @@ export function AdminView({
               />
             ) : activeSectionTab === 'merchant' ? (
               <AdminMerchantTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : activeSectionTab === 'sync' ? (
+              <AdminSyncTab
                 authToken={authToken}
                 adminToken={adminToken}
                 onSessionExpired={handleAdminSessionExpired}
@@ -684,20 +695,6 @@ export function AdminView({
                     className="w-full h-10 pr-9 pl-3 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] text-xs text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                   />
                 </div>
-
-                <button
-                  type="button"
-                  disabled={listLoading}
-                  onClick={() => void loadDeposits()}
-                  aria-label="تحديث القائمة"
-                  className="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 ${listLoading ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span>تحديث</span>
-                </button>
               </div>
             </div>
 
@@ -716,7 +713,7 @@ export function AdminView({
                 {[0, 1, 2].map((i) => (
                   <div
                     key={i}
-                    className="h-14 rounded-lg bg-[#f7f2e6]/70 dark:bg-[#151310] animate-pulse"
+                    className="h-14 rounded-lg bg-[#f7f2e6]/70 dark:bg-[#151310]"
                   />
                 ))}
               </div>

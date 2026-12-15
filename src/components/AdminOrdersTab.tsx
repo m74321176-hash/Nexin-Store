@@ -8,7 +8,6 @@ import {
   Clock,
   Copy,
   KeyRound,
-  RefreshCw,
   Search,
   ShoppingBag,
   User as UserIcon,
@@ -557,19 +556,6 @@ export function AdminOrdersTab({
             </button>
           )}
 
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadOrders(activeQuery)}
-            aria-label="تحديث قائمة الطلبات"
-            className="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            <span>تحديث</span>
-          </button>
         </form>
       </div>
 
@@ -588,7 +574,7 @@ export function AdminOrdersTab({
           {[0, 1, 2, 3].map((i) => (
             <div
               key={i}
-              className="h-14 rounded-lg bg-[#f7f2e6]/70 dark:bg-[#151310] animate-pulse"
+              className="h-14 rounded-lg bg-[#f7f2e6]/70 dark:bg-[#151310]"
             />
           ))}
         </div>

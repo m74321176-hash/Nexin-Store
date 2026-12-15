@@ -6,7 +6,6 @@ import {
   Clock,
   Copy,
   KeyRound,
-  RefreshCw,
   XCircle,
 } from 'lucide-react';
 import {syncProcessingOrders} from '../api';
@@ -70,7 +69,6 @@ export function OrdersView({
   notice,
   onDismissNotice,
 }: OrdersViewProps) {
-  const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [copiedOrderId, setCopiedOrderId] = useState<number | null>(null);
   const hasAutoSyncedRef = useRef(false);
@@ -78,7 +76,6 @@ export function OrdersView({
   const hasProcessingOrders = orders.some((o) => o.status === 'processing');
 
   const runSyncProcessing = useCallback(async () => {
-    setSyncing(true);
     setSyncError(null);
     try {
       const res = await syncProcessingOrders(authToken);
@@ -87,8 +84,6 @@ export function OrdersView({
       setSyncError(
         err instanceof Error ? err.message : 'تعذر التحقق من حالة الطلبات',
       );
-    } finally {
-      setSyncing(false);
     }
   }, [authToken, onOrdersSynced]);
 
@@ -128,21 +123,6 @@ export function OrdersView({
               {orders.length.toLocaleString('en-US')} طلب
             </span>
           </div>
-
-          {hasProcessingOrders && (
-            <button
-              type="button"
-              onClick={() => void runSyncProcessing()}
-              disabled={syncing}
-              className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{syncing ? 'جارٍ التحقق...' : 'تحقق من الحالة'}</span>
-            </button>
-          )}
         </div>
 
         {notice && (

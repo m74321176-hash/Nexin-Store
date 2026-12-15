@@ -4,12 +4,8 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
-  Loader2,
-  Minus,
   Package,
   PauseCircle,
-  Plus,
-  RefreshCw,
   Send,
   XCircle,
 } from 'lucide-react';
@@ -163,9 +159,7 @@ function ProductSquareImage({
         <div
           aria-hidden="true"
           className="absolute inset-0 overflow-hidden bg-[#f4eedf] dark:bg-[#171410]"
-        >
-          <div className="nexin-shimmer-sweep absolute inset-0 bg-gradient-to-r from-transparent via-[#fffaf0]/75 dark:via-[#d4af37]/15 to-transparent" />
-        </div>
+        />
       )}
       <img
         src={activeSrc}
@@ -222,7 +216,6 @@ export function SectionProductsView({
   const [loading, setLoading] = useState<boolean>(
     () => readCachedSectionProducts(section.id).length === 0,
   );
-  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedPackageId, setSelectedPackageId] = useState<number | null>(
@@ -238,47 +231,41 @@ export function SectionProductsView({
 
   const sectionTitle = section.title || section.name;
 
-  const loadProducts = useCallback(
-    async (isManualRefresh = false) => {
-      const hasCached = readCachedSectionProducts(section.id).length > 0;
-      if (isManualRefresh || hasCached) {
-        setRefreshing(true);
-      } else {
-        setLoading(true);
-      }
-      setError(null);
+  const loadProducts = useCallback(async () => {
+    const hasCached = readCachedSectionProducts(section.id).length > 0;
+    if (!hasCached) {
+      setLoading(true);
+    }
+    setError(null);
 
-      try {
-        const res = await fetchSectionProducts(authToken, section.id);
-        setProducts(res.groupedProducts);
-        writeCachedSectionProducts(section.id, res.groupedProducts);
+    try {
+      const res = await fetchSectionProducts(authToken, section.id);
+      setProducts(res.groupedProducts);
+      writeCachedSectionProducts(section.id, res.groupedProducts);
 
-        const urls = res.groupedProducts
-          .map((g) => g.imageUrl)
-          .filter((url) => url.length > 0);
-        if (urls.length > 0) {
-          const initialMap: Record<string, string> = {};
-          for (const url of urls) {
-            initialMap[url] = getCachedSectionIconUrl(url);
-          }
-          setCachedImages((prev) => ({...prev, ...initialMap}));
-          void preloadSectionIcons(urls, (updates) => {
-            setCachedImages((prev) => ({...prev, ...updates}));
-          });
+      const urls = res.groupedProducts
+        .map((g) => g.imageUrl)
+        .filter((url) => url.length > 0);
+      if (urls.length > 0) {
+        const initialMap: Record<string, string> = {};
+        for (const url of urls) {
+          initialMap[url] = getCachedSectionIconUrl(url);
         }
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'تعذر جلب منتجات هذا القسم حالياً',
-        );
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
+        setCachedImages((prev) => ({...prev, ...initialMap}));
+        void preloadSectionIcons(urls, (updates) => {
+          setCachedImages((prev) => ({...prev, ...updates}));
+        });
       }
-    },
-    [authToken, section.id],
-  );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'تعذر جلب منتجات هذا القسم حالياً',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [authToken, section.id]);
 
   useEffect(() => {
     setSelectedGroupId(null);
@@ -303,7 +290,7 @@ export function SectionProductsView({
       }
     }
 
-    void loadProducts(false);
+    void loadProducts();
   }, [loadProducts, section.id]);
 
   const selectedProduct =
@@ -534,11 +521,7 @@ export function SectionProductsView({
           }
           className="w-full h-12 px-5 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] whitespace-nowrap"
         >
-          {submittingOrder ? (
-            <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
-          ) : (
-            <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
-          )}
+          <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
           <span>{submittingOrder ? 'جارٍ إرسال الطلب...' : 'إرسال الطلب'}</span>
         </button>
       </div>
@@ -702,60 +685,35 @@ export function SectionProductsView({
                         </span>
                       </div>
 
-                      <div className="flex items-center gap-2.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const next = Math.max(minQty, effectiveQty - 1);
-                            setQtyText(String(next));
-                          }}
-                          disabled={effectiveQty <= minQty}
-                          aria-label="إنقاص الكمية"
-                          className="w-12 h-12 rounded-xl border border-[#dfd1af] dark:border-[#d4af37]/30 bg-[#fcfbf8] dark:bg-[#0f0e0c] inline-flex items-center justify-center text-[#161410] dark:text-[#f6f2e9] disabled:opacity-40 cursor-pointer shrink-0 hover:border-[#9a6f1a] dark:hover:border-[#d4af37] transition-colors"
-                        >
-                          <Minus className="w-4 h-4" aria-hidden="true" />
-                        </button>
-                        <input
-                          id={`order-qty-${selectedPackage.id}`}
-                          type="text"
-                          inputMode="numeric"
-                          dir="ltr"
-                          value={qtyText}
-                          onChange={(e) => {
-                            const digitsOnly = e.target.value.replace(
-                              /[^\d]/g,
-                              '',
-                            );
-                            setQtyText(digitsOnly);
-                            setOrderError(null);
-                          }}
-                          onBlur={() => {
-                            const num = Number(qtyText.trim());
-                            if (!qtyText.trim() || !Number.isFinite(num)) {
-                              setQtyText(String(minQty));
-                              return;
-                            }
-                            const clamped = Math.min(
-                              maxQty,
-                              Math.max(minQty, Math.trunc(num)),
-                            );
-                            setQtyText(String(clamped));
-                          }}
-                          className="flex-1 h-12 px-4 text-center rounded-xl border border-[#dfd1af] dark:border-[#d4af37]/30 bg-[#fcfbf8] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-base font-bold text-[#161410] dark:text-[#f6f2e9] tabular-nums focus:outline-none focus:border-[#9a6f1a] dark:focus:border-[#d4af37] transition-colors"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const next = Math.min(maxQty, effectiveQty + 1);
-                            setQtyText(String(next));
-                          }}
-                          disabled={effectiveQty >= maxQty}
-                          aria-label="زيادة الكمية"
-                          className="w-12 h-12 rounded-xl border border-[#dfd1af] dark:border-[#d4af37]/30 bg-[#fcfbf8] dark:bg-[#0f0e0c] inline-flex items-center justify-center text-[#161410] dark:text-[#f6f2e9] disabled:opacity-40 cursor-pointer shrink-0 hover:border-[#9a6f1a] dark:hover:border-[#d4af37] transition-colors"
-                        >
-                          <Plus className="w-4 h-4" aria-hidden="true" />
-                        </button>
-                      </div>
+                      <input
+                        id={`order-qty-${selectedPackage.id}`}
+                        type="text"
+                        inputMode="numeric"
+                        dir="ltr"
+                        value={qtyText}
+                        onChange={(e) => {
+                          const digitsOnly = e.target.value.replace(
+                            /[^\d]/g,
+                            '',
+                          );
+                          setQtyText(digitsOnly);
+                          setOrderError(null);
+                        }}
+                        onBlur={() => {
+                          const num = Number(qtyText.trim());
+                          if (!qtyText.trim() || !Number.isFinite(num)) {
+                            setQtyText(String(minQty));
+                            return;
+                          }
+                          const clamped = Math.min(
+                            maxQty,
+                            Math.max(minQty, Math.trunc(num)),
+                          );
+                          setQtyText(String(clamped));
+                        }}
+                        placeholder={`${minQty.toLocaleString('en-US')} – ${maxQty.toLocaleString('en-US')}`}
+                        className="w-full h-12 px-4 rounded-xl border border-[#dfd1af] dark:border-[#d4af37]/30 bg-[#fcfbf8] dark:bg-[#0f0e0c] font-[family-name:var(--font-display)] text-base font-bold text-[#161410] dark:text-[#f6f2e9] tabular-nums placeholder:text-xs placeholder:font-normal placeholder:text-[#9b8f77] focus:outline-none focus:border-[#9a6f1a] dark:focus:border-[#d4af37] transition-colors"
+                      />
 
                       {!isQtyValid && (
                         <p className="text-xs font-medium text-red-700 dark:text-red-400">
@@ -976,19 +934,6 @@ export function SectionProductsView({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void loadProducts(true)}
-              disabled={loading || refreshing}
-              aria-label="تحديث المنتجات"
-              title="تحديث"
-              className="inline-flex items-center justify-center w-[38px] h-[38px] rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${loading || refreshing ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-            </button>
-            <button
-              type="button"
               onClick={onBack}
               className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] transition-colors cursor-pointer whitespace-nowrap"
             >
@@ -1005,12 +950,10 @@ export function SectionProductsView({
                 key={skeleton}
                 className="flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15"
               >
-                <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#efe7d4]/70 dark:bg-[#1b1813]">
-                  <div className="nexin-shimmer-sweep absolute inset-0 bg-gradient-to-r from-transparent via-[#fffaf0]/75 dark:via-[#d4af37]/15 to-transparent" />
-                </div>
+                <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
                 <div className="pt-2.5 sm:pt-3 flex flex-col gap-1.5">
-                  <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/75 dark:bg-[#1b1813] animate-pulse" />
-                  <div className="h-3 w-1/2 rounded bg-[#efe7d4]/55 dark:bg-[#1b1813]/70 animate-pulse" />
+                  <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/75 dark:bg-[#1b1813]" />
+                  <div className="h-3 w-1/2 rounded bg-[#efe7d4]/55 dark:bg-[#1b1813]/70" />
                 </div>
               </div>
             ))}
@@ -1029,7 +972,7 @@ export function SectionProductsView({
             </div>
             <button
               type="button"
-              onClick={() => void loadProducts(true)}
+              onClick={() => void loadProducts()}
               className="min-h-[40px] px-4 py-2 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 transition-all cursor-pointer whitespace-nowrap"
             >
               إعادة المحاولة

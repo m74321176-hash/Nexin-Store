@@ -30,7 +30,6 @@ import {
   markNotificationRead,
 } from './api';
 import {AdminView} from './components/AdminView';
-import {ApiLoadingBadge} from './components/ApiLoadingBadge';
 import {AuthView} from './components/AuthView';
 import {DepositHistoryView} from './components/DepositHistoryView';
 import {DepositView} from './components/DepositView';
@@ -175,9 +174,7 @@ function SectionIconImage({
         <div
           aria-hidden="true"
           className="absolute inset-0 overflow-hidden bg-[#f4eedf] dark:bg-[#171410]"
-        >
-          <div className="nexin-shimmer-sweep absolute inset-0 bg-gradient-to-r from-transparent via-[#fffaf0]/75 dark:via-[#d4af37]/15 to-transparent" />
-        </div>
+        />
       )}
       <img
         src={activeSrc}
@@ -609,8 +606,6 @@ export default function App() {
         </div>
       </header>
 
-      <ApiLoadingBadge />
-
       <main className="relative flex-1 flex flex-col w-full overflow-hidden">
         <div
           aria-hidden="true"
@@ -681,12 +676,10 @@ export default function App() {
                     <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
                       {[0, 1, 2, 3, 4, 5].map((skeleton) => (
                         <div key={skeleton} className="flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15">
-                          <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#efe7d4]/70 dark:bg-[#1b1813]">
-                            <div className="nexin-shimmer-sweep absolute inset-0 bg-gradient-to-r from-transparent via-[#fffaf0]/75 dark:via-[#d4af37]/15 to-transparent" />
-                          </div>
+                          <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
                           <div className="pt-2.5 sm:pt-3 flex flex-col gap-1.5">
-                            <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/75 dark:bg-[#1b1813] animate-pulse" />
-                            <div className="h-3 w-1/2 rounded bg-[#efe7d4]/55 dark:bg-[#1b1813]/70 animate-pulse" />
+                            <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/75 dark:bg-[#1b1813]" />
+                            <div className="h-3 w-1/2 rounded bg-[#efe7d4]/55 dark:bg-[#1b1813]/70" />
                           </div>
                         </div>
                       ))}
