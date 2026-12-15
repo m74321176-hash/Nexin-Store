@@ -30,9 +30,11 @@ class EmailServiceNotConfiguredError extends Error {
 }
 
 class EmailDeliveryError extends Error {
-  constructor(message: string) {
+  statusCode: number;
+  constructor(message: string, statusCode = 502) {
     super(message);
     this.name = 'EmailDeliveryError';
+    this.statusCode = statusCode;
   }
 }
 
@@ -41,6 +43,15 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const SIX_DIGIT_CODE_REGEX = /^\d{6}$/;
 const MAX_CODE_ATTEMPTS = 5;
 const SESSION_DAYS = 7;
+const PRIMARY_FROM_ADDRESS = 'Nexin-Store <no-reply@nexin-store.top>';
+const TESTING_FALLBACK_FROM_ADDRESS = 'Nexin-Store <onboarding@resend.dev>';
+
+function getResendApiKey(): string {
+  const raw = process.env.RESEND_API_KEY?.trim() ?? '';
+  if (!raw) return '';
+  const unquoted = raw.replace(/^["']+|["']+$/g, '').trim();
+  return unquoted.replace(/^Bearer\s+/i, '').trim();
+}
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -119,39 +130,252 @@ function buildCodeEmailHtml(params: {
   `;
 }
 
+interface ResendApiResult {
+  ok: boolean;
+  status: number;
+  id?: string;
+  errorName?: string;
+  errorMessage?: string;
+  rawDetails?: string;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseRetryDelayMs(retryAfterHeader: string | null, attempt: number): number {
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(Math.max(seconds * 1000, 300), 3000);
+    }
+  }
+  return 600 * attempt;
+}
+
+async function postEmailToResend(params: {
+  apiKey: string;
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+  idempotencyKey: string;
+}): Promise<ResendApiResult> {
+  const maxAttempts = 3;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.apiKey}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': params.idempotencyKey,
+        },
+        body: JSON.stringify({
+          from: params.from,
+          to: [params.to],
+          subject: params.subject,
+          text: params.text,
+          html: params.html,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      const rawDetails = await response.text().catch(() => '');
+      let parsed: {id?: unknown; name?: unknown; message?: unknown} | null = null;
+      if (rawDetails) {
+        try {
+          parsed = JSON.parse(rawDetails) as {
+            id?: unknown;
+            name?: unknown;
+            message?: unknown;
+          };
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (response.ok) {
+        return {
+          ok: true,
+          status: response.status,
+          id: typeof parsed?.id === 'string' ? parsed.id : undefined,
+        };
+      }
+
+      const errorName = typeof parsed?.name === 'string' ? parsed.name : '';
+      const errorMessage =
+        typeof parsed?.message === 'string' ? parsed.message : '';
+      const isQuotaExceeded = /quota|daily|monthly/i.test(errorMessage);
+      const isTransient =
+        (response.status === 429 && !isQuotaExceeded) ||
+        response.status >= 500;
+
+      if (isTransient && attempt < maxAttempts) {
+        const delayMs = parseRetryDelayMs(
+          response.headers.get('retry-after'),
+          attempt,
+        );
+        await sleep(delayMs);
+        continue;
+      }
+
+      return {
+        ok: false,
+        status: response.status,
+        errorName,
+        errorMessage,
+        rawDetails,
+      };
+    } catch (err) {
+      if (attempt < maxAttempts) {
+        await sleep(600 * attempt);
+        continue;
+      }
+      console.error('Resend network error:', err);
+      return {
+        ok: false,
+        status: 504,
+        errorName: 'network_error',
+        errorMessage: err instanceof Error ? err.message : 'Network error',
+      };
+    }
+  }
+
+  return {ok: false, status: 502};
+}
+
+function mapResendErrorToArabic(result: ResendApiResult): EmailDeliveryError {
+  const msg = (result.errorMessage ?? '').toLowerCase();
+  const name = (result.errorName ?? '').toLowerCase();
+
+  if (
+    result.status === 401 ||
+    name === 'invalid_api_key' ||
+    name === 'missing_api_key' ||
+    msg.includes('api key')
+  ) {
+    return new EmailDeliveryError(
+      'مفتاح Resend API غير صالح. يرجى التحقق من RESEND_API_KEY في متغيرات البيئة.',
+      502,
+    );
+  }
+
+  if (result.status === 403 && (msg.includes('not verified') || msg.includes('verify your domain'))) {
+    return new EmailDeliveryError(
+      'نطاق الإرسال nexin-store.top غير موثّق بعد في حساب Resend. يرجى توثيق النطاق من لوحة Resend ليتم الإرسال لجميع المستخدمين.',
+      502,
+    );
+  }
+
+  if (result.status === 403 && (msg.includes('testing emails') || msg.includes('own email'))) {
+    return new EmailDeliveryError(
+      'نطاق الإرسال nexin-store.top غير موثّق بعد في حساب Resend، ولا يمكن الإرسال لعناوين أخرى حتى إتمام التوثيق.',
+      502,
+    );
+  }
+
+  if (result.status === 422 || name === 'validation_error') {
+    return new EmailDeliveryError(
+      'تعذر إرسال البريد لأن عنوان البريد الإلكتروني المدخل غير مقبول من خدمة Resend.',
+      400,
+    );
+  }
+
+  if (result.status === 429) {
+    if (msg.includes('quota') || msg.includes('daily') || msg.includes('monthly')) {
+      return new EmailDeliveryError(
+        'تم تجاوز حد الإرسال اليومي أو الشهري المسموح به في حساب Resend.',
+        503,
+      );
+    }
+    return new EmailDeliveryError(
+      'تم إرسال طلبات كثيرة خلال وقت قصير، يرجى الانتظار لحظات ثم المحاولة مجدداً.',
+      429,
+    );
+  }
+
+  if (result.status >= 500) {
+    return new EmailDeliveryError(
+      'تعذر الاتصال بخدمة البريد Resend حالياً، يرجى المحاولة بعد قليل.',
+      502,
+    );
+  }
+
+  return new EmailDeliveryError(
+    'تعذر إرسال رمز التحقق عبر Resend. تأكد من صلاحية المفتاح وإعدادات المرسل.',
+    502,
+  );
+}
+
 async function sendResendEmail(payload: {
   to: string;
   subject: string;
   text: string;
   html: string;
+  idempotencyKey?: string;
 }): Promise<void> {
-  const apiKey = process.env.RESEND_API_KEY?.trim();
+  const apiKey = getResendApiKey();
   if (!apiKey) {
     throw new EmailServiceNotConfiguredError();
   }
 
-  const fromAddress = 'Nexin-Store <no-reply@nexin-store.top>';
+  const baseKey = payload.idempotencyKey ?? crypto.randomUUID();
+  const primaryResult = await postEmailToResend({
+    apiKey,
+    from: PRIMARY_FROM_ADDRESS,
+    to: payload.to,
+    subject: payload.subject,
+    text: payload.text,
+    html: payload.html,
+    idempotencyKey: baseKey,
+  });
 
-  const response = await fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      from: fromAddress,
-      to: [payload.to],
+  if (primaryResult.ok) {
+    return;
+  }
+
+  console.error(
+    'Resend API primary send error:',
+    primaryResult.status,
+    primaryResult.errorName,
+    primaryResult.errorMessage || primaryResult.rawDetails,
+  );
+
+  const primaryMsg = (primaryResult.errorMessage ?? '').toLowerCase();
+  const isDomainUnverified =
+    primaryResult.status === 403 &&
+    (primaryMsg.includes('not verified') ||
+      primaryMsg.includes('verify your domain') ||
+      (primaryMsg.includes('domain') && !primaryMsg.includes('testing emails')));
+
+  if (isDomainUnverified) {
+    const fallbackResult = await postEmailToResend({
+      apiKey,
+      from: TESTING_FALLBACK_FROM_ADDRESS,
+      to: payload.to,
       subject: payload.subject,
       text: payload.text,
       html: payload.html,
-    }),
-  });
+      idempotencyKey: `${baseKey}-fallback`,
+    });
 
-  if (!response.ok) {
-    const details = await response.text().catch(() => '');
-    console.error('Resend API error:', response.status, details);
-    throw new EmailDeliveryError('تعذر إرسال البريد الإلكتروني عبر Resend');
+    if (fallbackResult.ok) {
+      return;
+    }
+
+    console.error(
+      'Resend API fallback send error:',
+      fallbackResult.status,
+      fallbackResult.errorName,
+      fallbackResult.errorMessage || fallbackResult.rawDetails,
+    );
+    throw mapResendErrorToArabic(fallbackResult);
   }
+
+  throw mapResendErrorToArabic(primaryResult);
 }
 
 async function requireAuth(
@@ -204,7 +428,7 @@ async function startServer() {
     res.json({
       ok: true,
       dbConfigured: Boolean(process.env.DATABASE_URL?.trim()),
-      emailConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
+      emailConfigured: Boolean(getResendApiKey()),
     });
   });
 
@@ -239,7 +463,7 @@ async function startServer() {
         return;
       }
 
-      if (!process.env.RESEND_API_KEY?.trim()) {
+      if (!getResendApiKey()) {
         throw new EmailServiceNotConfiguredError();
       }
 
@@ -295,6 +519,7 @@ async function startServer() {
             code,
             expiryText: 'هذا الرمز صالح لمدة 10 دقائق فقط.',
           }),
+          idempotencyKey: `register-${pendingId}`,
         });
       } catch (mailErr) {
         await db
@@ -548,7 +773,7 @@ async function startServer() {
         return;
       }
 
-      if (!process.env.RESEND_API_KEY?.trim()) {
+      if (!getResendApiKey()) {
         throw new EmailServiceNotConfiguredError();
       }
 
@@ -587,6 +812,7 @@ async function startServer() {
               code: resetCode,
               expiryText: 'هذا الرمز صالح لمدة 10 دقائق فقط.',
             }),
+            idempotencyKey: `reset-${tokenId}`,
           });
         } catch (mailErr) {
           await db
@@ -857,8 +1083,8 @@ async function startServer() {
       return;
     }
     if (err instanceof EmailDeliveryError) {
-      res.status(502).json({
-        error: 'تعذر إرسال رمز التحقق عبر Resend. تأكد من صلاحية المفتاح وعنوان المرسل.',
+      res.status(err.statusCode).json({
+        error: err.message,
       });
       return;
     }

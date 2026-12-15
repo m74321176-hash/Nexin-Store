@@ -238,7 +238,7 @@ export default function App() {
       }`}
     >
       <header className="sticky top-0 z-30 w-full bg-white/90 dark:bg-[#0f0e0c]/90 backdrop-blur-md border-b border-[#e8dfc8] dark:border-[#d4af37]/20 transition-colors duration-200">
-        <div className="mx-auto max-w-[1280px] px-4 sm:px-10 h-14 sm:h-[68px] flex items-center justify-between gap-4 sm:gap-8">
+        <div className="mx-auto max-w-[1280px] px-4 sm:px-10 h-[53px] sm:h-[64px] flex items-center justify-between gap-4 sm:gap-8">
           <a
             href="/"
             onClick={(e) => {
@@ -247,16 +247,16 @@ export default function App() {
             }}
             aria-label="الرئيسية"
             title="الرئيسية"
-            className="inline-flex items-center justify-center min-w-[44px] min-h-[44px] shrink-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-4 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
+            className="inline-flex items-center justify-center min-w-[42px] min-h-[42px] shrink-0 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-4 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
           >
             <span
               aria-hidden="true"
-              className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-xs ring-1 ring-[#9a6f1a]/25 dark:ring-[#f0d67a]/30"
+              className="inline-flex items-center justify-center w-[34px] h-[34px] rounded-[11px] bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-xs ring-1 ring-[#9a6f1a]/25 dark:ring-[#f0d67a]/30"
             >
               <svg
                 viewBox="0 0 24 24"
                 fill="none"
-                className="w-4 h-4"
+                className="w-[15px] h-[15px]"
                 stroke="currentColor"
                 strokeWidth="2.3"
                 strokeLinecap="round"
@@ -267,19 +267,19 @@ export default function App() {
             </span>
           </a>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             {user && (
               <div ref={balanceContainerRef} className="relative shrink-0">
-                <div className="inline-flex items-center h-[42px] sm:h-[44px] p-[2px] rounded-[10px] border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#151310] transition-colors duration-150">
+                <div className="inline-flex items-center h-[40px] p-1 rounded-full border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#f4eedf] dark:bg-[#171410] hover:border-[#cbb57e] dark:hover:border-[#d4af37]/50 transition-colors duration-200">
                   <div
                     dir="ltr"
                     aria-label={`${formattedBalance} SYP`}
-                    className="px-2.5 sm:px-3.5 inline-flex items-baseline gap-1.5 font-[family-name:var(--font-display)] whitespace-nowrap shrink-0"
+                    className="px-2.5 sm:px-3 inline-flex items-baseline gap-1 font-[family-name:var(--font-display)] whitespace-nowrap shrink-0"
                   >
-                    <span className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums">
+                    <span className="text-[13px] font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums">
                       {formattedBalance}
                     </span>
-                    <span className="text-[11px] font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]">
+                    <span className="text-[10.5px] font-semibold tracking-wider text-[#9a6f1a] dark:text-[#d4af37]">
                       SYP
                     </span>
                   </div>
@@ -291,9 +291,9 @@ export default function App() {
                     aria-haspopup="dialog"
                     aria-label="إضافة رصيد"
                     title="إضافة رصيد"
-                    className="inline-flex items-center justify-center w-[38px] h-[38px] sm:w-10 sm:h-10 rounded-[8px] bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] hover:brightness-105 active:scale-[0.97] transition-all duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-1"
+                    className="inline-flex items-center justify-center w-[30px] h-[30px] rounded-full bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] shadow-xs hover:brightness-105 active:scale-[0.97] transition-all duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-1"
                   >
-                    <Plus className="w-4 h-4" strokeWidth={2.4} aria-hidden="true" />
+                    <Plus className="w-[15px] h-[15px]" strokeWidth={2.4} aria-hidden="true" />
                   </button>
                 </div>
 
@@ -367,23 +367,23 @@ export default function App() {
               onClick={() => setTheme(isDark ? 'light' : 'dark')}
               aria-label={isDark ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن'}
               title={isDark ? 'الوضع الفاتح' : 'الوضع الداكن'}
-              className="relative inline-flex items-center w-[74px] h-[42px] p-1 rounded-full border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#f4eedf] dark:bg-[#171410] hover:border-[#cbb57e] dark:hover:border-[#d4af37]/50 transition-colors duration-200 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
+              className="relative inline-flex items-center w-[70px] h-[40px] p-1 rounded-full border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#f4eedf] dark:bg-[#171410] hover:border-[#cbb57e] dark:hover:border-[#d4af37]/50 transition-colors duration-200 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] focus-visible:ring-offset-2 focus-visible:ring-offset-white dark:focus-visible:ring-offset-[#0f0e0c]"
             >
               <span
                 aria-hidden="true"
-                className={`absolute top-1 left-1 w-8 h-8 rounded-full bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] shadow-xs transition-transform duration-200 ease-out ${
-                  isDark ? 'translate-x-8' : 'translate-x-0'
+                className={`absolute top-1 left-1 w-[30px] h-[30px] rounded-full bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] shadow-xs transition-transform duration-200 ease-out ${
+                  isDark ? 'translate-x-[30px]' : 'translate-x-0'
                 }`}
               />
               <span className="relative z-10 grid grid-cols-2 items-center justify-items-center w-full h-full">
                 <Sun
-                  className={`w-4 h-4 transition-colors duration-200 ${
+                  className={`w-[15px] h-[15px] transition-colors duration-200 ${
                     isDark ? 'text-[#7d735e]' : 'text-white'
                   }`}
                   aria-hidden="true"
                 />
                 <Moon
-                  className={`w-4 h-4 transition-colors duration-200 ${
+                  className={`w-[15px] h-[15px] transition-colors duration-200 ${
                     isDark ? 'text-[#0a0a09]' : 'text-[#8a7c60]'
                   }`}
                   aria-hidden="true"
