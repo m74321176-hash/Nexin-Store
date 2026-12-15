@@ -1,6 +1,7 @@
 import type {
   AccountSummaryResponse,
   NotificationItem,
+  SectionsResponse,
   TransactionItem,
   UserProfile,
 } from './types';
@@ -115,6 +116,14 @@ export function markNotificationRead(token: string, id: number) {
   return requestJson<{ok: boolean}>(
     `/api/notifications/${id}/read`,
     {method: 'PATCH'},
+    token,
+  );
+}
+
+export function fetchStoreSections(token: string) {
+  return requestJson<SectionsResponse>(
+    '/api/sections',
+    {method: 'GET'},
     token,
   );
 }

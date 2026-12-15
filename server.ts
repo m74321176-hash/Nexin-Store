@@ -53,6 +53,18 @@ function getResendApiKey(): string {
   return unquoted.replace(/^Bearer\s+/i, '').trim();
 }
 
+function getScConfig(): {baseUrl: string; apiKey: string} {
+  const rawUrl = process.env.SC_URL?.trim() || 'https://www.sc-store.top/api/v1';
+  const baseUrl = rawUrl.replace(/^["']+|["']+$/g, '').trim().replace(/\/+$/, '');
+  const rawKey = process.env.SC_API?.trim() ?? '';
+  const apiKey = rawKey
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+    .replace(/^Bearer\s+/i, '')
+    .trim();
+  return {baseUrl, apiKey};
+}
+
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -429,7 +441,99 @@ async function startServer() {
       ok: true,
       dbConfigured: Boolean(process.env.DATABASE_URL?.trim()),
       emailConfigured: Boolean(getResendApiKey()),
+      scConfigured: Boolean(getScConfig().apiKey),
     });
+  });
+
+  app.get('/api/sections', requireAuth, async (_req: AuthedRequest, res, next) => {
+    try {
+      const {baseUrl, apiKey} = getScConfig();
+      if (!apiKey) {
+        res.status(503).json({
+          error: 'خدمة الأقسام غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+        });
+        return;
+      }
+
+      const upstreamRes = await fetch(`${baseUrl}/sections`, {
+        method: 'GET',
+        headers: {
+          'X-Api-Key': apiKey,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      if (!upstreamRes.ok) {
+        const bodyText = await upstreamRes.text().catch(() => '');
+        console.error('SC sections API error:', upstreamRes.status, bodyText);
+        if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+          res.status(502).json({
+            error: 'تعذر التحقق من مفتاح SC_API لدى مزود الأقسام.',
+          });
+          return;
+        }
+        res.status(502).json({
+          error: 'تعذر جلب الأقسام المتاحة حالياً، يرجى المحاولة لاحقاً.',
+        });
+        return;
+      }
+
+      const payload = (await upstreamRes.json()) as {
+        error?: boolean;
+        catalogRevision?: number;
+        updatedAt?: string;
+        sections?: Array<Record<string, unknown>>;
+      };
+
+      if (payload?.error || !Array.isArray(payload?.sections)) {
+        res.status(502).json({
+          error: 'استجابة غير متوقعة من خدمة الأقسام.',
+        });
+        return;
+      }
+
+      const activeSections = payload.sections
+        .filter((item) => {
+          if (!item || typeof item !== 'object') return false;
+          const status =
+            typeof item.status === 'string'
+              ? item.status.trim().toLowerCase()
+              : '';
+          const isHidden =
+            item.hidden === true ||
+            item.isHidden === true ||
+            item.is_hidden === true ||
+            item.disabled === true ||
+            item.isDisabled === true ||
+            item.visible === false ||
+            item.isVisible === false;
+          return status === 'active' && !isHidden;
+        })
+        .map((item) => ({
+          id: String(item.id ?? ''),
+          name: String(item.name ?? item.title ?? ''),
+          title: String(item.title ?? item.name ?? ''),
+          order: Number(item.order ?? 0),
+          status: String(item.status ?? 'active'),
+          productsCount: Number(item.productsCount ?? 0),
+          availableProductsCount: Number(item.availableProductsCount ?? 0),
+          unavailableProductsCount: Number(item.unavailableProductsCount ?? 0),
+          groupsCount: Number(item.groupsCount ?? 0),
+        }))
+        .sort((a, b) => a.order - b.order);
+
+      res.json({
+        error: false,
+        count: activeSections.length,
+        catalogRevision: payload.catalogRevision,
+        updatedAt: payload.updatedAt,
+        sections: activeSections,
+      });
+    } catch (err) {
+      console.error('Failed to fetch SC sections:', err);
+      next(err);
+    }
   });
 
   app.post('/api/auth/register/request-code', async (req, res, next) => {

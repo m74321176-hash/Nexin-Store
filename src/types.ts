@@ -40,3 +40,23 @@ export interface AccountSummaryResponse {
   orders: OrderItem[];
   notifications: NotificationItem[];
 }
+
+export interface StoreSection {
+  id: string;
+  name: string;
+  title: string;
+  order: number;
+  status: string;
+  productsCount: number;
+  availableProductsCount: number;
+  unavailableProductsCount: number;
+  groupsCount: number;
+}
+
+export interface SectionsResponse {
+  error: boolean;
+  count: number;
+  catalogRevision?: number;
+  updatedAt?: string;
+  sections: StoreSection[];
+}

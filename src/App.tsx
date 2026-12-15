@@ -9,9 +9,11 @@ import {
   ArrowDownToLine,
   Bell,
   Home,
+  Layers,
   LogOut,
   Moon,
   Plus,
+  RefreshCw,
   ShoppingBag,
   Sun,
   User,
@@ -20,6 +22,7 @@ import {
 import {
   depositSyp,
   fetchAccountSummary,
+  fetchStoreSections,
   logoutAccount,
   markNotificationRead,
 } from './api';
@@ -29,10 +32,47 @@ import type {
   BottomTab,
   NotificationItem,
   OrderItem,
+  StoreSection,
   Theme,
   TransactionItem,
   UserProfile,
 } from './types';
+
+const SECTION_IMAGES = {
+  games: '/src/assets/images/section_game_charge_1797352069013.jpg',
+  apps: '/src/assets/images/section_app_charge_1797352070290.jpg',
+  cards: '/src/assets/images/section_gift_cards_1797352071595.jpg',
+  subscriptions: '/src/assets/images/section_subscriptions_1797352070444.jpg',
+  telecom: '/src/assets/images/section_telecom_balance_1797352070177.jpg',
+} as const;
+
+const SECTION_IMAGE_POOL = [
+  SECTION_IMAGES.games,
+  SECTION_IMAGES.apps,
+  SECTION_IMAGES.cards,
+  SECTION_IMAGES.subscriptions,
+  SECTION_IMAGES.telecom,
+];
+
+function getSectionImage(section: StoreSection, index: number): string {
+  const haystack = `${section.id} ${section.name} ${section.title}`.toLowerCase();
+  if (/(game|gaming|play|pubg|freefire|ألعاب|العاب|لعبة|ببجي)/.test(haystack)) {
+    return SECTION_IMAGES.games;
+  }
+  if (/(app|application|program|تطبيق|برامج)/.test(haystack)) {
+    return SECTION_IMAGES.apps;
+  }
+  if (/(card|gift|voucher|بطاق|كروت|كرت|هدايا)/.test(haystack)) {
+    return SECTION_IMAGES.cards;
+  }
+  if (/(sub|stream|media|account|اشتراك|حساب|بث|موسيقى)/.test(haystack)) {
+    return SECTION_IMAGES.subscriptions;
+  }
+  if (/(balance|telecom|sim|mobile|net|social|رصيد|اتصال|تواصل|انترنت|إنترنت)/.test(haystack)) {
+    return SECTION_IMAGES.telecom;
+  }
+  return SECTION_IMAGE_POOL[index % SECTION_IMAGE_POOL.length];
+}
 
 const BOTTOM_NAV_ITEMS: Array<{
   id: BottomTab;
@@ -62,6 +102,10 @@ export default function App() {
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
   const [orders, setOrders] = useState<OrderItem[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [sections, setSections] = useState<StoreSection[]>([]);
+  const [sectionsLoading, setSectionsLoading] = useState(false);
+  const [sectionsError, setSectionsError] = useState<string | null>(null);
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
 
   const [activeTab, setActiveTab] = useState<BottomTab>('home');
   const [authMode, setAuthMode] = useState<AuthMode>('login');
@@ -91,6 +135,21 @@ export default function App() {
       setNotifications(summary.notifications);
     } catch {
       // Keep active session state if summary fetch temporarily fails
+    }
+  }, []);
+
+  const loadSections = useCallback(async (token: string) => {
+    setSectionsLoading(true);
+    setSectionsError(null);
+    try {
+      const data = await fetchStoreSections(token);
+      setSections(data.sections);
+    } catch (err) {
+      setSectionsError(
+        err instanceof Error ? err.message : 'تعذر جلب الأقسام المتاحة',
+      );
+    } finally {
+      setSectionsLoading(false);
     }
   }, []);
 
@@ -133,8 +192,8 @@ export default function App() {
     setUser(loggedInUser);
     setAuthNotice(null);
     setWalletError(null);
-    await loadAccountData(token);
     setActiveTab('home');
+    await Promise.all([loadAccountData(token), loadSections(token)]);
   }
 
   async function handleLogout() {
@@ -146,6 +205,9 @@ export default function App() {
     setTransactions([]);
     setOrders([]);
     setNotifications([]);
+    setSections([]);
+    setSectionsError(null);
+    setFailedImages({});
     setAddOpen(false);
     setAuthMode('login');
     setAuthNotice(null);
@@ -402,20 +464,148 @@ export default function App() {
 
         {activeTab === 'home' &&
           (user ? (
-            <div className="relative flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-10 py-10 flex flex-col items-center justify-center text-center gap-6">
+            <section
+              dir="rtl"
+              aria-label="الأقسام المتاحة"
+              className="relative flex-1 w-full flex flex-col"
+            >
               <div
                 aria-hidden="true"
-                className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]"
-              />
-              <h1 className="font-[family-name:var(--font-display)] text-[clamp(2.5rem,5.2vw,4.5rem)] font-semibold tracking-tight text-[#161410] dark:text-[#f6f2e9] leading-[1.08] text-balance">
-                Nexin
-                <span className="text-[#9a6f1a] dark:text-[#d4af37]">-Store</span>
-              </h1>
-              <div
-                aria-hidden="true"
-                className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]"
-              />
-            </div>
+                className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center text-center gap-6 opacity-[0.08] dark:opacity-[0.1]"
+              >
+                <div className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]" />
+                <span className="font-[family-name:var(--font-display)] text-[clamp(2.5rem,5.2vw,4.5rem)] font-semibold tracking-tight text-[#161410] dark:text-[#f6f2e9] leading-[1.08]">
+                  Nexin
+                  <span className="text-[#9a6f1a] dark:text-[#d4af37]">-Store</span>
+                </span>
+                <div className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]" />
+              </div>
+
+              <div className="relative z-10 w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12">
+                <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 flex items-center justify-between gap-4">
+                  <div className="flex items-baseline gap-3 min-w-0">
+                    <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
+                      الأقسام المتاحة
+                    </h1>
+                    {!sectionsLoading && !sectionsError && (
+                      <span className="text-xs font-medium text-[#655942] dark:text-[#a89f8d] tabular-nums whitespace-nowrap">
+                        {sections.length.toLocaleString('en-US')} قسم
+                      </span>
+                    )}
+                  </div>
+
+                  {authToken && (
+                    <button
+                      type="button"
+                      disabled={sectionsLoading}
+                      onClick={() => loadSections(authToken)}
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white/80 dark:bg-[#151310]/80 text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${sectionsLoading ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>تحديث</span>
+                    </button>
+                  )}
+                </div>
+
+                {sectionsLoading ? (
+                  <div className="pt-7 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-7">
+                    {[0, 1, 2].map((skeleton) => (
+                      <div key={skeleton} className="flex flex-col gap-3 animate-pulse">
+                        <div className="aspect-video w-full rounded-xl bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
+                        <div className="h-4 w-1/2 rounded bg-[#efe7d4]/70 dark:bg-[#1b1813]" />
+                        <div className="h-3 w-2/3 rounded bg-[#efe7d4]/50 dark:bg-[#1b1813]/70" />
+                      </div>
+                    ))}
+                  </div>
+                ) : sectionsError ? (
+                  <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-4">
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200 max-w-md"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>{sectionsError}</span>
+                    </div>
+                    {authToken && (
+                      <button
+                        type="button"
+                        onClick={() => loadSections(authToken)}
+                        className="min-h-[40px] px-4 py-2 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 transition-all cursor-pointer whitespace-nowrap"
+                      >
+                        إعادة المحاولة
+                      </button>
+                    )}
+                  </div>
+                ) : sections.length === 0 ? (
+                  <div className="flex-1 flex items-center justify-center py-12">
+                    <p className="text-sm text-[#655942] dark:text-[#a89f8d] text-center">
+                      لا توجد أقسام متاحة حالياً
+                    </p>
+                  </div>
+                ) : (
+                  <div className="pt-7 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-7 gap-y-9">
+                    {sections.map((section, index) => {
+                      const title = section.title || section.name;
+                      const imageUrl = getSectionImage(section, index);
+                      const imageFailed = Boolean(failedImages[section.id]);
+
+                      return (
+                        <article
+                          key={section.id || `${title}-${index}`}
+                          className="group flex flex-col pb-5 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15"
+                        >
+                          <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-[#f4eedf] dark:bg-[#151310]">
+                            {!imageFailed ? (
+                              <img
+                                src={imageUrl}
+                                alt={title}
+                                referrerPolicy="no-referrer"
+                                onError={() =>
+                                  setFailedImages((prev) => ({
+                                    ...prev,
+                                    [section.id]: true,
+                                  }))
+                                }
+                                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37]">
+                                <Layers className="w-7 h-7" aria-hidden="true" />
+                                <span className="text-xs font-medium">{title}</span>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="pt-3.5 flex flex-col gap-1.5 min-w-0">
+                            <h2 className="text-base font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
+                              {title}
+                            </h2>
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums">
+                              <span>
+                                متوفر:{' '}
+                                <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                                  {section.availableProductsCount.toLocaleString('en-US')}
+                                </strong>
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                غير متوفر:{' '}
+                                <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                                  {section.unavailableProductsCount.toLocaleString('en-US')}
+                                </strong>
+                              </span>
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
           ) : (
             <AuthView
               mode={authMode}
