@@ -1,0 +1,110 @@
+import type {
+  AccountSummaryResponse,
+  NotificationItem,
+  TransactionItem,
+  UserProfile,
+} from './types';
+
+async function requestJson<T>(
+  url: string,
+  options: RequestInit = {},
+  token?: string | null,
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const response = await fetch(url, {
+    ...options,
+    headers,
+  });
+
+  const data = (await response.json().catch(() => ({}))) as {
+    error?: string;
+  } & T;
+
+  if (!response.ok) {
+    throw new Error(data.error || 'تعذر إتمام الطلب، يرجى المحاولة لاحقاً');
+  }
+
+  return data;
+}
+
+export function registerAccount(payload: {
+  username: string;
+  email: string;
+  password: string;
+}) {
+  return requestJson<{token: string; user: UserProfile}>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function loginAccount(payload: {identifier: string; password: string}) {
+  return requestJson<{token: string; user: UserProfile}>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function logoutAccount(token: string) {
+  return requestJson<{ok: boolean}>(
+    '/api/auth/logout',
+    {method: 'POST'},
+    token,
+  );
+}
+
+export function requestPasswordReset(email: string) {
+  return requestJson<{message: string}>('/api/auth/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify({email}),
+  });
+}
+
+export function confirmPasswordReset(payload: {
+  email: string;
+  code: string;
+  newPassword: string;
+}) {
+  return requestJson<{message: string}>('/api/auth/reset-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchAccountSummary(token: string) {
+  return requestJson<AccountSummaryResponse>(
+    '/api/account/summary',
+    {method: 'GET'},
+    token,
+  );
+}
+
+export function depositSyp(token: string, amount: number) {
+  return requestJson<{
+    balanceSyp: number;
+    transaction: TransactionItem;
+    notification: NotificationItem;
+  }>(
+    '/api/wallet/deposit',
+    {
+      method: 'POST',
+      body: JSON.stringify({amount}),
+    },
+    token,
+  );
+}
+
+export function markNotificationRead(token: string, id: number) {
+  return requestJson<{ok: boolean}>(
+    `/api/notifications/${id}/read`,
+    {method: 'PATCH'},
+    token,
+  );
+}
