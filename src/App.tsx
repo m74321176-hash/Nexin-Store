@@ -30,6 +30,7 @@ import {
   markNotificationRead,
 } from './api';
 import {AdminView} from './components/AdminView';
+import {ApiLoadingBadge} from './components/ApiLoadingBadge';
 import {AuthView} from './components/AuthView';
 import {DepositHistoryView} from './components/DepositHistoryView';
 import {DepositView} from './components/DepositView';
@@ -607,6 +608,8 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      <ApiLoadingBadge />
 
       <main className="relative flex-1 flex flex-col w-full overflow-hidden">
         <div

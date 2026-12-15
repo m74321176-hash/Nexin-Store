@@ -27,6 +27,26 @@ export class ApiError extends Error {
   }
 }
 
+let activeRequestCount = 0;
+const loadingListeners = new Set<(pending: boolean) => void>();
+
+function notifyLoadingListeners(): void {
+  const isPending = activeRequestCount > 0;
+  for (const listener of loadingListeners) {
+    listener(isPending);
+  }
+}
+
+export function subscribeApiLoading(
+  listener: (pending: boolean) => void,
+): () => void {
+  loadingListeners.add(listener);
+  listener(activeRequestCount > 0);
+  return () => {
+    loadingListeners.delete(listener);
+  };
+}
+
 async function requestJson<T>(
   url: string,
   options: RequestInit = {},
@@ -41,24 +61,32 @@ async function requestJson<T>(
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const response = await fetch(url, {
-    ...options,
-    headers,
-    credentials: 'include',
-  });
+  activeRequestCount += 1;
+  notifyLoadingListeners();
 
-  const data = (await response.json().catch(() => ({}))) as {
-    error?: string;
-  } & T;
+  try {
+    const response = await fetch(url, {
+      ...options,
+      headers,
+      credentials: 'include',
+    });
 
-  if (!response.ok) {
-    throw new ApiError(
-      data.error || 'تعذر إتمام الطلب، يرجى المحاولة لاحقاً',
-      response.status,
-    );
+    const data = (await response.json().catch(() => ({}))) as {
+      error?: string;
+    } & T;
+
+    if (!response.ok) {
+      throw new ApiError(
+        data.error || 'تعذر إتمام الطلب، يرجى المحاولة لاحقاً',
+        response.status,
+      );
+    }
+
+    return data;
+  } finally {
+    activeRequestCount = Math.max(0, activeRequestCount - 1);
+    notifyLoadingListeners();
   }
-
-  return data;
 }
 
 export function requestRegisterCode(payload: {

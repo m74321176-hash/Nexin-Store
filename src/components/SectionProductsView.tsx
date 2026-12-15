@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  Loader2,
   Minus,
   Package,
   PauseCircle,
@@ -533,7 +534,11 @@ export function SectionProductsView({
           }
           className="w-full h-12 px-5 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] whitespace-nowrap"
         >
-          <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+          {submittingOrder ? (
+            <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+          ) : (
+            <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+          )}
           <span>{submittingOrder ? 'جارٍ إرسال الطلب...' : 'إرسال الطلب'}</span>
         </button>
       </div>

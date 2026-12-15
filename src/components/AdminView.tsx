@@ -4,6 +4,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Loader2,
   LogOut,
   Moon,
   RefreshCw,
@@ -23,6 +24,7 @@ import {
 import {AdminMerchantTab} from './AdminMerchantTab';
 import {AdminOrdersTab} from './AdminOrdersTab';
 import {AdminUsersTab} from './AdminUsersTab';
+import {ApiLoadingBadge} from './ApiLoadingBadge';
 import {formatSypAmount} from '../format';
 import type {
   AdminDepositItem,
@@ -366,12 +368,18 @@ export function AdminView({
         </div>
       </header>
 
+      <ApiLoadingBadge />
+
       <main className="mx-auto w-full max-w-[1280px] flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12">
         {statusLoading ? (
           <div className="flex-1 flex items-center justify-center">
-            <p className="text-sm text-[#655942] dark:text-[#a89f8d]">
-              جارٍ تحميل لوحة التحكم...
-            </p>
+            <div className="inline-flex items-center gap-2.5 px-4 py-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] text-sm text-[#655942] dark:text-[#a89f8d]">
+              <Loader2
+                className="w-4 h-4 animate-spin text-[#9a6f1a] dark:text-[#d4af37]"
+                aria-hidden="true"
+              />
+              <span>جارٍ تحميل لوحة التحكم...</span>
+            </div>
           </div>
         ) : !authorized ? (
           <div className="w-full max-w-md mx-auto flex-1 flex flex-col justify-center">

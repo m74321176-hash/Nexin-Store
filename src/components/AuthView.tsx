@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
   Lock,
   Mail,
   User,
@@ -403,9 +404,12 @@ export function AuthView({
           <button
             type="submit"
             disabled={submitting}
-            className="mt-1 w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+            className="mt-1 w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
           >
-            {submitting ? 'جارٍ تسجيل الدخول...' : 'تسجيل الدخول'}
+            {submitting && (
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+            )}
+            <span>{submitting ? 'جارٍ تسجيل الدخول...' : 'تسجيل الدخول'}</span>
           </button>
         </form>
       )}
@@ -510,9 +514,12 @@ export function AuthView({
             <button
               type="submit"
               disabled={submitting}
-              className="mt-1 w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+              className="mt-1 w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
             >
-              {submitting ? 'جارٍ إرسال الرمز...' : 'إرسال رمز التحقق'}
+              {submitting && (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+              )}
+              <span>{submitting ? 'جارٍ إرسال الرمز...' : 'إرسال رمز التحقق'}</span>
             </button>
           </form>
         ) : (
@@ -561,9 +568,12 @@ export function AuthView({
             <button
               type="submit"
               disabled={submitting || signupCode.length !== 6}
-              className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+              className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
             >
-              {submitting ? 'جارٍ التحقق...' : 'تأكيد وإنشاء الحساب'}
+              {submitting && (
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+              )}
+              <span>{submitting ? 'جارٍ التحقق...' : 'تأكيد وإنشاء الحساب'}</span>
             </button>
 
             <div className="flex items-center justify-between gap-3 pt-1">
@@ -635,9 +645,12 @@ export function AuthView({
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
               >
-                {submitting ? 'جارٍ الإرسال...' : 'إرسال رمز الاستعادة'}
+                {submitting && (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                )}
+                <span>{submitting ? 'جارٍ الإرسال...' : 'إرسال رمز الاستعادة'}</span>
               </button>
             </form>
           ) : (
@@ -728,9 +741,12 @@ export function AuthView({
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-50 transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
               >
-                {submitting ? 'جارٍ التحديث...' : 'تحديث كلمة المرور'}
+                {submitting && (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                )}
+                <span>{submitting ? 'جارٍ التحديث...' : 'تحديث كلمة المرور'}</span>
               </button>
 
               <button
