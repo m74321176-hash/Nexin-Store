@@ -175,6 +175,32 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       expires_at TIMESTAMPTZ NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    CREATE TABLE IF NOT EXISTS section_product_packages (
+      id SERIAL PRIMARY KEY,
+      section_id TEXT NOT NULL,
+      product_id BIGINT NOT NULL UNIQUE,
+      game_id BIGINT,
+      game_name TEXT NOT NULL DEFAULT '',
+      package_name TEXT NOT NULL DEFAULT '',
+      price DOUBLE PRECISION NOT NULL DEFAULT 0,
+      available BOOLEAN NOT NULL DEFAULT FALSE,
+      availability TEXT NOT NULL DEFAULT 'unavailable',
+      availability_label TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 0,
+      is_amount BOOLEAN NOT NULL DEFAULT FALSE,
+      min_qty INTEGER NOT NULL DEFAULT 1,
+      max_qty INTEGER NOT NULL DEFAULT 1,
+      image_url TEXT NOT NULL DEFAULT '',
+      charging_method TEXT NOT NULL DEFAULT '',
+      dynamic_fields JSONB NOT NULL DEFAULT '[]'::jsonb,
+      catalog_revision INTEGER,
+      raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_section_product_packages_section
+      ON section_product_packages(section_id, game_id, product_id);
   `);
 }
 

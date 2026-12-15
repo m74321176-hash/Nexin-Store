@@ -7,7 +7,9 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
+  ArrowLeft,
   Bell,
+  History,
   Home,
   Layers,
   LogOut,
@@ -29,7 +31,12 @@ import {
 } from './api';
 import {AdminView} from './components/AdminView';
 import {AuthView} from './components/AuthView';
+import {DepositHistoryView} from './components/DepositHistoryView';
 import {DepositView} from './components/DepositView';
+import {
+  clearCachedSectionProducts,
+  SectionProductsView,
+} from './components/SectionProductsView';
 import iconApps from './assets/images/icon_section_apps_1797357094315.jpg';
 import iconCards from './assets/images/icon_section_cards_1797357092520.jpg';
 import iconGames from './assets/images/icon_section_games_1797357094462.jpg';
@@ -279,6 +286,11 @@ export default function App() {
   });
 
   const [activeTab, setActiveTab] = useState<BottomTab>('home');
+  const [selectedSection, setSelectedSection] = useState<StoreSection | null>(
+    null,
+  );
+  const [depositHistoryReturnTab, setDepositHistoryReturnTab] =
+    useState<'account' | 'deposit'>('account');
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -444,6 +456,7 @@ export default function App() {
     sessionEpochRef.current += 1;
     writeCachedUser(null);
     writeCachedSections([]);
+    clearCachedSectionProducts();
     try {
       await logoutAccount(authToken).catch(() => {});
     } finally {
@@ -452,6 +465,7 @@ export default function App() {
       setOrders([]);
       setNotifications([]);
       setSections([]);
+      setSelectedSection(null);
       setSectionsLoading(false);
       setSectionsError(null);
       setFailedImages({});
@@ -508,6 +522,7 @@ export default function App() {
             href="/"
             onClick={(e) => {
               e.preventDefault();
+              setSelectedSection(null);
               setActiveTab('home');
             }}
             aria-label="الرئيسية"
@@ -597,129 +612,139 @@ export default function App() {
 
         {activeTab === 'home' &&
           (user ? (
-            <section
-              dir="rtl"
-              aria-label="الأقسام المتاحة"
-              className="relative flex-1 w-full flex flex-col"
-            >
-              <div
-                aria-hidden="true"
-                className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center text-center gap-6 opacity-[0.08] dark:opacity-[0.1]"
+            selectedSection && authToken ? (
+              <SectionProductsView
+                section={selectedSection}
+                authToken={authToken}
+                onBack={() => setSelectedSection(null)}
+              />
+            ) : (
+              <section
+                dir="rtl"
+                aria-label="الأقسام المتاحة"
+                className="relative flex-1 w-full flex flex-col"
               >
-                <div className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]" />
-                <span className="font-[family-name:var(--font-display)] text-[clamp(2.5rem,5.2vw,4.5rem)] font-semibold tracking-tight text-[#161410] dark:text-[#f6f2e9] leading-[1.08]">
-                  Nexin
-                  <span className="text-[#9a6f1a] dark:text-[#d4af37]">-Store</span>
-                </span>
-                <div className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]" />
-              </div>
-
-              <div className="relative z-10 w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12">
-                <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 flex items-center justify-between gap-4">
-                  <div className="flex items-baseline gap-3 min-w-0">
-                    <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
-                      الأقسام المتاحة
-                    </h1>
-                    {!(sectionsLoading && sections.length === 0) && !sectionsError && (
-                      <span className="text-xs font-medium text-[#655942] dark:text-[#a89f8d] tabular-nums whitespace-nowrap">
-                        {sections.length.toLocaleString('en-US')} قسم
-                      </span>
-                    )}
-                  </div>
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none select-none absolute inset-0 flex flex-col items-center justify-center text-center gap-6 opacity-[0.08] dark:opacity-[0.1]"
+                >
+                  <div className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]" />
+                  <span className="font-[family-name:var(--font-display)] text-[clamp(2.5rem,5.2vw,4.5rem)] font-semibold tracking-tight text-[#161410] dark:text-[#f6f2e9] leading-[1.08]">
+                    Nexin
+                    <span className="text-[#9a6f1a] dark:text-[#d4af37]">-Store</span>
+                  </span>
+                  <div className="w-14 h-px bg-gradient-to-r from-transparent via-[#c89b3c] to-transparent dark:via-[#d4af37]" />
                 </div>
 
-                {sectionsLoading && sections.length === 0 ? (
-                  <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
-                    {[0, 1, 2, 3, 4, 5].map((skeleton) => (
-                      <div key={skeleton} className="flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15">
-                        <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#efe7d4]/70 dark:bg-[#1b1813]">
-                          <div className="nexin-shimmer-sweep absolute inset-0 bg-gradient-to-r from-transparent via-[#fffaf0]/75 dark:via-[#d4af37]/15 to-transparent" />
-                        </div>
-                        <div className="pt-2.5 sm:pt-3 flex flex-col gap-1.5">
-                          <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/75 dark:bg-[#1b1813] animate-pulse" />
-                          <div className="h-3 w-1/2 rounded bg-[#efe7d4]/55 dark:bg-[#1b1813]/70 animate-pulse" />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : sectionsError && sections.length === 0 ? (
-                  <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-4">
-                    <div
-                      role="alert"
-                      className="flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200 max-w-md"
-                    >
-                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                      <span>{sectionsError}</span>
+                <div className="relative z-10 w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12">
+                  <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 flex items-center justify-between gap-4">
+                    <div className="flex items-baseline gap-3 min-w-0">
+                      <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
+                        الأقسام المتاحة
+                      </h1>
+                      {!(sectionsLoading && sections.length === 0) && !sectionsError && (
+                        <span className="text-xs font-medium text-[#655942] dark:text-[#a89f8d] tabular-nums whitespace-nowrap">
+                          {sections.length.toLocaleString('en-US')} قسم
+                        </span>
+                      )}
                     </div>
-                    {authToken && (
-                      <button
-                        type="button"
-                        onClick={() => loadSections(authToken)}
-                        className="min-h-[40px] px-4 py-2 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 transition-all cursor-pointer whitespace-nowrap"
+                  </div>
+
+                  {sectionsLoading && sections.length === 0 ? (
+                    <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
+                      {[0, 1, 2, 3, 4, 5].map((skeleton) => (
+                        <div key={skeleton} className="flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15">
+                          <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#efe7d4]/70 dark:bg-[#1b1813]">
+                            <div className="nexin-shimmer-sweep absolute inset-0 bg-gradient-to-r from-transparent via-[#fffaf0]/75 dark:via-[#d4af37]/15 to-transparent" />
+                          </div>
+                          <div className="pt-2.5 sm:pt-3 flex flex-col gap-1.5">
+                            <div className="h-3.5 w-2/3 rounded bg-[#efe7d4]/75 dark:bg-[#1b1813] animate-pulse" />
+                            <div className="h-3 w-1/2 rounded bg-[#efe7d4]/55 dark:bg-[#1b1813]/70 animate-pulse" />
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : sectionsError && sections.length === 0 ? (
+                    <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-4">
+                      <div
+                        role="alert"
+                        className="flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200 max-w-md"
                       >
-                        إعادة المحاولة
-                      </button>
-                    )}
-                  </div>
-                ) : sections.length === 0 ? (
-                  <div className="flex-1 flex items-center justify-center py-12">
-                    <p className="text-sm text-[#655942] dark:text-[#a89f8d] text-center">
-                      لا توجد أقسام متاحة حالياً
-                    </p>
-                  </div>
-                ) : (
-                  <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
-                    {sections.map((section, index) => {
-                      const title = section.title || section.name;
-                      const originalImageUrl = getSectionImage(section, index);
-                      const imageUrl =
-                        cachedIconUrls[originalImageUrl] ?? originalImageUrl;
-                      const imageFailed = Boolean(failedImages[section.id]);
-
-                      return (
-                        <article
-                          key={section.id || `${title}-${index}`}
-                          className="nexin-card-enter group flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15 min-w-0"
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                        <span>{sectionsError}</span>
+                      </div>
+                      {authToken && (
+                        <button
+                          type="button"
+                          onClick={() => loadSections(authToken)}
+                          className="min-h-[40px] px-4 py-2 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 transition-all cursor-pointer whitespace-nowrap"
                         >
-                          <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#f4eedf] dark:bg-[#171410]">
-                            {!imageFailed ? (
-                              <SectionIconImage
-                                originalUrl={originalImageUrl}
-                                cachedUrl={imageUrl}
-                                alt={title}
-                                onAllFailed={() =>
-                                  setFailedImages((prev) => ({
-                                    ...prev,
-                                    [section.id]: true,
-                                  }))
-                                }
-                              />
-                            ) : (
-                              <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37] p-2 text-center">
-                                <Layers className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true" />
-                                <span className="text-[11px] sm:text-xs font-medium line-clamp-2">{title}</span>
-                              </div>
-                            )}
-                          </div>
+                          إعادة المحاولة
+                        </button>
+                      )}
+                    </div>
+                  ) : sections.length === 0 ? (
+                    <div className="flex-1 flex items-center justify-center py-12">
+                      <p className="text-sm text-[#655942] dark:text-[#a89f8d] text-center">
+                        لا توجد أقسام متاحة حالياً
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="pt-6 grid grid-cols-3 gap-x-3 gap-y-6 sm:gap-x-5 sm:gap-y-8 lg:gap-x-7 lg:gap-y-9">
+                      {sections.map((section, index) => {
+                        const title = section.title || section.name;
+                        const originalImageUrl = getSectionImage(section, index);
+                        const imageUrl =
+                          cachedIconUrls[originalImageUrl] ?? originalImageUrl;
+                        const imageFailed = Boolean(failedImages[section.id]);
 
-                          <div className="pt-2.5 sm:pt-3 flex flex-col gap-1 min-w-0">
-                            <h2 className="text-xs sm:text-sm md:text-base font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
-                              {title}
-                            </h2>
-                            <p className="text-[11px] sm:text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums truncate">
-                              متوفر:{' '}
-                              <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                                {section.availableProductsCount.toLocaleString('en-US')}
-                              </strong>
-                            </p>
-                          </div>
-                        </article>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </section>
+                        return (
+                          <button
+                            key={section.id || `${title}-${index}`}
+                            type="button"
+                            onClick={() => setSelectedSection(section)}
+                            className="nexin-card-enter group text-right flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15 min-w-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] rounded-xl"
+                          >
+                            <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#f4eedf] dark:bg-[#171410]">
+                              {!imageFailed ? (
+                                <SectionIconImage
+                                  originalUrl={originalImageUrl}
+                                  cachedUrl={imageUrl}
+                                  alt={title}
+                                  onAllFailed={() =>
+                                    setFailedImages((prev) => ({
+                                      ...prev,
+                                      [section.id]: true,
+                                    }))
+                                  }
+                                />
+                              ) : (
+                                <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37] p-2 text-center">
+                                  <Layers className="w-6 h-6 sm:w-7 sm:h-7" aria-hidden="true" />
+                                  <span className="text-[11px] sm:text-xs font-medium line-clamp-2">{title}</span>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="pt-2.5 sm:pt-3 flex flex-col gap-1 min-w-0 w-full">
+                              <h2 className="text-xs sm:text-sm md:text-base font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
+                                {title}
+                              </h2>
+                              <p className="text-[11px] sm:text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums truncate">
+                                متوفر:{' '}
+                                <strong className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                                  {section.availableProductsCount.toLocaleString('en-US')}
+                                </strong>
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
+            )
           ) : (
             <AuthView
               mode={authMode}
@@ -788,6 +813,27 @@ export default function App() {
                 </div>
 
                 <div className="pt-6 flex flex-col gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDepositHistoryReturnTab('account');
+                      setActiveTab('deposit-history');
+                    }}
+                    className="w-full h-12 px-4 inline-flex items-center justify-between gap-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#13110e] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <History
+                        className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                        aria-hidden="true"
+                      />
+                      <span>سجل الإيداع</span>
+                    </span>
+                    <ArrowLeft
+                      className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                      aria-hidden="true"
+                    />
+                  </button>
+
                   {user.isAdmin && (
                     <button
                       type="button"
@@ -879,6 +925,10 @@ export default function App() {
             <DepositView
               authToken={authToken}
               onDepositUpdated={() => void loadAccountData(authToken)}
+              onViewHistory={() => {
+                setDepositHistoryReturnTab('deposit');
+                setActiveTab('deposit-history');
+              }}
             />
           ) : (
             <AuthView
@@ -886,6 +936,22 @@ export default function App() {
               onModeChange={setAuthMode}
               onAuthSuccess={handleAuthSuccess}
               notice="سجّل الدخول لعرض صفحة الإيداع"
+            />
+          ))}
+
+        {activeTab === 'deposit-history' &&
+          (user && authToken ? (
+            <DepositHistoryView
+              authToken={authToken}
+              onBack={() => setActiveTab(depositHistoryReturnTab)}
+              onGoToDeposit={() => setActiveTab('deposit')}
+            />
+          ) : (
+            <AuthView
+              mode={authMode}
+              onModeChange={setAuthMode}
+              onAuthSuccess={handleAuthSuccess}
+              notice="سجّل الدخول لعرض سجل الإيداع"
             />
           ))}
 
@@ -951,7 +1017,9 @@ export default function App() {
         >
           <div className="mx-auto max-w-[1280px] h-full px-2 sm:px-8 grid grid-cols-5 items-center">
             {BOTTOM_NAV_ITEMS.map(({id, label, icon: Icon}) => {
-              const isActive = activeTab === id;
+              const isActive =
+                activeTab === id ||
+                (activeTab === 'deposit-history' && id === depositHistoryReturnTab);
               const isCenterHome = id === 'home';
 
               if (isCenterHome) {
@@ -959,7 +1027,10 @@ export default function App() {
                   <button
                     key={id}
                     type="button"
-                    onClick={() => setActiveTab(id)}
+                    onClick={() => {
+                      setSelectedSection(null);
+                      setActiveTab(id);
+                    }}
                     aria-current={isActive ? 'page' : undefined}
                     className="group relative min-h-[44px] h-full flex flex-col items-center justify-end pb-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] rounded-xl"
                   >

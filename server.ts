@@ -1094,6 +1094,421 @@ async function startServer() {
   });
 
   app.get(
+    '/api/sections/:sectionId/products',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const sectionId = String(req.params.sectionId ?? '').trim();
+        if (!sectionId || sectionId.length > 120) {
+          res.status(400).json({error: 'معرّف القسم غير صالح'});
+          return;
+        }
+
+        const {baseUrl, apiKey} = getScConfig();
+        if (!apiKey) {
+          res.status(503).json({
+            error: 'خدمة المنتجات غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+          });
+          return;
+        }
+
+        let upstreamRes = await fetch(
+          `${baseUrl}/sections/${encodeURIComponent(sectionId)}/products`,
+          {
+            method: 'GET',
+            headers: {
+              'X-Api-Key': apiKey,
+              Accept: 'application/json',
+            },
+            signal: AbortSignal.timeout(15_000),
+          },
+        );
+
+        if (upstreamRes.status === 404) {
+          upstreamRes = await fetch(
+            `${baseUrl}/products?sectionId=${encodeURIComponent(sectionId)}`,
+            {
+              method: 'GET',
+              headers: {
+                'X-Api-Key': apiKey,
+                Accept: 'application/json',
+              },
+              signal: AbortSignal.timeout(15_000),
+            },
+          );
+        }
+
+        if (!upstreamRes.ok) {
+          const bodyText = await upstreamRes.text().catch(() => '');
+          console.error(
+            'SC section products API error:',
+            upstreamRes.status,
+            bodyText,
+          );
+          if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+            res.status(502).json({
+              error: 'تعذر التحقق من مفتاح SC_API لدى مزود المنتجات.',
+            });
+            return;
+          }
+          res.status(502).json({
+            error: 'تعذر جلب منتجات هذا القسم حالياً، يرجى المحاولة لاحقاً.',
+          });
+          return;
+        }
+
+        const payload = (await upstreamRes.json()) as {
+          error?: boolean;
+          catalogRevision?: number;
+          updatedAt?: string;
+          section?: Record<string, unknown>;
+          count?: number;
+          availableCount?: number;
+          unavailableCount?: number;
+          products?: Array<Record<string, unknown>>;
+        };
+
+        if (payload?.error || !Array.isArray(payload?.products)) {
+          res.status(502).json({
+            error: 'استجابة غير متوقعة من خدمة المنتجات.',
+          });
+          return;
+        }
+
+        const baseOrigin = (() => {
+          try {
+            return new URL(baseUrl).origin;
+          } catch {
+            return '';
+          }
+        })();
+
+        function resolveProductImageUrl(raw: unknown): string {
+          if (typeof raw !== 'string') return '';
+          const trimmed = raw.trim();
+          if (!trimmed) return '';
+          if (trimmed.startsWith('/') && baseOrigin) {
+            return sanitizeHttpUrl(`${baseOrigin}${trimmed}`);
+          }
+          return sanitizeHttpUrl(trimmed);
+        }
+
+        const rawSection =
+          payload.section && typeof payload.section === 'object'
+            ? payload.section
+            : {};
+
+        const normalizedSection = {
+          id: String(rawSection.id ?? sectionId),
+          name: String(rawSection.name ?? rawSection.title ?? sectionId),
+          title: String(rawSection.title ?? rawSection.name ?? sectionId),
+          order: Number(rawSection.order ?? 0),
+          status: String(rawSection.status ?? 'active'),
+          productsCount: Number(
+            rawSection.productsCount ?? payload.products.length,
+          ),
+          availableProductsCount: Number(
+            rawSection.availableProductsCount ?? payload.availableCount ?? 0,
+          ),
+          unavailableProductsCount: Number(
+            rawSection.unavailableProductsCount ??
+              payload.unavailableCount ??
+              0,
+          ),
+          groupsCount: Number(rawSection.groupsCount ?? 0),
+        };
+
+        const normalizedProducts = payload.products
+          .filter(
+            (item): item is Record<string, unknown> =>
+              Boolean(item && typeof item === 'object'),
+          )
+          .map((item) => {
+            const rawGameId = item.game_id ?? item.gameId;
+            const parsedGameId =
+              rawGameId !== null &&
+              rawGameId !== undefined &&
+              rawGameId !== '' &&
+              Number.isFinite(Number(rawGameId))
+                ? Number(rawGameId)
+                : null;
+
+            const isActiveVal = Number(
+              item.is_active ?? item.isActive ?? (item.available ? 1 : 0),
+            );
+            const availabilityRaw =
+              typeof item.availability === 'string'
+                ? item.availability.trim().toLowerCase()
+                : '';
+            const isAvailable =
+              typeof item.available === 'boolean'
+                ? item.available
+                : availabilityRaw === 'available' && isActiveVal === 1;
+
+            const rawDynamicFields = Array.isArray(item.dynamicFields)
+              ? item.dynamicFields
+              : Array.isArray(item.dynamic_fields)
+                ? item.dynamic_fields
+                : [];
+
+            const dynamicFields = rawDynamicFields
+              .filter(
+                (field): field is Record<string, unknown> =>
+                  Boolean(field && typeof field === 'object'),
+              )
+              .map((field) => ({
+                name: String(field.name ?? ''),
+                label: String(field.label ?? field.name ?? ''),
+                placeholder:
+                  typeof field.placeholder === 'string'
+                    ? field.placeholder
+                    : undefined,
+                required: Boolean(field.required ?? false),
+                type: typeof field.type === 'string' ? field.type : undefined,
+              }))
+              .filter((field) => field.name.length > 0);
+
+            const productName = String(item.name ?? '');
+            const gameName = String(
+              item.gameName ?? item.game_name ?? productName,
+            );
+
+            return {
+              id: Number(item.id ?? 0),
+              gameId: parsedGameId,
+              sectionId: String(item.sectionId ?? normalizedSection.id),
+              sectionName: String(
+                item.sectionName ?? normalizedSection.name,
+              ),
+              gameName,
+              name: productName,
+              price: Number(item.price ?? 0),
+              available: isAvailable,
+              availability:
+                availabilityRaw || (isAvailable ? 'available' : 'unavailable'),
+              availabilityLabel: String(
+                item.availabilityLabel ??
+                  (isAvailable ? 'متوفر' : 'غير متوفر'),
+              ),
+              isActive: Number.isFinite(isActiveVal) ? isActiveVal : 0,
+              isAmount: Boolean(item.isAmount ?? item.is_amount ?? false),
+              minQty: Math.max(1, Number(item.minQty ?? item.min_qty ?? 1)),
+              maxQty: Math.max(1, Number(item.maxQty ?? item.max_qty ?? 1)),
+              imageUrl: resolveProductImageUrl(
+                item.image_url ?? item.imageUrl ?? item.icon,
+              ),
+              chargingMethod: String(
+                item.chargingMethod ?? item.charging_method ?? '',
+              ),
+              dynamicFields,
+            };
+          })
+          .filter((item) => Number.isFinite(item.id) && item.id > 0);
+
+        // Group packages by game_id (or gameName) so each product square holds all its packages
+        const groupMap = new Map<
+          string,
+          {
+            groupId: string;
+            gameId: number | null;
+            sectionId: string;
+            sectionName: string;
+            name: string;
+            imageUrl: string;
+            chargingMethod: string;
+            dynamicFields: Array<{
+              name: string;
+              label: string;
+              placeholder?: string;
+              required: boolean;
+              type?: string;
+            }>;
+            packages: typeof normalizedProducts;
+          }
+        >();
+
+        for (const pkg of normalizedProducts) {
+          const groupKey =
+            pkg.gameId !== null
+              ? `game:${pkg.gameId}`
+              : `name:${pkg.gameName.trim().toLowerCase() || String(pkg.id)}`;
+
+          let group = groupMap.get(groupKey);
+          if (!group) {
+            group = {
+              groupId: groupKey,
+              gameId: pkg.gameId,
+              sectionId: pkg.sectionId,
+              sectionName: pkg.sectionName,
+              name: pkg.gameName || pkg.name,
+              imageUrl: pkg.imageUrl,
+              chargingMethod: pkg.chargingMethod,
+              dynamicFields: pkg.dynamicFields,
+              packages: [],
+            };
+            groupMap.set(groupKey, group);
+          } else {
+            if (!group.imageUrl && pkg.imageUrl) {
+              group.imageUrl = pkg.imageUrl;
+            }
+            if (!group.chargingMethod && pkg.chargingMethod) {
+              group.chargingMethod = pkg.chargingMethod;
+            }
+            if (group.dynamicFields.length === 0 && pkg.dynamicFields.length > 0) {
+              group.dynamicFields = pkg.dynamicFields;
+            }
+          }
+
+          group.packages.push(pkg);
+        }
+
+        const groupedProducts = Array.from(groupMap.values()).map((group) => {
+          const enrichedPackages = group.packages
+            .map((pkg) => ({
+              ...pkg,
+              imageUrl: pkg.imageUrl || group.imageUrl,
+              chargingMethod: pkg.chargingMethod || group.chargingMethod,
+              dynamicFields:
+                pkg.dynamicFields.length > 0
+                  ? pkg.dynamicFields
+                  : group.dynamicFields,
+            }))
+            .sort((a, b) => {
+              if (a.available !== b.available) return a.available ? -1 : 1;
+              if (a.price !== b.price) return a.price - b.price;
+              return a.id - b.id;
+            });
+
+          const availablePackagesCount = enrichedPackages.filter(
+            (p) => p.available,
+          ).length;
+          const prices = enrichedPackages
+            .map((p) => p.price)
+            .filter((p) => Number.isFinite(p) && p > 0);
+
+          return {
+            groupId: group.groupId,
+            gameId: group.gameId,
+            sectionId: group.sectionId,
+            sectionName: group.sectionName,
+            name: group.name,
+            imageUrl: group.imageUrl,
+            chargingMethod: group.chargingMethod,
+            dynamicFields: group.dynamicFields,
+            packagesCount: enrichedPackages.length,
+            availablePackagesCount,
+            unavailablePackagesCount:
+              enrichedPackages.length - availablePackagesCount,
+            minPrice: prices.length > 0 ? Math.min(...prices) : 0,
+            packages: enrichedPackages,
+          };
+        });
+
+        // Save/upsert packages of each product into PostgreSQL (best-effort)
+        if (normalizedProducts.length > 0) {
+          const allPackagesToSave = groupedProducts.flatMap((g) => g.packages);
+          const revision =
+            typeof payload.catalogRevision === 'number' &&
+            Number.isFinite(payload.catalogRevision)
+              ? payload.catalogRevision
+              : null;
+
+          void withTransaction(async (client) => {
+            const productIds = allPackagesToSave.map((p) => p.id);
+            await client.query(
+              `DELETE FROM section_product_packages WHERE section_id = $1 AND NOT (product_id = ANY($2::bigint[]))`,
+              [normalizedSection.id, productIds],
+            );
+
+            for (const pkg of allPackagesToSave) {
+              await client.query(
+                `
+                INSERT INTO section_product_packages (
+                  section_id, product_id, game_id, game_name, package_name,
+                  price, available, availability, availability_label, is_active,
+                  is_amount, min_qty, max_qty, image_url, charging_method,
+                  dynamic_fields, catalog_revision, raw_payload, updated_at
+                )
+                VALUES (
+                  $1, $2, $3, $4, $5,
+                  $6, $7, $8, $9, $10,
+                  $11, $12, $13, $14, $15,
+                  $16::jsonb, $17, $18::jsonb, NOW()
+                )
+                ON CONFLICT (product_id) DO UPDATE SET
+                  section_id = EXCLUDED.section_id,
+                  game_id = EXCLUDED.game_id,
+                  game_name = EXCLUDED.game_name,
+                  package_name = EXCLUDED.package_name,
+                  price = EXCLUDED.price,
+                  available = EXCLUDED.available,
+                  availability = EXCLUDED.availability,
+                  availability_label = EXCLUDED.availability_label,
+                  is_active = EXCLUDED.is_active,
+                  is_amount = EXCLUDED.is_amount,
+                  min_qty = EXCLUDED.min_qty,
+                  max_qty = EXCLUDED.max_qty,
+                  image_url = EXCLUDED.image_url,
+                  charging_method = EXCLUDED.charging_method,
+                  dynamic_fields = EXCLUDED.dynamic_fields,
+                  catalog_revision = EXCLUDED.catalog_revision,
+                  raw_payload = EXCLUDED.raw_payload,
+                  updated_at = NOW()
+                `,
+                [
+                  pkg.sectionId,
+                  pkg.id,
+                  pkg.gameId,
+                  pkg.gameName,
+                  pkg.name,
+                  pkg.price,
+                  pkg.available,
+                  pkg.availability,
+                  pkg.availabilityLabel,
+                  pkg.isActive,
+                  pkg.isAmount,
+                  pkg.minQty,
+                  pkg.maxQty,
+                  pkg.imageUrl,
+                  pkg.chargingMethod,
+                  JSON.stringify(pkg.dynamicFields),
+                  revision,
+                  JSON.stringify(pkg),
+                ],
+              );
+            }
+          }).catch((dbErr) => {
+            console.warn('Failed to persist section product packages:', dbErr);
+          });
+        }
+
+        const availableCount = normalizedProducts.filter(
+          (p) => p.available,
+        ).length;
+
+        res.json({
+          error: false,
+          catalogRevision: payload.catalogRevision,
+          updatedAt: payload.updatedAt,
+          section: {
+            ...normalizedSection,
+            groupsCount:
+              normalizedSection.groupsCount || groupedProducts.length,
+          },
+          count: normalizedProducts.length,
+          availableCount,
+          unavailableCount: normalizedProducts.length - availableCount,
+          products: normalizedProducts,
+          groupedProducts,
+        });
+      } catch (err) {
+        console.error('Failed to fetch SC section products:', err);
+        next(err);
+      }
+    },
+  );
+
+  app.get(
     '/api/deposit/payment-methods',
     requireAuth,
     async (_req: AuthedRequest, res, next) => {

@@ -5,74 +5,28 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
-  Clock,
   Copy,
   CreditCard,
-  XCircle,
 } from 'lucide-react';
-import {
-  createDeposit,
-  fetchPaymentMethods,
-  fetchUserDeposits,
-} from '../api';
-import type {DepositItem, DepositStatus, PaymentMethod} from '../types';
+import {createDeposit, fetchPaymentMethods} from '../api';
+import type {PaymentMethod} from '../types';
 
 interface DepositViewProps {
   authToken: string;
   onDepositUpdated?: () => void;
+  onViewHistory?: () => void;
 }
 
-function getStatusDisplay(status: DepositStatus) {
-  switch (status) {
-    case 'approved':
-      return {
-        label: 'مقبولة ومضافة',
-        icon: CheckCircle2,
-        textClass: 'text-emerald-700 dark:text-emerald-400',
-      };
-    case 'unapproved':
-      return {
-        label: 'مرفوضة',
-        icon: XCircle,
-        textClass: 'text-red-700 dark:text-red-400',
-      };
-    case 'error_not_found':
-      return {
-        label: 'رقم الطلب غير موجود',
-        icon: XCircle,
-        textClass: 'text-red-700 dark:text-red-400',
-      };
-    default:
-      return {
-        label: 'قيد المراجعة',
-        icon: Clock,
-        textClass: 'text-[#9a6f1a] dark:text-[#d4af37]',
-      };
-  }
-}
-
-function formatArabicDateTime(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat('en-GB', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(date);
-}
-
-export function DepositView({authToken, onDepositUpdated}: DepositViewProps) {
+export function DepositView({
+  authToken,
+  onDepositUpdated,
+  onViewHistory,
+}: DepositViewProps) {
   const [methods, setMethods] = useState<PaymentMethod[]>([]);
   const [methodsLoading, setMethodsLoading] = useState(true);
   const [methodsError, setMethodsError] = useState<string | null>(null);
   const [selectedMethodId, setSelectedMethodId] = useState<string | null>(null);
   const [failedIcons, setFailedIcons] = useState<Record<string, boolean>>({});
-
-  const [deposits, setDeposits] = useState<DepositItem[]>([]);
-  const [depositsLoading, setDepositsLoading] = useState(true);
-  const [depositsError, setDepositsError] = useState<string | null>(null);
 
   const [amountInput, setAmountInput] = useState('');
   const [txIdInput, setTxIdInput] = useState('');
@@ -99,24 +53,9 @@ export function DepositView({authToken, onDepositUpdated}: DepositViewProps) {
     }
   }, [authToken]);
 
-  const loadDeposits = useCallback(async () => {
-    setDepositsLoading(true);
-    setDepositsError(null);
-    try {
-      const res = await fetchUserDeposits(authToken);
-      setDeposits(res.deposits);
-    } catch (err) {
-      setDepositsError(
-        err instanceof Error ? err.message : 'تعذر جلب سجل الإيداعات',
-      );
-    } finally {
-      setDepositsLoading(false);
-    }
-  }, [authToken]);
-
   useEffect(() => {
-    void Promise.all([loadMethods(), loadDeposits()]);
-  }, [loadMethods, loadDeposits]);
+    void loadMethods();
+  }, [loadMethods]);
 
   const selectedMethod = useMemo(
     () => methods.find((m) => m.id === selectedMethodId) ?? null,
@@ -205,10 +144,6 @@ export function DepositView({authToken, onDepositUpdated}: DepositViewProps) {
         amount: amountNum,
         txId: trimmedTxId,
       });
-      setDeposits((prev) => [
-        res.deposit,
-        ...prev.filter((d) => d.depositId !== res.deposit.depositId),
-      ]);
       setAmountInput('');
       setTxIdInput('');
       setSubmitSuccess(
@@ -400,15 +335,17 @@ export function DepositView({authToken, onDepositUpdated}: DepositViewProps) {
                     <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
                     <span>{submitSuccess}</span>
                   </div>
-                  <div>
-                    <button
-                      type="button"
-                      onClick={handleBackToMethods}
-                      className="text-xs font-semibold underline hover:opacity-80 cursor-pointer"
-                    >
-                      عرض سجل الإيداعات
-                    </button>
-                  </div>
+                  {onViewHistory && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={onViewHistory}
+                        className="text-xs font-semibold underline hover:opacity-80 cursor-pointer"
+                      >
+                        عرض سجل الإيداع
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -608,88 +545,6 @@ export function DepositView({authToken, onDepositUpdated}: DepositViewProps) {
                       />
                     </div>
                   </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-
-        <div className="pt-6 border-t border-[#efe7d4] dark:border-[#d4af37]/15">
-          <div className="flex items-baseline justify-between gap-4 pb-4">
-            <h2 className="text-base sm:text-lg font-semibold text-[#161410] dark:text-[#f6f2e9]">
-              سجل الإيداعات
-            </h2>
-            {!depositsLoading && !depositsError && (
-              <span className="text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums">
-                {deposits.length.toLocaleString('en-US')} طلب
-              </span>
-            )}
-          </div>
-
-          {depositsLoading ? (
-            <div className="space-y-3">
-              {[0, 1].map((idx) => (
-                <div
-                  key={idx}
-                  className="h-14 rounded-lg bg-[#f7f2e6]/70 dark:bg-[#151310] animate-pulse"
-                />
-              ))}
-            </div>
-          ) : depositsError ? (
-            <p className="text-xs text-red-700 dark:text-red-300">{depositsError}</p>
-          ) : deposits.length === 0 ? (
-            <p className="py-6 text-sm text-[#655942] dark:text-[#a89f8d] text-center">
-              لا توجد طلبات إيداع مسجلة بعد
-            </p>
-          ) : (
-            <div className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
-              {deposits.map((dep) => {
-                const statusInfo = getStatusDisplay(dep.status);
-                const StatusIcon = statusInfo.icon;
-                return (
-                  <div
-                    key={dep.depositId}
-                    className="py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
-                  >
-                    <div className="flex flex-col gap-1 min-w-0">
-                      <div className="flex items-center gap-2.5 text-sm">
-                        <span
-                          dir="ltr"
-                          className="font-mono font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums"
-                        >
-                          {dep.depositNumber}
-                        </span>
-                        <span aria-hidden="true" className="text-[#cbb57e] dark:text-[#655942]">
-                          ·
-                        </span>
-                        <span className="font-medium text-[#161410] dark:text-[#f6f2e9] truncate">
-                          {dep.methodName}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums">
-                        <span dir="ltr" className="font-mono">
-                          {dep.txId}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span dir="ltr">{formatArabicDateTime(dep.createdAt)}</span>
-                      </div>
-                    </div>
-
-                    <div className="flex sm:flex-col sm:items-end justify-between gap-1 shrink-0">
-                      <span
-                        dir="ltr"
-                        className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
-                      >
-                        {dep.creditAmountSyp.toLocaleString('en-US')} SYP
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusInfo.textClass}`}
-                      >
-                        <StatusIcon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>{statusInfo.label}</span>
-                      </span>
-                    </div>
-                  </div>
                 );
               })}
             </div>

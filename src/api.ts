@@ -6,6 +6,7 @@ import type {
   AdminVerifyDepositResponse,
   DepositItem,
   PaymentMethodsResponse,
+  SectionProductsResponse,
   SectionsResponse,
   UserProfile,
 } from './types';
@@ -133,6 +134,14 @@ export function markNotificationRead(token: string, id: number) {
 export function fetchStoreSections(token: string) {
   return requestJson<SectionsResponse>(
     '/api/sections',
+    {method: 'GET'},
+    token,
+  );
+}
+
+export function fetchSectionProducts(token: string, sectionId: string) {
+  return requestJson<SectionProductsResponse>(
+    `/api/sections/${encodeURIComponent(sectionId)}/products`,
     {method: 'GET'},
     token,
   );

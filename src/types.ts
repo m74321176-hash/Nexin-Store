@@ -1,5 +1,11 @@
 export type Theme = 'light' | 'dark';
-export type BottomTab = 'home' | 'account' | 'orders' | 'deposit' | 'notifications';
+export type BottomTab =
+  | 'home'
+  | 'account'
+  | 'orders'
+  | 'deposit'
+  | 'deposit-history'
+  | 'notifications';
 export type AuthMode = 'login' | 'signup' | 'forgot-password';
 
 export interface UserProfile {
@@ -61,6 +67,62 @@ export interface SectionsResponse {
   catalogRevision?: number;
   updatedAt?: string;
   sections: StoreSection[];
+}
+
+export interface ProductDynamicField {
+  name: string;
+  label: string;
+  placeholder?: string;
+  required: boolean;
+  type?: string;
+}
+
+export interface ProductPackageItem {
+  id: number;
+  gameId: number | null;
+  sectionId: string;
+  sectionName: string;
+  gameName: string;
+  name: string;
+  price: number;
+  available: boolean;
+  availability: string;
+  availabilityLabel: string;
+  isActive: number;
+  isAmount: boolean;
+  minQty: number;
+  maxQty: number;
+  imageUrl: string;
+  chargingMethod: string;
+  dynamicFields: ProductDynamicField[];
+}
+
+export interface ProductGroup {
+  groupId: string;
+  gameId: number | null;
+  sectionId: string;
+  sectionName: string;
+  name: string;
+  imageUrl: string;
+  chargingMethod: string;
+  dynamicFields: ProductDynamicField[];
+  packagesCount: number;
+  availablePackagesCount: number;
+  unavailablePackagesCount: number;
+  minPrice: number;
+  packages: ProductPackageItem[];
+}
+
+export interface SectionProductsResponse {
+  error: boolean;
+  catalogRevision?: number;
+  updatedAt?: string;
+  section: StoreSection;
+  count: number;
+  availableCount: number;
+  unavailableCount: number;
+  products: ProductPackageItem[];
+  groupedProducts: ProductGroup[];
 }
 
 export interface PaymentMethodField {
