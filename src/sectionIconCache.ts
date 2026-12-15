@@ -1,6 +1,7 @@
-const ICON_CACHE_NAME = 'nexin-section-icons-v1';
+const ICON_CACHE_NAME = 'nexin-section-icons-v2';
+const LEGACY_ICON_CACHE_NAME = 'nexin-section-icons-v1';
 const IDB_NAME = 'nexin-asset-cache';
-const IDB_VERSION = 1;
+const IDB_VERSION = 2;
 const IDB_STORE_NAME = 'section_icons';
 
 const memoryObjectUrls = new Map<string, string>();
@@ -9,6 +10,10 @@ const decodedUrls = new Set<string>();
 const inFlightLoads = new Map<string, Promise<string>>();
 
 let sharedCachePromise: Promise<Cache | null> | null = null;
+
+if (typeof window !== 'undefined' && 'caches' in window) {
+  void window.caches.delete(LEGACY_ICON_CACHE_NAME).catch(() => {});
+}
 
 function toAbsoluteUrl(assetUrl: string): string {
   if (typeof window === 'undefined') return assetUrl;
@@ -24,6 +29,7 @@ function warmDecodedImage(assetUrl: string, resolvedUrl: string): void {
   if (decodedImages.has(assetUrl)) return;
   const img = new Image();
   img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
   img.onload = () => {
     decodedUrls.add(assetUrl);
     decodedUrls.add(resolvedUrl);
@@ -73,9 +79,10 @@ function openIconIdb(): Promise<IDBDatabase | null> {
       const request = window.indexedDB.open(IDB_NAME, IDB_VERSION);
       request.onupgradeneeded = () => {
         const db = request.result;
-        if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
-          db.createObjectStore(IDB_STORE_NAME, {keyPath: 'url'});
+        if (db.objectStoreNames.contains(IDB_STORE_NAME)) {
+          db.deleteObjectStore(IDB_STORE_NAME);
         }
+        db.createObjectStore(IDB_STORE_NAME, {keyPath: 'url'});
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => resolve(null);
@@ -168,6 +175,18 @@ async function loadAndCacheIcon(assetUrl: string): Promise<string> {
   }
 
   const absUrl = toAbsoluteUrl(assetUrl);
+
+  let isSameOrigin = false;
+  try {
+    isSameOrigin = new URL(absUrl).origin === window.location.origin;
+  } catch {
+    isSameOrigin = false;
+  }
+
+  if (!isSameOrigin) {
+    warmDecodedImage(assetUrl, assetUrl);
+    return assetUrl;
+  }
 
   // 1. Try persistent Cache API first
   const cache = await openCacheStorage();

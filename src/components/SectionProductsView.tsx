@@ -29,7 +29,11 @@ import type {
   StoreSection,
 } from '../types';
 
-const PRODUCTS_CACHE_PREFIX = 'nexin-section-products-v2:';
+const PRODUCTS_CACHE_PREFIX = 'nexin-section-products-v3:';
+const LEGACY_PRODUCTS_CACHE_PREFIXES = [
+  'nexin-section-products-v1:',
+  'nexin-section-products-v2:',
+];
 const memorySectionProducts = new Map<string, ProductGroup[]>();
 
 export function clearCachedSectionProducts(): void {
@@ -42,7 +46,30 @@ export function clearCachedSectionProducts(): void {
       if (
         key &&
         (key.startsWith(PRODUCTS_CACHE_PREFIX) ||
-          key.startsWith('nexin-section-products-v1:'))
+          LEGACY_PRODUCTS_CACHE_PREFIXES.some((prefix) =>
+            key.startsWith(prefix),
+          ))
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function purgeLegacySectionProductsCache(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i);
+      if (
+        key &&
+        LEGACY_PRODUCTS_CACHE_PREFIXES.some((prefix) => key.startsWith(prefix))
       ) {
         keysToRemove.push(key);
       }
@@ -59,6 +86,7 @@ function readCachedSectionProducts(sectionId: string): ProductGroup[] {
   const inMem = memorySectionProducts.get(sectionId);
   if (inMem) return inMem;
   if (typeof window === 'undefined') return [];
+  purgeLegacySectionProductsCache();
   try {
     const raw = window.localStorage.getItem(
       `${PRODUCTS_CACHE_PREFIX}${sectionId}`,

@@ -1642,8 +1642,15 @@ interface CachedSectionsPayload {
   }>;
 }
 
+const PRODUCT_ICON_PIPELINE_VERSION = 2;
+const SC_MTN_FALLBACK_WEBP_SHA256 =
+  'f7175c483f9c695ba91ba299a1279a57ec4000d4e2b86b2ffdf5153170fa2486';
+const SC_GENERIC_SVG_PLACEHOLDER_SHA256 =
+  '17e6f0367fd0ae6c475fa0e57d247c12eb5ab852ac4180ec3a120d145926c871';
+
 interface CachedSectionProductsPayload {
   error: false;
+  iconPipelineVersion?: number;
   catalogRevision?: number;
   updatedAt?: string;
   section: {
@@ -2020,29 +2027,54 @@ async function fetchAndCacheSectionProductsFromSc(
     }
   })();
 
-  function resolveProductImageUrl(
-    raw: unknown,
-    fallbackSectionId: string,
-    fallbackGameId: number | null,
-  ): string {
-    let resolved = '';
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim();
-      if (trimmed) {
-        if (trimmed.startsWith('/') && baseOrigin) {
-          resolved = sanitizeHttpUrl(`${baseOrigin}${trimmed}`);
-        } else {
-          resolved = sanitizeHttpUrl(trimmed);
-        }
+  function normalizeLookupName(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
+  function normalizeLooseLookupName(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    return raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function isScIconEndpointUrl(urlStr: string): boolean {
+    if (!urlStr) return false;
+    if (urlStr.startsWith('/api/product-icon?')) {
+      try {
+        const inner = new URL(urlStr, 'http://localhost').searchParams.get('url') || '';
+        return /\/api\/icons\//i.test(new URL(inner).pathname);
+      } catch {
+        return false;
       }
     }
-
-    if (!resolved && fallbackGameId !== null && baseOrigin) {
-      resolved = sanitizeHttpUrl(
-        `${baseOrigin}/api/icons/${encodeURIComponent(fallbackSectionId)}/${fallbackGameId}`,
+    try {
+      const parsed = new URL(urlStr);
+      return Boolean(
+        baseOrigin &&
+          parsed.origin === baseOrigin &&
+          /^\/api\/icons\//i.test(parsed.pathname),
       );
+    } catch {
+      return false;
     }
+  }
 
+  function normalizeCandidateImageUrl(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+
+    let resolved = '';
+    if (trimmed.startsWith('/') && baseOrigin) {
+      resolved = sanitizeHttpUrl(`${baseOrigin}${trimmed}`);
+    } else {
+      resolved = sanitizeHttpUrl(trimmed);
+    }
     if (!resolved) return '';
 
     try {
@@ -2054,6 +2086,183 @@ async function fetchAndCacheSectionProductsFromSc(
       // Keep sanitized URL if parsing fails
     }
     return resolved;
+  }
+
+  interface StorefrontImagesMap {
+    byProductId: Map<number, string>;
+    byGameName: Map<string, string>;
+    byGameNameLoose: Map<string, string>;
+    byPkgName: Map<string, string | null>;
+  }
+
+  async function fetchStorefrontImagesMap(): Promise<StorefrontImagesMap> {
+    const empty: StorefrontImagesMap = {
+      byProductId: new Map(),
+      byGameName: new Map(),
+      byGameNameLoose: new Map(),
+      byPkgName: new Map(),
+    };
+    if (!baseOrigin) return empty;
+
+    const candidateSections = Array.from(
+      new Set([
+        sectionId,
+        ...(sectionId === 'games' ? ['game-charge'] : []),
+        ...(sectionId === 'apps' ? ['app-charge'] : []),
+      ]),
+    );
+
+    for (const candidateSec of candidateSections) {
+      try {
+        const sfRes = await fetch(
+          `${baseOrigin}/api/sections/${encodeURIComponent(candidateSec)}/products`,
+          {
+            method: 'GET',
+            headers: {Accept: 'application/json'},
+            signal: AbortSignal.timeout(10_000),
+          },
+        );
+        if (!sfRes.ok) continue;
+        const sfJson = (await sfRes.json().catch(() => null)) as {
+          apps?: Array<Record<string, unknown>>;
+          products?: Array<Record<string, unknown>>;
+          games?: Array<Record<string, unknown>>;
+        } | null;
+        if (!sfJson || typeof sfJson !== 'object') continue;
+
+        const list = Array.isArray(sfJson.apps)
+          ? sfJson.apps
+          : Array.isArray(sfJson.products)
+            ? sfJson.products
+            : Array.isArray(sfJson.games)
+              ? sfJson.games
+              : [];
+        if (list.length === 0) continue;
+
+        for (const entry of list) {
+          if (!entry || typeof entry !== 'object') continue;
+          const appImg = normalizeCandidateImageUrl(
+            entry.image ??
+              entry.imageUrl ??
+              entry.image_url ??
+              entry.icon ??
+              entry.icon_url ??
+              entry.thumbnail ??
+              entry.logo,
+          );
+          const appGameName = String(
+            entry.gameName ?? entry.game_name ?? entry.name ?? '',
+          );
+          if (appImg) {
+            const normGame = normalizeLookupName(appGameName);
+            const looseGame = normalizeLooseLookupName(appGameName);
+            if (normGame && !empty.byGameName.has(normGame)) {
+              empty.byGameName.set(normGame, appImg);
+            }
+            if (looseGame && !empty.byGameNameLoose.has(looseGame)) {
+              empty.byGameNameLoose.set(looseGame, appImg);
+            }
+          }
+
+          const pkgs = Array.isArray(entry.packages) ? entry.packages : [];
+          for (const pkg of pkgs) {
+            if (!pkg || typeof pkg !== 'object') continue;
+            const p = pkg as Record<string, unknown>;
+            const pkgImg =
+              normalizeCandidateImageUrl(
+                p.image ??
+                  p.imageUrl ??
+                  p.image_url ??
+                  p.icon ??
+                  p.icon_url ??
+                  p.thumbnail ??
+                  p.logo,
+              ) || appImg;
+            if (!pkgImg) continue;
+
+            const pid = Number(
+              p.supplierProductId ?? p.supplier_product_id ?? p.id ?? 0,
+            );
+            if (Number.isSafeInteger(pid) && pid > 0 && !empty.byProductId.has(pid)) {
+              empty.byProductId.set(pid, pkgImg);
+            }
+
+            const pGameName = normalizeLookupName(
+              p.gameName ?? p.game_name ?? appGameName,
+            );
+            const pGameLoose = normalizeLooseLookupName(
+              p.gameName ?? p.game_name ?? appGameName,
+            );
+            if (pGameName && !empty.byGameName.has(pGameName)) {
+              empty.byGameName.set(pGameName, pkgImg);
+            }
+            if (pGameLoose && !empty.byGameNameLoose.has(pGameLoose)) {
+              empty.byGameNameLoose.set(pGameLoose, pkgImg);
+            }
+
+            const pName = normalizeLookupName(p.name);
+            if (pName) {
+              const existingPkgImg = empty.byPkgName.get(pName);
+              if (existingPkgImg === undefined) {
+                empty.byPkgName.set(pName, pkgImg);
+              } else if (existingPkgImg !== pkgImg) {
+                empty.byPkgName.set(pName, null);
+              }
+            }
+          }
+        }
+
+        if (
+          empty.byProductId.size > 0 ||
+          empty.byGameName.size > 0 ||
+          empty.byPkgName.size > 0
+        ) {
+          break;
+        }
+      } catch {
+        // Ignore storefront lookup errors and fall back to partner API image fields
+      }
+    }
+
+    return empty;
+  }
+
+  const storefrontImages = await fetchStorefrontImagesMap();
+
+  function resolveProductImageUrl(
+    raw: unknown,
+    productId: number,
+    gameName: string,
+    productName: string,
+  ): string {
+    const directUrl = normalizeCandidateImageUrl(raw);
+    const byPkgMatch = storefrontImages.byPkgName.get(
+      normalizeLookupName(productName),
+    );
+    const storefrontUrl =
+      (Number.isSafeInteger(productId) && productId > 0
+        ? storefrontImages.byProductId.get(productId)
+        : undefined) ??
+      storefrontImages.byGameName.get(normalizeLookupName(gameName)) ??
+      storefrontImages.byGameName.get(normalizeLookupName(productName)) ??
+      (typeof byPkgMatch === 'string' ? byPkgMatch : undefined) ??
+      storefrontImages.byGameNameLoose.get(normalizeLooseLookupName(gameName)) ??
+      storefrontImages.byGameNameLoose.get(normalizeLooseLookupName(productName)) ??
+      '';
+
+    if (storefrontUrl && !isScIconEndpointUrl(storefrontUrl)) {
+      return storefrontUrl;
+    }
+
+    if (directUrl && !isScIconEndpointUrl(directUrl)) {
+      return directUrl;
+    }
+
+    if (storefrontUrl) {
+      return storefrontUrl;
+    }
+
+    return directUrl;
   }
 
   const rawSection =
@@ -2175,9 +2384,10 @@ async function fetchAndCacheSectionProductsFromSc(
       );
 
       const itemSectionId = String(item.sectionId ?? normalizedSection.id);
+      const parsedProductId = Number(item.id ?? 0);
 
       return {
-        id: Number(item.id ?? 0),
+        id: parsedProductId,
         gameId: parsedGameId,
         sectionId: itemSectionId,
         sectionName: String(item.sectionName ?? normalizedSection.name),
@@ -2201,8 +2411,9 @@ async function fetchAndCacheSectionProductsFromSc(
             item.game_image ??
             item.thumbnail ??
             item.logo,
-          itemSectionId,
-          parsedGameId,
+          parsedProductId,
+          gameName,
+          productName,
         ),
         chargingMethod: String(
           item.chargingMethod ?? item.charging_method ?? '',
@@ -2254,7 +2465,11 @@ async function fetchAndCacheSectionProductsFromSc(
       };
       groupMap.set(groupKey, group);
     } else {
-      if (!group.imageUrl && pkg.imageUrl) {
+      if (
+        pkg.imageUrl &&
+        (!group.imageUrl ||
+          (isScIconEndpointUrl(group.imageUrl) && !isScIconEndpointUrl(pkg.imageUrl)))
+      ) {
         group.imageUrl = pkg.imageUrl;
       }
       if (!group.chargingMethod && pkg.chargingMethod) {
@@ -2272,7 +2487,10 @@ async function fetchAndCacheSectionProductsFromSc(
     const enrichedPackages = group.packages
       .map((pkg) => ({
         ...pkg,
-        imageUrl: pkg.imageUrl || group.imageUrl,
+        imageUrl:
+          pkg.imageUrl && !isScIconEndpointUrl(pkg.imageUrl)
+            ? pkg.imageUrl
+            : group.imageUrl || pkg.imageUrl,
         chargingMethod: pkg.chargingMethod || group.chargingMethod,
         dynamicFields:
           pkg.dynamicFields.length > 0
@@ -2392,6 +2610,7 @@ async function fetchAndCacheSectionProductsFromSc(
   const availableCount = normalizedProducts.filter((p) => p.available).length;
   const responsePayload: CachedSectionProductsPayload = {
     error: false,
+    iconPipelineVersion: PRODUCT_ICON_PIPELINE_VERSION,
     catalogRevision: payload.catalogRevision,
     updatedAt: payload.updatedAt,
     section: {
@@ -2562,13 +2781,17 @@ async function getCachedSectionProductsFirst(
   sectionId: string,
 ): Promise<CachedSectionProductsPayload> {
   const mem = memorySectionProductsCache.get(sectionId);
-  if (mem) {
+  if (mem && mem.iconPipelineVersion === PRODUCT_ICON_PIPELINE_VERSION) {
     return mem;
   }
   const dbCached = await readCatalogCache<CachedSectionProductsPayload>(
     `${CATALOG_CACHE_SECTION_PRODUCTS_PREFIX}${sectionId}`,
   );
-  if (dbCached && Array.isArray(dbCached.products)) {
+  if (
+    dbCached &&
+    Array.isArray(dbCached.products) &&
+    dbCached.iconPipelineVersion === PRODUCT_ICON_PIPELINE_VERSION
+  ) {
     memorySectionProductsCache.set(sectionId, dbCached);
     return dbCached;
   }
@@ -2873,6 +3096,7 @@ function startCatalogSyncScheduler(): void {
       ) {
         memoryPaymentMethodsCache = cachedPaymentMethods;
       }
+      let hasStaleSectionIcons = false;
       try {
         const db = await getDb();
         const sectionRows = await db.query(
@@ -2885,7 +3109,11 @@ function startCatalogSyncScheduler(): void {
           );
           const payload = row.payload as CachedSectionProductsPayload;
           if (secId && payload && Array.isArray(payload.products)) {
-            memorySectionProductsCache.set(secId, payload);
+            if (payload.iconPipelineVersion !== PRODUCT_ICON_PIPELINE_VERSION) {
+              hasStaleSectionIcons = true;
+            } else {
+              memorySectionProductsCache.set(secId, payload);
+            }
           }
         }
       } catch {
@@ -2903,7 +3131,8 @@ function startCatalogSyncScheduler(): void {
       const cacheMissing =
         !memorySectionsCache ||
         !memoryPaymentMethodsCache ||
-        memorySectionProductsCache.size === 0;
+        memorySectionProductsCache.size === 0 ||
+        hasStaleSectionIcons;
 
       if (cacheMissing || elapsedMs >= intervalMs) {
         scheduleNextCatalogSync(1_500);
@@ -3052,6 +3281,18 @@ async function startServer() {
       if (buf.length === 0 || buf.length > 10 * 1024 * 1024) {
         res.status(404).end();
         return;
+      }
+
+      if (/^\/api\/icons\//i.test(parsed.pathname)) {
+        const bufHash = crypto.createHash('sha256').update(buf).digest('hex');
+        if (
+          (bufHash === SC_MTN_FALLBACK_WEBP_SHA256 &&
+            !/^\/api\/icons\/mtn/i.test(parsed.pathname)) ||
+          bufHash === SC_GENERIC_SVG_PLACEHOLDER_SHA256
+        ) {
+          res.status(404).end();
+          return;
+        }
       }
 
       res.setHeader('Content-Type', contentType);
