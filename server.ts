@@ -10,6 +10,12 @@ import {
   withTransaction,
   type SchemaVerificationResult,
 } from './src/server/db.ts';
+import {applyProfitMargin} from './src/format.ts';
+import type {
+  ProfitMarginMode,
+  ProfitMarginSettings,
+  ProfitMarginTier,
+} from './src/types.ts';
 
 interface AuthenticatedUser {
   id: number;
@@ -1145,9 +1151,159 @@ const MIN_CATALOG_SYNC_INTERVAL_MINUTES = 1;
 const MAX_CATALOG_SYNC_INTERVAL_MINUTES = 10080;
 const CATALOG_SYNC_INTERVAL_SETTING_KEY = 'catalog_sync_interval_minutes';
 const CATALOG_SYNC_STATE_SETTING_KEY = 'catalog_sync_state';
+const PROFIT_MARGIN_SETTING_KEY = 'profit_margin_settings';
 const CATALOG_CACHE_SECTIONS_KEY = 'sections';
 const CATALOG_CACHE_PAYMENT_METHODS_KEY = 'payment-methods';
 const CATALOG_CACHE_SECTION_PRODUCTS_PREFIX = 'section-products:';
+
+const DEFAULT_PROFIT_MARGIN_SETTINGS: ProfitMarginSettings = {
+  mode: 'fixed',
+  fixedPercent: 0,
+  tiers: [{id: 'tier-1', minPrice: 0, maxPrice: 1000, percent: 15}],
+  updatedAt: null,
+};
+
+let memoryProfitMarginSettings: ProfitMarginSettings | null = null;
+
+function sortProfitMarginTiers(tiers: ProfitMarginTier[]): ProfitMarginTier[] {
+  return [...tiers].sort((a, b) => {
+    if (a.minPrice !== b.minPrice) return a.minPrice - b.minPrice;
+    const aMax = a.maxPrice ?? Number.POSITIVE_INFINITY;
+    const bMax = b.maxPrice ?? Number.POSITIVE_INFINITY;
+    return aMax - bMax;
+  });
+}
+
+function normalizeProfitMarginSettings(raw: unknown): ProfitMarginSettings {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ...DEFAULT_PROFIT_MARGIN_SETTINGS,
+      tiers: DEFAULT_PROFIT_MARGIN_SETTINGS.tiers.map((t) => ({...t})),
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const mode: ProfitMarginMode = obj.mode === 'tiered' ? 'tiered' : 'fixed';
+  const rawFixed = Number(obj.fixedPercent ?? 0);
+  const fixedPercent =
+    Number.isFinite(rawFixed) && rawFixed >= 0 && rawFixed <= 10000
+      ? roundSypAmount(rawFixed, 6)
+      : 0;
+
+  const rawTiers = Array.isArray(obj.tiers) ? obj.tiers : [];
+  const normalizedTiers: ProfitMarginTier[] = [];
+  for (let i = 0; i < rawTiers.length; i += 1) {
+    const item = rawTiers[i];
+    if (!item || typeof item !== 'object') continue;
+    const t = item as Record<string, unknown>;
+    const minPrice = Number(t.minPrice);
+    const hasMax =
+      t.maxPrice !== null && t.maxPrice !== undefined && t.maxPrice !== '';
+    const maxPrice = hasMax ? Number(t.maxPrice) : null;
+    const percent = Number(t.percent);
+    if (!Number.isFinite(minPrice) || minPrice < 0) continue;
+    if (maxPrice !== null && (!Number.isFinite(maxPrice) || maxPrice < minPrice)) {
+      continue;
+    }
+    if (!Number.isFinite(percent) || percent < 0 || percent > 10000) continue;
+
+    const id =
+      typeof t.id === 'string' && t.id.trim()
+        ? t.id.trim().slice(0, 64)
+        : `tier-${i + 1}`;
+
+    normalizedTiers.push({
+      id,
+      minPrice: roundSypAmount(minPrice, 10),
+      maxPrice: maxPrice !== null ? roundSypAmount(maxPrice, 10) : null,
+      percent: roundSypAmount(percent, 6),
+    });
+  }
+
+  return {
+    mode,
+    fixedPercent,
+    tiers: sortProfitMarginTiers(normalizedTiers),
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : null,
+  };
+}
+
+async function getProfitMarginSettings(): Promise<ProfitMarginSettings> {
+  if (memoryProfitMarginSettings) {
+    return memoryProfitMarginSettings;
+  }
+  try {
+    const db = await getDb();
+    const res = await db.query(
+      `SELECT value, updated_at FROM app_settings WHERE key = $1 LIMIT 1`,
+      [PROFIT_MARGIN_SETTING_KEY],
+    );
+    if (res.rows.length > 0) {
+      const parsed = JSON.parse(String(res.rows[0].value)) as Record<
+        string,
+        unknown
+      >;
+      const normalized = normalizeProfitMarginSettings({
+        ...parsed,
+        updatedAt: res.rows[0].updated_at
+          ? new Date(String(res.rows[0].updated_at)).toISOString()
+          : parsed?.updatedAt ?? null,
+      });
+      memoryProfitMarginSettings = normalized;
+      return normalized;
+    }
+    const fallback: ProfitMarginSettings = {
+      ...DEFAULT_PROFIT_MARGIN_SETTINGS,
+      tiers: DEFAULT_PROFIT_MARGIN_SETTINGS.tiers.map((t) => ({...t})),
+    };
+    memoryProfitMarginSettings = fallback;
+    return fallback;
+  } catch (err) {
+    if (!(err instanceof DatabaseNotConfiguredError)) {
+      console.warn('Failed to read profit margin settings from DB:', err);
+    }
+    return {
+      ...DEFAULT_PROFIT_MARGIN_SETTINGS,
+      tiers: DEFAULT_PROFIT_MARGIN_SETTINGS.tiers.map((t) => ({...t})),
+    };
+  }
+}
+
+function applyProfitMarginToSectionProductsPayload(
+  payload: CachedSectionProductsPayload,
+  settings: ProfitMarginSettings,
+): CachedSectionProductsPayload {
+  const products = payload.products.map((prod) => {
+    const supplierPrice = Number(prod.price ?? 0);
+    return {
+      ...prod,
+      price: applyProfitMargin(supplierPrice, settings),
+    };
+  });
+
+  const groupedProducts = payload.groupedProducts.map((group) => {
+    const packages = group.packages.map((pkg) => {
+      const supplierPrice = Number(pkg.price ?? 0);
+      return {
+        ...pkg,
+        price: applyProfitMargin(supplierPrice, settings),
+      };
+    });
+    const prices = packages
+      .map((p) => Number(p.price ?? 0))
+      .filter((p) => Number.isFinite(p) && p > 0);
+    return {
+      ...group,
+      minPrice: prices.length > 0 ? Math.min(...prices) : 0,
+      packages,
+    };
+  });
+
+  return {
+    ...payload,
+    products,
+    groupedProducts,
+  };
+}
 
 interface CatalogSyncCounts {
   sections: number;
@@ -2394,6 +2550,7 @@ function startCatalogSyncScheduler(): void {
       const {intervalMinutes, state} = await readCatalogSyncSettingsFromDb();
       configuredSyncIntervalMinutes = intervalMinutes;
       memorySyncState = state;
+      await getProfitMarginSettings().catch(() => {});
 
       // Pre-warm memory caches from PostgreSQL immediately on boot
       const [cachedSections, cachedPaymentMethods] = await Promise.all([
@@ -2596,7 +2753,8 @@ async function startServer() {
         }
 
         const cached = await getCachedSectionProductsFirst(sectionId);
-        res.json(cached);
+        const profitSettings = await getProfitMarginSettings();
+        res.json(applyProfitMarginToSectionProductsPayload(cached, profitSettings));
       } catch (err) {
         if (err instanceof ScUpstreamError) {
           res.status(err.statusCode).json({error: err.message});
@@ -2725,7 +2883,9 @@ async function startServer() {
         }
       }
 
-      const unitPrice = roundSypAmount(Number(pkgRow.price ?? 0), 10);
+      const supplierUnitPrice = roundSypAmount(Number(pkgRow.price ?? 0), 10);
+      const profitSettings = await getProfitMarginSettings();
+      const unitPrice = applyProfitMargin(supplierUnitPrice, profitSettings);
       const totalCostSyp = roundSypAmount(unitPrice * qtyRaw, 10);
       if (!Number.isFinite(totalCostSyp) || totalCostSyp <= 0) {
         res.status(400).json({error: 'سعر الباقة غير صالح'});
@@ -4341,6 +4501,159 @@ async function startServer() {
               : finalState.lastStatus === 'partial'
                 ? 'تمت المزامنة بشكل جزئي مع تعذر تحديث بعض العناصر.'
                 : finalState.lastError || 'تعذرت المزامنة الحالية.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/profit-margin',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const settings = await getProfitMarginSettings();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({settings});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.put(
+    '/api/admin/profit-margin',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const body =
+          req.body && typeof req.body === 'object'
+            ? (req.body as Record<string, unknown>)
+            : {};
+
+        const mode =
+          body.mode === 'fixed' || body.mode === 'tiered' ? body.mode : null;
+        if (!mode) {
+          res.status(400).json({
+            error: 'وضع نسبة الربح غير صالح (ثابتة أو شرائح أسعار).',
+          });
+          return;
+        }
+
+        const rawFixedPercent = Number(body.fixedPercent ?? 0);
+        if (
+          !Number.isFinite(rawFixedPercent) ||
+          rawFixedPercent < 0 ||
+          rawFixedPercent > 10000
+        ) {
+          res.status(400).json({
+            error: 'يرجى إدخال نسبة ربح موحدة صالحة بين 0 و 10000%.',
+          });
+          return;
+        }
+
+        if (!Array.isArray(body.tiers)) {
+          res.status(400).json({error: 'قائمة شرائح الأسعار غير صالحة.'});
+          return;
+        }
+
+        if (body.tiers.length > 100) {
+          res.status(400).json({
+            error: 'الحد الأقصى لعدد شرائح الأسعار هو 100 شريحة.',
+          });
+          return;
+        }
+
+        const validatedTiers: ProfitMarginTier[] = [];
+        for (let i = 0; i < body.tiers.length; i += 1) {
+          const item = body.tiers[i];
+          if (!item || typeof item !== 'object') {
+            res.status(400).json({
+              error: `بيانات الشريحة رقم ${i + 1} غير صالحة.`,
+            });
+            return;
+          }
+          const t = item as Record<string, unknown>;
+          const minPrice = Number(t.minPrice);
+          const hasMax =
+            t.maxPrice !== null &&
+            t.maxPrice !== undefined &&
+            t.maxPrice !== '';
+          const maxPrice = hasMax ? Number(t.maxPrice) : null;
+          const percent = Number(t.percent);
+
+          if (!Number.isFinite(minPrice) || minPrice < 0) {
+            res.status(400).json({
+              error: `الحد الأدنى للسعر في الشريحة رقم ${i + 1} يجب أن يكون 0 أو أكثر.`,
+            });
+            return;
+          }
+          if (
+            maxPrice !== null &&
+            (!Number.isFinite(maxPrice) || maxPrice < minPrice)
+          ) {
+            res.status(400).json({
+              error: `الحد الأعلى للسعر في الشريحة رقم ${i + 1} يجب أن يكون أكبر من أو يساوي الحد الأدنى.`,
+            });
+            return;
+          }
+          if (!Number.isFinite(percent) || percent < 0 || percent > 10000) {
+            res.status(400).json({
+              error: `نسبة الربح في الشريحة رقم ${i + 1} يجب أن تكون بين 0 و 10000%.`,
+            });
+            return;
+          }
+
+          const tierId =
+            typeof t.id === 'string' && t.id.trim()
+              ? t.id.trim().slice(0, 64)
+              : `tier-${crypto.randomUUID().slice(0, 8)}`;
+
+          validatedTiers.push({
+            id: tierId,
+            minPrice: roundSypAmount(minPrice, 10),
+            maxPrice: maxPrice !== null ? roundSypAmount(maxPrice, 10) : null,
+            percent: roundSypAmount(percent, 6),
+          });
+        }
+
+        if (mode === 'tiered' && validatedTiers.length === 0) {
+          res.status(400).json({
+            error: 'يرجى إضافة شريحة سعر واحدة على الأقل عند اختيار نظام الشرائح.',
+          });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const nextSettings: ProfitMarginSettings = {
+          mode,
+          fixedPercent: roundSypAmount(rawFixedPercent, 6),
+          tiers: sortProfitMarginTiers(validatedTiers),
+          updatedAt: nowIso,
+        };
+
+        const db = await getDb();
+        await db.query(
+          `
+          INSERT INTO app_settings (key, value, updated_at)
+          VALUES ($1, $2, NOW())
+          ON CONFLICT (key) DO UPDATE SET
+            value = EXCLUDED.value,
+            updated_at = NOW()
+          `,
+          [PROFIT_MARGIN_SETTING_KEY, JSON.stringify(nextSettings)],
+        );
+
+        memoryProfitMarginSettings = nextSettings;
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          settings: nextSettings,
+          message:
+            mode === 'fixed'
+              ? `تم حفظ نسبة الربح الثابتة (${nextSettings.fixedPercent}%) وتطبيقها على المتجر بنجاح.`
+              : `تم حفظ ${nextSettings.tiers.length} شريحة أسعار وتطبيقها على المتجر بنجاح.`,
         });
       } catch (err) {
         next(err);

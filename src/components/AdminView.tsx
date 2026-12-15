@@ -21,6 +21,7 @@ import {
 } from '../api';
 import {AdminMerchantTab} from './AdminMerchantTab';
 import {AdminOrdersTab} from './AdminOrdersTab';
+import {AdminProfitTab} from './AdminProfitTab';
 import {AdminSyncTab} from './AdminSyncTab';
 import {AdminUsersTab} from './AdminUsersTab';
 import {formatSypAmount} from '../format';
@@ -38,7 +39,13 @@ interface AdminViewProps {
   onExitAdmin: () => void;
 }
 
-type AdminSectionTab = 'deposits' | 'orders' | 'users' | 'merchant' | 'sync';
+type AdminSectionTab =
+  | 'deposits'
+  | 'orders'
+  | 'users'
+  | 'merchant'
+  | 'profit'
+  | 'sync';
 type StatusFilter = 'all' | 'pending' | 'approved' | 'rejected';
 
 function getStatusInfo(status: DepositStatus) {
@@ -564,6 +571,19 @@ export function AdminView({
               <button
                 type="button"
                 role="tab"
+                aria-selected={activeSectionTab === 'profit'}
+                onClick={() => setActiveSectionTab('profit')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'profit'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                نسبة الربح
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={activeSectionTab === 'sync'}
                 onClick={() => setActiveSectionTab('sync')}
                 className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
@@ -590,6 +610,12 @@ export function AdminView({
               />
             ) : activeSectionTab === 'merchant' ? (
               <AdminMerchantTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : activeSectionTab === 'profit' ? (
+              <AdminProfitTab
                 authToken={authToken}
                 adminToken={adminToken}
                 onSessionExpired={handleAdminSessionExpired}

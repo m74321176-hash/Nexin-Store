@@ -1,3 +1,5 @@
+import type {ProfitMarginSettings, ProfitMarginTier} from './types';
+
 export function roundSypAmount(value: number, decimals = 10): number {
   if (!Number.isFinite(value)) return 0;
   const fixed = Number(value.toFixed(decimals));
@@ -26,3 +28,50 @@ export function formatSypAmount(value: number): string {
     maximumFractionDigits: 10,
   });
 }
+
+export function resolveProfitMarginForPrice(
+  supplierPrice: number,
+  settings: ProfitMarginSettings,
+): {percent: number; matchedTier: ProfitMarginTier | null} {
+  if (!Number.isFinite(supplierPrice) || supplierPrice <= 0) {
+    return {percent: 0, matchedTier: null};
+  }
+
+  if (settings.mode === 'tiered') {
+    const sortedTiers = [...settings.tiers].sort((a, b) => {
+      if (a.minPrice !== b.minPrice) return a.minPrice - b.minPrice;
+      const aMax = a.maxPrice ?? Number.POSITIVE_INFINITY;
+      const bMax = b.maxPrice ?? Number.POSITIVE_INFINITY;
+      return aMax - bMax;
+    });
+
+    for (const tier of sortedTiers) {
+      const minOk = supplierPrice >= tier.minPrice;
+      const maxOk = tier.maxPrice === null || supplierPrice <= tier.maxPrice;
+      if (minOk && maxOk) {
+        const pct =
+          Number.isFinite(tier.percent) && tier.percent >= 0 ? tier.percent : 0;
+        return {percent: pct, matchedTier: tier};
+      }
+    }
+    return {percent: 0, matchedTier: null};
+  }
+
+  const fixed =
+    Number.isFinite(settings.fixedPercent) && settings.fixedPercent >= 0
+      ? settings.fixedPercent
+      : 0;
+  return {percent: fixed, matchedTier: null};
+}
+
+export function applyProfitMargin(
+  supplierPrice: number,
+  settings: ProfitMarginSettings,
+): number {
+  if (!Number.isFinite(supplierPrice) || supplierPrice <= 0) {
+    return 0;
+  }
+  const {percent} = resolveProfitMarginForPrice(supplierPrice, settings);
+  return roundSypAmount(supplierPrice * (1 + percent / 100), 10);
+}
+

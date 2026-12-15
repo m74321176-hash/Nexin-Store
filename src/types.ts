@@ -344,3 +344,24 @@ export interface AdminSyncStatusResponse {
   message?: string;
 }
 
+export type ProfitMarginMode = 'fixed' | 'tiered';
+
+export interface ProfitMarginTier {
+  id: string;
+  minPrice: number;
+  maxPrice: number | null;
+  percent: number;
+}
+
+export interface ProfitMarginSettings {
+  mode: ProfitMarginMode;
+  fixedPercent: number;
+  tiers: ProfitMarginTier[];
+  updatedAt?: string | null;
+}
+
+export interface AdminProfitMarginResponse {
+  settings: ProfitMarginSettings;
+  message?: string;
+}
+

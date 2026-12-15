@@ -3,6 +3,7 @@ import type {
   AdminDepositsResponse,
   AdminMerchantAccountResponse,
   AdminOrdersResponse,
+  AdminProfitMarginResponse,
   AdminStatusResponse,
   AdminSyncStatusResponse,
   AdminUsersResponse,
@@ -10,6 +11,7 @@ import type {
   CreateOrderResponse,
   DepositItem,
   PaymentMethodsResponse,
+  ProfitMarginSettings,
   SectionProductsResponse,
   SectionsResponse,
   SyncOrdersResponse,
@@ -377,6 +379,36 @@ export function runAdminSyncNow(
     {
       method: 'POST',
       headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminProfitMargin(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminProfitMarginResponse>(
+    '/api/admin/profit-margin',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function updateAdminProfitMargin(
+  payload: Pick<ProfitMarginSettings, 'mode' | 'fixedPercent' | 'tiers'>,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminProfitMarginResponse>(
+    '/api/admin/profit-margin',
+    {
+      method: 'PUT',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload),
     },
     authToken,
   );
