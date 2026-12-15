@@ -13,7 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  claimAdminPasscode,
+  claimAdminPin,
   fetchAdminDeposits,
   fetchAdminStatus,
   loginAdmin,
@@ -29,6 +29,7 @@ import type {
 
 interface AdminViewProps {
   theme: Theme;
+  authToken: string | null;
   onToggleTheme: () => void;
   onExitAdmin: () => void;
 }
@@ -76,13 +77,21 @@ function formatDate(iso: string): string {
   }).format(date);
 }
 
-export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
+export function AdminView({
+  theme,
+  authToken,
+  onToggleTheme,
+  onExitAdmin,
+}: AdminViewProps) {
   const [statusLoading, setStatusLoading] = useState(true);
+  const [authorized, setAuthorized] = useState(false);
+  const [requiresUserLogin, setRequiresUserLogin] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
+  const [adminToken, setAdminToken] = useState<string | null>(null);
 
-  const [passcode, setPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
+  const [pin, setPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -107,33 +116,41 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
 
   const isDark = theme === 'dark';
 
-  const loadDeposits = useCallback(async () => {
-    setListLoading(true);
-    setListError(null);
-    try {
-      const res = await fetchAdminDeposits();
-      setDeposits(res.deposits);
-      setCounts(res.counts);
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'تعذر جلب طلبات الإيداع';
-      setListError(msg);
-      if (msg.includes('تسجيل الدخول')) {
-        setAuthenticated(false);
+  const loadDeposits = useCallback(
+    async (overrideAdminToken?: string | null) => {
+      setListLoading(true);
+      setListError(null);
+      const tokenToUse =
+        overrideAdminToken !== undefined ? overrideAdminToken : adminToken;
+      try {
+        const res = await fetchAdminDeposits(authToken, tokenToUse);
+        setDeposits(res.deposits);
+        setCounts(res.counts);
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'تعذر جلب طلبات الإيداع';
+        setListError(msg);
+        if (msg.includes('PIN') || msg.includes('جلسة')) {
+          setAuthenticated(false);
+        }
+      } finally {
+        setListLoading(false);
       }
-    } finally {
-      setListLoading(false);
-    }
-  }, []);
+    },
+    [authToken, adminToken],
+  );
 
   const checkStatus = useCallback(async () => {
     setStatusLoading(true);
+    setAuthError(null);
     try {
-      const res = await fetchAdminStatus();
+      const res = await fetchAdminStatus(authToken, adminToken);
+      setAuthorized(res.authorized);
+      setRequiresUserLogin(Boolean(res.requiresUserLogin));
       setNeedsSetup(res.needsSetup);
       setAuthenticated(res.authenticated);
-      if (res.authenticated) {
-        await loadDeposits();
+      if (res.authorized && res.authenticated) {
+        await loadDeposits(adminToken);
       }
     } catch (err) {
       setAuthError(
@@ -142,7 +159,7 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
     } finally {
       setStatusLoading(false);
     }
-  }, [loadDeposits]);
+  }, [authToken, adminToken, loadDeposits]);
 
   useEffect(() => {
     void checkStatus();
@@ -151,27 +168,30 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
   async function handleClaimSubmit(event: FormEvent) {
     event.preventDefault();
     if (authBusy) return;
-    if (passcode.length < 8) {
-      setAuthError('كلمة المرور يجب أن تكون 8 أحرف على الأقل');
+    const trimmed = pin.trim();
+    if (trimmed.length < 4 || trimmed.length > 32) {
+      setAuthError('رمز PIN يجب أن يكون بين 4 و32 محرفاً');
       return;
     }
-    if (passcode !== confirmPasscode) {
-      setAuthError('كلمتا المرور غير متطابقتين');
+    if (trimmed !== confirmPin.trim()) {
+      setAuthError('رمزا PIN غير متطابقين');
       return;
     }
 
     setAuthBusy(true);
     setAuthError(null);
     try {
-      await claimAdminPasscode(passcode);
-      setPasscode('');
-      setConfirmPasscode('');
+      const res = await claimAdminPin(trimmed, authToken);
+      const nextAdminToken = res.adminToken ?? null;
+      setAdminToken(nextAdminToken);
+      setPin('');
+      setConfirmPin('');
       setNeedsSetup(false);
       setAuthenticated(true);
-      await loadDeposits();
+      await loadDeposits(nextAdminToken);
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'تعذر إعداد كلمة مرور لوحة التحكم',
+        err instanceof Error ? err.message : 'تعذر تعيين رمز PIN للوحة التحكم',
       );
     } finally {
       setAuthBusy(false);
@@ -180,18 +200,21 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
 
   async function handleLoginSubmit(event: FormEvent) {
     event.preventDefault();
-    if (authBusy || !passcode) return;
+    const trimmed = pin.trim();
+    if (authBusy || !trimmed) return;
 
     setAuthBusy(true);
     setAuthError(null);
     try {
-      await loginAdmin(passcode);
-      setPasscode('');
+      const res = await loginAdmin(trimmed, authToken);
+      const nextAdminToken = res.adminToken ?? null;
+      setAdminToken(nextAdminToken);
+      setPin('');
       setAuthenticated(true);
-      await loadDeposits();
+      await loadDeposits(nextAdminToken);
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'كلمة مرور لوحة التحكم غير صحيحة',
+        err instanceof Error ? err.message : 'رمز PIN غير صحيح',
       );
     } finally {
       setAuthBusy(false);
@@ -199,7 +222,8 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
   }
 
   async function handleAdminLogout() {
-    await logoutAdmin().catch(() => {});
+    await logoutAdmin(authToken, adminToken).catch(() => {});
+    setAdminToken(null);
     setAuthenticated(false);
     setDeposits([]);
     setVerifyNotice(null);
@@ -210,7 +234,7 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
     setVerifyingId(depositId);
     setVerifyNotice(null);
     try {
-      const res = await verifyAdminDeposit(depositId);
+      const res = await verifyAdminDeposit(depositId, authToken, adminToken);
       setDeposits((prev) =>
         prev.map((item) =>
           item.depositId === depositId ? res.deposit : item,
@@ -227,7 +251,7 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
               : 'error',
         text: res.message,
       });
-      await loadDeposits();
+      await loadDeposits(adminToken);
     } catch (err) {
       setVerifyNotice({
         type: 'error',
@@ -338,6 +362,43 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
               جارٍ تحميل لوحة التحكم...
             </p>
           </div>
+        ) : !authorized ? (
+          <div className="w-full max-w-md mx-auto flex-1 flex flex-col justify-center">
+            <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
+              <div className="inline-flex items-center gap-2 text-xs font-semibold text-[#9a6f1a] dark:text-[#d4af37] mb-2">
+                <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+                <span>صلاحية الوصول</span>
+              </div>
+              <h2 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                الوصول إلى لوحة التحكم مقيّد
+              </h2>
+              <p className="mt-2 text-xs leading-relaxed text-[#655942] dark:text-[#a89f8d]">
+                {requiresUserLogin
+                  ? 'يرجى تسجيل الدخول بحساب الإدارة المعيّن أولاً للتمكن من فتح لوحة التحكم.'
+                  : 'هذه اللوحة متاحة فقط للحساب الإداري المعيّن في إعدادات البيئة.'}
+              </p>
+            </div>
+
+            {authError && (
+              <div
+                role="alert"
+                className="mt-5 flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            <div className="mt-6">
+              <button
+                type="button"
+                onClick={onExitAdmin}
+                className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 cursor-pointer transition-all"
+              >
+                العودة إلى المتجر
+              </button>
+            </div>
+          </div>
         ) : !authenticated ? (
           <div className="w-full max-w-md mx-auto flex-1 flex flex-col justify-center">
             <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
@@ -347,13 +408,13 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
               </div>
               <h2 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
                 {needsSetup
-                  ? 'تعيين كلمة مرور لوحة التحكم'
-                  : 'تسجيل دخول لوحة التحكم'}
+                  ? 'تعيين رمز PIN للوحة التحكم'
+                  : 'التحقق برمز PIN'}
               </h2>
               <p className="mt-1.5 text-xs text-[#655942] dark:text-[#a89f8d]">
                 {needsSetup
-                  ? 'أنشئ كلمة مرور خاصة بلوحة التحكم للبدء بالتحقق من طلبات الإيداع.'
-                  : 'أدخل كلمة مرور لوحة التحكم للوصول إلى طلبات الإيداع والتحقق منها.'}
+                  ? 'أنشئ رمز PIN خاص بلوحة التحكم لحماية الوصول إلى طلبات الإيداع.'
+                  : 'أدخل رمز PIN الخاص بلوحة التحكم للوصول إلى طلبات الإيداع والتحقق منها.'}
               </p>
             </div>
 
@@ -373,40 +434,46 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
             >
               <div>
                 <label
-                  htmlFor="admin-passcode"
+                  htmlFor="admin-pin"
                   className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5"
                 >
-                  كلمة المرور
+                  رمز PIN
                 </label>
                 <input
-                  id="admin-passcode"
+                  id="admin-pin"
                   type="password"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
                   required
-                  minLength={needsSetup ? 8 : 1}
+                  minLength={needsSetup ? 4 : 1}
+                  maxLength={32}
                   dir="ltr"
-                  value={passcode}
-                  onChange={(e) => setPasscode(e.target.value)}
-                  className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value)}
+                  className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm tracking-widest text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                 />
               </div>
 
               {needsSetup && (
                 <div>
                   <label
-                    htmlFor="admin-passcode-confirm"
+                    htmlFor="admin-pin-confirm"
                     className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5"
                   >
-                    تأكيد كلمة المرور
+                    تأكيد رمز PIN
                   </label>
                   <input
-                    id="admin-passcode-confirm"
+                    id="admin-pin-confirm"
                     type="password"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
                     required
-                    minLength={8}
+                    minLength={4}
+                    maxLength={32}
                     dir="ltr"
-                    value={confirmPasscode}
-                    onChange={(e) => setConfirmPasscode(e.target.value)}
-                    className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                    value={confirmPin}
+                    onChange={(e) => setConfirmPin(e.target.value)}
+                    className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm tracking-widest text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
                   />
                 </div>
               )}
@@ -523,7 +590,7 @@ export function AdminView({theme, onToggleTheme, onExitAdmin}: AdminViewProps) {
                 <button
                   type="button"
                   disabled={listLoading}
-                  onClick={loadDeposits}
+                  onClick={() => void loadDeposits()}
                   aria-label="تحديث القائمة"
                   className="inline-flex items-center gap-1.5 h-10 px-3.5 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer whitespace-nowrap shrink-0"
                 >

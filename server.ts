@@ -14,6 +14,7 @@ interface AuthenticatedUser {
   username: string;
   email: string;
   balanceSyp: number;
+  isAdmin: boolean;
   createdAt: string;
 }
 
@@ -22,7 +23,7 @@ interface AuthedRequest extends Request {
   tokenHash?: string;
 }
 
-interface AdminAuthedRequest extends Request {
+interface AdminAuthedRequest extends AuthedRequest {
   adminTokenHash?: string;
 }
 
@@ -55,20 +56,44 @@ const inFlightDepositTxIds = new Set<string>();
 const PRIMARY_FROM_ADDRESS = 'Nexin-Store <no-reply@nexin-store.top>';
 const TESTING_FALLBACK_FROM_ADDRESS = 'Nexin-Store <onboarding@resend.dev>';
 
+const ADMIN_PIN_MAX_ATTEMPTS = 5;
+const ADMIN_PIN_LOCK_MS = 10 * 60 * 1000;
+const adminPinAttemptMap = new Map<
+  number,
+  {count: number; lockedUntil: number}
+>();
+
+function stripWrappingQuotes(raw: string): string {
+  return raw.replace(/^["']+|["']+$/g, '').trim();
+}
+
 function getResendApiKey(): string {
   const raw = process.env.RESEND_API_KEY?.trim() ?? '';
   if (!raw) return '';
-  const unquoted = raw.replace(/^["']+|["']+$/g, '').trim();
+  const unquoted = stripWrappingQuotes(raw);
   return unquoted.replace(/^Bearer\s+/i, '').trim();
+}
+
+function getConfiguredAdminEmail(): string {
+  const raw = process.env.ADMIN_EMAIL?.trim() ?? '';
+  if (!raw) return '';
+  return stripWrappingQuotes(raw).toLowerCase();
+}
+
+function isUserAdminEmail(email: string | null | undefined): boolean {
+  const configured = getConfiguredAdminEmail();
+  if (!configured || !email) return false;
+  const normalized = email.trim().toLowerCase();
+  const a = Buffer.from(normalized, 'utf8');
+  const b = Buffer.from(configured, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 function getScConfig(): {baseUrl: string; apiKey: string} {
   const rawUrl = process.env.SC_URL?.trim() || 'https://www.sc-store.top/api/v1';
-  const baseUrl = rawUrl.replace(/^["']+|["']+$/g, '').trim().replace(/\/+$/, '');
+  const baseUrl = stripWrappingQuotes(rawUrl).replace(/\/+$/, '');
   const rawKey = process.env.SC_API?.trim() ?? '';
-  const apiKey = rawKey
-    .replace(/^["']+|["']+$/g, '')
-    .trim()
+  const apiKey = stripWrappingQuotes(rawKey)
     .replace(/^Bearer\s+/i, '')
     .trim();
   return {baseUrl, apiKey};
@@ -257,6 +282,7 @@ function mapUserRow(row: {
     username: row.username,
     email: row.email,
     balanceSyp: Number(row.balance_syp),
+    isAdmin: isUserAdminEmail(row.email),
     createdAt: new Date(row.created_at).toISOString(),
   };
 }
@@ -331,26 +357,151 @@ function mapAdminDepositRow(row: Record<string, unknown>) {
   };
 }
 
-async function getAdminPasscodeState(): Promise<{
-  envPasscode: string;
+async function getAdminPinState(): Promise<{
+  envPin: string;
   claimedHash: string | null;
   needsSetup: boolean;
 }> {
-  const envPasscode = process.env.ADMIN_PASSCODE?.trim() ?? '';
-  if (envPasscode) {
-    return {envPasscode, claimedHash: null, needsSetup: false};
+  const rawEnvPin =
+    process.env.ADMIN_PIN?.trim() || process.env.ADMIN_PASSCODE?.trim() || '';
+  const envPin = rawEnvPin ? stripWrappingQuotes(rawEnvPin) : '';
+  if (envPin) {
+    return {envPin, claimedHash: null, needsSetup: false};
   }
   const db = await getDb();
   const res = await db.query(
-    `SELECT value FROM app_settings WHERE key = 'admin_passcode_hash' LIMIT 1`,
+    `
+    SELECT key, value
+    FROM app_settings
+    WHERE key IN ('admin_pin_hash', 'admin_passcode_hash')
+    ORDER BY CASE WHEN key = 'admin_pin_hash' THEN 0 ELSE 1 END
+    LIMIT 1
+    `,
   );
   const claimedHash =
     res.rows.length > 0 ? String(res.rows[0].value ?? '') : null;
   return {
-    envPasscode: '',
+    envPin: '',
     claimedHash: claimedHash || null,
     needsSetup: !claimedHash,
   };
+}
+
+function extractAdminToken(req: Request): {
+  token: string;
+  source: 'header' | 'cookie';
+} | null {
+  const headerVal = String(req.headers['x-admin-token'] ?? '').trim();
+  if (headerVal.length > 0) {
+    return {token: headerVal, source: 'header'};
+  }
+  const cookieToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
+  if (cookieToken) {
+    return {token: cookieToken, source: 'cookie'};
+  }
+  return null;
+}
+
+async function resolveAuthenticatedUserSession(
+  req: Request,
+  res: Response,
+): Promise<{
+  user: AuthenticatedUser;
+  tokenHash: string;
+  source: 'bearer' | 'cookie';
+} | null> {
+  const extracted = extractSessionToken(req);
+  if (!extracted) return null;
+
+  const tokenHash = hashToken(extracted.token);
+  const db = await getDb();
+  const result = await db.query(
+    `
+    SELECT u.id, u.username, u.email, u.balance_syp, u.created_at, s.expires_at
+    FROM sessions s
+    JOIN users u ON u.id = s.user_id
+    WHERE s.token_hash = $1 AND s.expires_at > NOW()
+    LIMIT 1
+    `,
+    [tokenHash],
+  );
+
+  if (result.rows.length === 0) {
+    if (extracted.source === 'cookie') {
+      clearSessionCookie(req, res);
+    }
+    return null;
+  }
+
+  const row = result.rows[0];
+  const expiresAtMs = new Date(row.expires_at).getTime();
+  if (
+    Number.isFinite(expiresAtMs) &&
+    expiresAtMs - Date.now() < SESSION_RENEW_THRESHOLD_MS
+  ) {
+    const nextExpiresAt = new Date(Date.now() + SESSION_TTL_MS);
+    await db
+      .query(`UPDATE sessions SET expires_at = $1 WHERE token_hash = $2`, [
+        nextExpiresAt,
+        tokenHash,
+      ])
+      .catch(() => {});
+    if (extracted.source === 'cookie') {
+      setSessionCookie(req, res, extracted.token);
+    }
+  }
+
+  return {
+    user: mapUserRow(row),
+    tokenHash,
+    source: extracted.source,
+  };
+}
+
+async function requireAdminUser(
+  req: AdminAuthedRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const method = req.method.toUpperCase();
+    const isMutation =
+      method === 'POST' ||
+      method === 'PUT' ||
+      method === 'PATCH' ||
+      method === 'DELETE';
+
+    const resolved = await resolveAuthenticatedUserSession(req, res);
+    if (!resolved) {
+      res.status(401).json({
+        error: 'يرجى تسجيل الدخول بحساب الإدارة أولاً للوصول إلى لوحة التحكم.',
+      });
+      return;
+    }
+
+    if (
+      resolved.source === 'cookie' &&
+      isMutation &&
+      !hasValidCookieMutationOrigin(req)
+    ) {
+      res.status(403).json({error: 'طلب غير مصرح به'});
+      return;
+    }
+
+    if (!isUserAdminEmail(resolved.user.email)) {
+      clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+      res.status(403).json({
+        error: 'غير مصرح بالوصول — هذه اللوحة مخصصة لحساب الإدارة المعيّن فقط.',
+      });
+      return;
+    }
+
+    req.user = resolved.user;
+    req.tokenHash = resolved.tokenHash;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 async function requireAdminAuth(
@@ -359,34 +510,57 @@ async function requireAdminAuth(
   next: NextFunction,
 ): Promise<void> {
   try {
-    const cookieToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
-    const bearerToken = extractBearerToken(req);
-    const rawToken = bearerToken || cookieToken;
-    const source: 'bearer' | 'cookie' | null = bearerToken
-      ? 'bearer'
-      : cookieToken
-        ? 'cookie'
-        : null;
+    const method = req.method.toUpperCase();
+    const isMutation =
+      method === 'POST' ||
+      method === 'PUT' ||
+      method === 'PATCH' ||
+      method === 'DELETE';
 
-    if (!rawToken || !source) {
-      res.status(401).json({error: 'يرجى تسجيل الدخول إلى لوحة التحكم أولاً'});
+    const resolved = await resolveAuthenticatedUserSession(req, res);
+    if (!resolved) {
+      res.status(401).json({
+        error: 'يرجى تسجيل الدخول بحساب الإدارة أولاً للوصول إلى لوحة التحكم.',
+      });
       return;
     }
 
-    const method = req.method.toUpperCase();
     if (
-      source === 'cookie' &&
-      (method === 'POST' ||
-        method === 'PUT' ||
-        method === 'PATCH' ||
-        method === 'DELETE') &&
+      resolved.source === 'cookie' &&
+      isMutation &&
       !hasValidCookieMutationOrigin(req)
     ) {
       res.status(403).json({error: 'طلب غير مصرح به'});
       return;
     }
 
-    const tokenHash = hashToken(rawToken);
+    if (!isUserAdminEmail(resolved.user.email)) {
+      clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+      res.status(403).json({
+        error: 'غير مصرح بالوصول — هذه اللوحة مخصصة لحساب الإدارة المعيّن فقط.',
+      });
+      return;
+    }
+
+    req.user = resolved.user;
+    req.tokenHash = resolved.tokenHash;
+
+    const extractedAdmin = extractAdminToken(req);
+    if (!extractedAdmin) {
+      res.status(401).json({error: 'يرجى إدخال رمز PIN للوصول إلى لوحة التحكم'});
+      return;
+    }
+
+    if (
+      extractedAdmin.source === 'cookie' &&
+      isMutation &&
+      !hasValidCookieMutationOrigin(req)
+    ) {
+      res.status(403).json({error: 'طلب غير مصرح به'});
+      return;
+    }
+
+    const tokenHash = hashToken(extractedAdmin.token);
     const db = await getDb();
     const result = await db.query(
       `SELECT token_hash, expires_at FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
@@ -394,10 +568,10 @@ async function requireAdminAuth(
     );
 
     if (result.rows.length === 0) {
-      if (source === 'cookie') {
+      if (extractedAdmin.source === 'cookie') {
         clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
       }
-      res.status(401).json({error: 'انتهت جلسة لوحة التحكم، يرجى تسجيل الدخول'});
+      res.status(401).json({error: 'انتهت جلسة لوحة التحكم، يرجى إدخال رمز PIN مجدداً'});
       return;
     }
 
@@ -413,8 +587,8 @@ async function requireAdminAuth(
           tokenHash,
         ])
         .catch(() => {});
-      if (source === 'cookie') {
-        setNamedCookie(req, res, ADMIN_COOKIE_NAME, rawToken);
+      if (extractedAdmin.source === 'cookie') {
+        setNamedCookie(req, res, ADMIN_COOKIE_NAME, extractedAdmin.token);
       }
     }
 
@@ -1270,23 +1444,53 @@ async function startServer() {
 
   app.get('/api/admin/status', async (req, res, next) => {
     try {
-      const state = await getAdminPasscodeState();
+      res.setHeader('Cache-Control', 'no-store');
+      const adminConfigured = Boolean(getConfiguredAdminEmail());
+      const resolved = await resolveAuthenticatedUserSession(req, res);
+
+      if (!resolved) {
+        res.json({
+          authorized: false,
+          requiresUserLogin: true,
+          adminConfigured,
+          needsSetup: false,
+          authenticated: false,
+        });
+        return;
+      }
+
+      if (!isUserAdminEmail(resolved.user.email)) {
+        clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+        res.json({
+          authorized: false,
+          requiresUserLogin: false,
+          adminConfigured,
+          needsSetup: false,
+          authenticated: false,
+        });
+        return;
+      }
+
+      const state = await getAdminPinState();
       let authenticated = false;
 
-      const rawToken =
-        extractBearerToken(req) ||
-        extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
-      if (rawToken) {
+      const extractedAdmin = extractAdminToken(req);
+      if (extractedAdmin) {
         const db = await getDb();
         const sessionRes = await db.query(
           `SELECT 1 FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
-          [hashToken(rawToken)],
+          [hashToken(extractedAdmin.token)],
         );
         authenticated = sessionRes.rows.length > 0;
+        if (!authenticated && extractedAdmin.source === 'cookie') {
+          clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+        }
       }
 
-      res.setHeader('Cache-Control', 'no-store');
       res.json({
+        authorized: true,
+        requiresUserLogin: false,
+        adminConfigured,
         needsSetup: state.needsSetup,
         authenticated,
       });
@@ -1295,44 +1499,55 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/claim', async (req, res, next) => {
+  app.post('/api/admin/claim', requireAdminUser, async (req: AdminAuthedRequest, res, next) => {
     try {
       if (!hasValidCookieMutationOrigin(req)) {
         res.status(403).json({error: 'طلب غير مصرح به'});
         return;
       }
 
-      const state = await getAdminPasscodeState();
+      const state = await getAdminPinState();
       if (!state.needsSetup) {
         res.status(409).json({
-          error: 'كلمة مرور لوحة التحكم مضبوطة بالفعل.',
+          error: 'رمز PIN للوحة التحكم مضبوط بالفعل.',
         });
         return;
       }
 
-      const passcode =
-        typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-      if (passcode.length < 8 || passcode.length > 128) {
+      const rawPin =
+        typeof req.body?.pin === 'string'
+          ? req.body.pin.trim()
+          : typeof req.body?.passcode === 'string'
+            ? req.body.passcode.trim()
+            : '';
+      if (rawPin.length < 4 || rawPin.length > 32) {
         res.status(400).json({
-          error: 'كلمة مرور لوحة التحكم يجب أن تكون بين 8 و128 محرفاً.',
+          error: 'رمز PIN للوحة التحكم يجب أن يكون بين 4 و32 محرفاً.',
         });
         return;
       }
 
-      const passcodeHash = hashPassword(passcode);
+      const pinHash = hashPassword(rawPin);
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashToken(rawToken);
       const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
 
       const claimed = await withTransaction(async (client) => {
+        const existingRes = await client.query(
+          `SELECT 1 FROM app_settings WHERE key IN ('admin_pin_hash', 'admin_passcode_hash') LIMIT 1`,
+        );
+        if (existingRes.rows.length > 0) {
+          return false;
+        }
+
         const inserted = await client.query(
           `
           INSERT INTO app_settings (key, value)
-          VALUES ('admin_passcode_hash', $1)
+          VALUES ('admin_pin_hash', $1)
           ON CONFLICT (key) DO NOTHING
           RETURNING key
           `,
-          [passcodeHash],
+          [pinHash],
         );
 
         if (inserted.rows.length === 0) {
@@ -1347,52 +1562,78 @@ async function startServer() {
       });
 
       if (!claimed) {
-        res.status(409).json({error: 'تم إعداد كلمة مرور لوحة التحكم مسبقاً.'});
+        res.status(409).json({error: 'تم إعداد رمز PIN للوحة التحكم مسبقاً.'});
         return;
       }
 
       res.setHeader('Cache-Control', 'no-store');
       setNamedCookie(req, res, ADMIN_COOKIE_NAME, rawToken);
-      res.status(201).json({ok: true});
+      res.status(201).json({ok: true, adminToken: rawToken});
     } catch (err) {
       next(err);
     }
   });
 
-  app.post('/api/admin/login', async (req, res, next) => {
+  app.post('/api/admin/login', requireAdminUser, async (req: AdminAuthedRequest, res, next) => {
     try {
       if (!hasValidCookieMutationOrigin(req)) {
         res.status(403).json({error: 'طلب غير مصرح به'});
         return;
       }
 
-      const passcode =
-        typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-      if (!passcode) {
-        res.status(400).json({error: 'يرجى إدخال كلمة مرور لوحة التحكم'});
+      const userId = req.user!.id;
+      const now = Date.now();
+      const attemptInfo = adminPinAttemptMap.get(userId);
+      if (attemptInfo && attemptInfo.lockedUntil > now) {
+        res.status(429).json({
+          error:
+            'تم تجاوز عدد محاولات إدخال رمز PIN، يرجى الانتظار 10 دقائق والمحاولة مجدداً.',
+        });
         return;
       }
 
-      const state = await getAdminPasscodeState();
+      const rawPin =
+        typeof req.body?.pin === 'string'
+          ? req.body.pin.trim()
+          : typeof req.body?.passcode === 'string'
+            ? req.body.passcode.trim()
+            : '';
+      if (!rawPin) {
+        res.status(400).json({error: 'يرجى إدخال رمز PIN للوحة التحكم'});
+        return;
+      }
+
+      const state = await getAdminPinState();
       if (state.needsSetup) {
-        res.status(409).json({error: 'يرجى تعيين كلمة مرور لوحة التحكم أولاً.'});
+        res.status(409).json({error: 'يرجى تعيين رمز PIN للوحة التحكم أولاً.'});
         return;
       }
 
       let valid = false;
-      if (state.envPasscode) {
+      if (state.envPin) {
         valid = constantTimeHashEquals(
-          hashToken(passcode),
-          hashToken(state.envPasscode),
+          hashToken(rawPin),
+          hashToken(state.envPin),
         );
       } else if (state.claimedHash) {
-        valid = verifyPassword(passcode, state.claimedHash);
+        valid = verifyPassword(rawPin, state.claimedHash);
       }
 
       if (!valid) {
-        res.status(401).json({error: 'كلمة مرور لوحة التحكم غير صحيحة'});
+        const nextCount =
+          attemptInfo && attemptInfo.lockedUntil <= now
+            ? attemptInfo.count + 1
+            : 1;
+        adminPinAttemptMap.set(userId, {
+          count: nextCount,
+          lockedUntil:
+            nextCount >= ADMIN_PIN_MAX_ATTEMPTS ? now + ADMIN_PIN_LOCK_MS : 0,
+        });
+        res.status(401).json({error: 'رمز PIN غير صحيح'});
         return;
       }
+
+      adminPinAttemptMap.delete(userId);
 
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashToken(rawToken);
@@ -1407,7 +1648,7 @@ async function startServer() {
 
       res.setHeader('Cache-Control', 'no-store');
       setNamedCookie(req, res, ADMIN_COOKIE_NAME, rawToken);
-      res.json({ok: true});
+      res.json({ok: true, adminToken: rawToken});
     } catch (err) {
       next(err);
     }
@@ -1415,17 +1656,17 @@ async function startServer() {
 
   app.post('/api/admin/logout', async (req, res, next) => {
     try {
-      const bearerToken = extractBearerToken(req);
-      const cookieToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
+      const headerAdminToken = String(req.headers['x-admin-token'] ?? '').trim();
+      const cookieAdminToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
 
-      if (!bearerToken && cookieToken && !hasValidCookieMutationOrigin(req)) {
+      if (!headerAdminToken && cookieAdminToken && !hasValidCookieMutationOrigin(req)) {
         res.status(403).json({error: 'طلب غير مصرح به'});
         return;
       }
 
       const tokenHashes = Array.from(
         new Set(
-          [bearerToken, cookieToken]
+          [headerAdminToken, cookieAdminToken]
             .filter((t): t is string => Boolean(t))
             .map((t) => hashToken(t)),
         ),
@@ -2093,6 +2334,8 @@ async function startServer() {
     try {
       const bearerToken = extractBearerToken(req);
       const cookieToken = extractCookieToken(req);
+      const adminHeaderToken = String(req.headers['x-admin-token'] ?? '').trim();
+      const adminCookieToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
 
       if (!bearerToken && cookieToken && !hasValidCookieMutationOrigin(req)) {
         res.status(403).json({error: 'طلب غير مصرح به'});
@@ -2107,15 +2350,32 @@ async function startServer() {
         ),
       );
 
-      if (tokenHashes.length > 0) {
+      const adminTokenHashes = Array.from(
+        new Set(
+          [adminHeaderToken, adminCookieToken]
+            .filter((t): t is string => Boolean(t))
+            .map((t) => hashToken(t)),
+        ),
+      );
+
+      if (tokenHashes.length > 0 || adminTokenHashes.length > 0) {
         const db = await getDb();
-        await db.query(`DELETE FROM sessions WHERE token_hash = ANY($1::text[])`, [
-          tokenHashes,
-        ]);
+        if (tokenHashes.length > 0) {
+          await db.query(`DELETE FROM sessions WHERE token_hash = ANY($1::text[])`, [
+            tokenHashes,
+          ]);
+        }
+        if (adminTokenHashes.length > 0) {
+          await db.query(
+            `DELETE FROM admin_sessions WHERE token_hash = ANY($1::text[])`,
+            [adminTokenHashes],
+          );
+        }
       }
 
       res.setHeader('Cache-Control', 'no-store');
       clearSessionCookie(req, res);
+      clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
       res.json({ok: true});
     } catch (err) {
       next(err);

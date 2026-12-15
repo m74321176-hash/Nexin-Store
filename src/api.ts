@@ -154,43 +154,85 @@ export function createDeposit(
   );
 }
 
-export function fetchAdminStatus() {
-  return requestJson<AdminStatusResponse>('/api/admin/status', {
-    method: 'GET',
-  });
+function adminHeaders(adminToken?: string | null): HeadersInit | undefined {
+  return adminToken ? {'X-Admin-Token': adminToken} : undefined;
 }
 
-export function claimAdminPasscode(passcode: string) {
-  return requestJson<{ok: boolean}>('/api/admin/claim', {
-    method: 'POST',
-    body: JSON.stringify({passcode}),
-  });
+export function fetchAdminStatus(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminStatusResponse>(
+    '/api/admin/status',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
 }
 
-export function loginAdmin(passcode: string) {
-  return requestJson<{ok: boolean}>('/api/admin/login', {
-    method: 'POST',
-    body: JSON.stringify({passcode}),
-  });
+export function claimAdminPin(pin: string, authToken?: string | null) {
+  return requestJson<{ok: boolean; adminToken?: string}>(
+    '/api/admin/claim',
+    {
+      method: 'POST',
+      body: JSON.stringify({pin}),
+    },
+    authToken,
+  );
 }
 
-export function logoutAdmin() {
-  return requestJson<{ok: boolean}>('/api/admin/logout', {
-    method: 'POST',
-  });
+export function loginAdmin(pin: string, authToken?: string | null) {
+  return requestJson<{ok: boolean; adminToken?: string}>(
+    '/api/admin/login',
+    {
+      method: 'POST',
+      body: JSON.stringify({pin}),
+    },
+    authToken,
+  );
 }
 
-export function fetchAdminDeposits() {
-  return requestJson<AdminDepositsResponse>('/api/admin/deposits', {
-    method: 'GET',
-  });
+export function logoutAdmin(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean}>(
+    '/api/admin/logout',
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
 }
 
-export function verifyAdminDeposit(depositId: number) {
+export function fetchAdminDeposits(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminDepositsResponse>(
+    '/api/admin/deposits',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function verifyAdminDeposit(
+  depositId: number,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
   return requestJson<AdminVerifyDepositResponse>(
     `/api/admin/deposits/${depositId}/verify`,
     {
       method: 'POST',
+      headers: adminHeaders(adminToken),
     },
+    authToken,
   );
 }

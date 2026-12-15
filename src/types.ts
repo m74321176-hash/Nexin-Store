@@ -7,6 +7,7 @@ export interface UserProfile {
   username: string;
   email: string;
   balanceSyp: number;
+  isAdmin?: boolean;
   createdAt: string;
 }
 
@@ -133,6 +134,9 @@ export interface AdminDepositItem extends DepositItem {
 }
 
 export interface AdminStatusResponse {
+  authorized: boolean;
+  requiresUserLogin?: boolean;
+  adminConfigured?: boolean;
   needsSetup: boolean;
   authenticated: boolean;
 }

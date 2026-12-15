@@ -13,6 +13,7 @@ import {
   LogOut,
   Moon,
   Plus,
+  ShieldCheck,
   ShoppingBag,
   Sun,
   User,
@@ -261,6 +262,7 @@ export default function App() {
     return (
       <AdminView
         theme={theme}
+        authToken={authToken}
         onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
         onExitAdmin={() => {
           window.history.pushState(null, '', '/');
@@ -543,7 +545,21 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="pt-6">
+                <div className="pt-6 flex flex-col gap-3">
+                  {user.isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        window.history.pushState(null, '', '/admin');
+                        setIsAdminRoute(true);
+                      }}
+                      className="w-full h-12 px-4 inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                    >
+                      <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>لوحة التحكم</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     disabled={loggingOut}
