@@ -3527,24 +3527,38 @@ async function startServer() {
         }
 
         const rawUser = payload.user;
+        const parseBool = (val: unknown): boolean =>
+          val === true ||
+          val === 1 ||
+          (typeof val === 'string' && val.trim().toLowerCase() === 'true');
+        const parseNum = (val: unknown): number => {
+          const cleaned =
+            typeof val === 'string' ? val.replace(/,/g, '').trim() : val;
+          const num = Number(cleaned ?? 0);
+          return Number.isFinite(num) ? num : 0;
+        };
+
         const user = {
           name: String(rawUser.name ?? '').trim(),
           email: String(rawUser.email ?? '').trim(),
-          balance: roundSypAmount(Number(rawUser.balance ?? 0), 10),
-          emailVerified: Boolean(rawUser.emailVerified),
-          identityVerified: Boolean(rawUser.identityVerified),
+          balance: roundSypAmount(parseNum(rawUser.balance), 10),
+          emailVerified: parseBool(
+            rawUser.emailVerified ?? rawUser.email_verified,
+          ),
+          identityVerified: parseBool(
+            rawUser.identityVerified ?? rawUser.identity_verified,
+          ),
           totalCompletedOrders: Math.max(
             0,
             Math.trunc(
-              Number(
+              parseNum(
                 rawUser.total_completed_orders ??
-                  rawUser.totalCompletedOrders ??
-                  0,
+                  rawUser.totalCompletedOrders,
               ),
             ),
           ),
           totalSpending: roundSypAmount(
-            Number(rawUser.total_spending ?? rawUser.totalSpending ?? 0),
+            parseNum(rawUser.total_spending ?? rawUser.totalSpending),
             10,
           ),
         };
