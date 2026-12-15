@@ -25,7 +25,9 @@ import {
   logoutAccount,
   markNotificationRead,
 } from './api';
+import {AdminView} from './components/AdminView';
 import {AuthView} from './components/AuthView';
+import {DepositView} from './components/DepositView';
 import type {
   AuthMode,
   BottomTab,
@@ -108,8 +110,22 @@ export default function App() {
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => {
+    if (typeof window !== 'undefined') {
+      return window.location.pathname.startsWith('/admin');
+    }
+    return false;
+  });
 
   const sessionEpochRef = useRef(0);
+
+  useEffect(() => {
+    function handlePopState() {
+      setIsAdminRoute(window.location.pathname.startsWith('/admin'));
+    }
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -153,6 +169,7 @@ export default function App() {
   const manualAuthRef = useRef(false);
 
   useEffect(() => {
+    if (isAdminRoute) return;
     let active = true;
     const epoch = sessionEpochRef.current;
     fetchCurrentSession()
@@ -174,7 +191,12 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [loadAccountData, loadSections]);
+  }, [isAdminRoute, loadAccountData, loadSections]);
+
+  useEffect(() => {
+    if (isAdminRoute || !authToken || !user) return;
+    void loadAccountData(authToken);
+  }, [activeTab, authToken, isAdminRoute, loadAccountData, user?.id]);
 
   function openAuthPage(mode: AuthMode, noticeMessage?: string) {
     setAuthMode(mode);
@@ -234,6 +256,19 @@ export default function App() {
   const balanceAmount = user?.balanceSyp ?? 0;
   const formattedBalance = balanceAmount.toLocaleString('en-US');
   const isDark = theme === 'dark';
+
+  if (isAdminRoute) {
+    return (
+      <AdminView
+        theme={theme}
+        onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
+        onExitAdmin={() => {
+          window.history.pushState(null, '', '/');
+          setIsAdminRoute(false);
+        }}
+      />
+    );
+  }
 
   return (
     <div
@@ -582,11 +617,10 @@ export default function App() {
           ))}
 
         {activeTab === 'deposit' &&
-          (user ? (
-            <section
-              dir="rtl"
-              aria-label="ايداع"
-              className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
+          (user && authToken ? (
+            <DepositView
+              authToken={authToken}
+              onDepositUpdated={() => void loadAccountData(authToken)}
             />
           ) : (
             <AuthView

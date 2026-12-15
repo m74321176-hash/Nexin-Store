@@ -119,6 +119,50 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
 
     CREATE INDEX IF NOT EXISTS idx_notifications_user_created
       ON notifications(user_id, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS deposits (
+      id SERIAL PRIMARY KEY,
+      deposit_id BIGINT NOT NULL UNIQUE,
+      deposit_number TEXT NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      method_id TEXT NOT NULL,
+      method_name TEXT NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'SYP',
+      amount DOUBLE PRECISION NOT NULL,
+      credit_amount_syp BIGINT NOT NULL,
+      fees_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      fee_percent DOUBLE PRECISION NOT NULL DEFAULT 0,
+      rate DOUBLE PRECISION,
+      net_amount DOUBLE PRECISION NOT NULL,
+      tx_id TEXT NOT NULL,
+      tx_id_normalized TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'pending',
+      status_message TEXT NOT NULL DEFAULT '',
+      credited BOOLEAN NOT NULL DEFAULT FALSE,
+      credited_at TIMESTAMPTZ,
+      last_checked_at TIMESTAMPTZ,
+      upstream_created_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_deposits_user_created
+      ON deposits(user_id, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_deposits_status_created
+      ON deposits(status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS admin_sessions (
+      token_hash TEXT PRIMARY KEY,
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
 }
 

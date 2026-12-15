@@ -60,3 +60,98 @@ export interface SectionsResponse {
   updatedAt?: string;
   sections: StoreSection[];
 }
+
+export interface PaymentMethodField {
+  name: string;
+  label: string;
+  labelEn?: string;
+  type: 'number' | 'string' | string;
+  required: boolean;
+  currency?: string;
+  min?: number;
+  max?: number;
+  minLength?: number;
+  maxLength?: number;
+}
+
+export interface PaymentMethod {
+  id: string;
+  name: string;
+  nameAr: string;
+  currency: string;
+  icon: string;
+  minAmount: number;
+  maxAmount: number;
+  feesEnabled: boolean;
+  feePercent: number;
+  rate: number | null;
+  paymentAddress: string;
+  detailsText: string;
+  depositFields: PaymentMethodField[];
+}
+
+export interface PaymentMethodsResponse {
+  error: boolean;
+  count: number;
+  paymentMethods: PaymentMethod[];
+}
+
+export type DepositStatus =
+  | 'pending'
+  | 'approved'
+  | 'unapproved'
+  | 'error_not_found'
+  | string;
+
+export interface DepositItem {
+  id: number;
+  depositId: number;
+  depositNumber: string;
+  methodId: string;
+  methodName: string;
+  currency: string;
+  amount: number;
+  creditAmountSyp: number;
+  feesEnabled: boolean;
+  feePercent: number;
+  rate: number | null;
+  netAmount: number;
+  txId: string;
+  status: DepositStatus;
+  statusMessage: string;
+  credited: boolean;
+  creditedAt: string | null;
+  lastCheckedAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminDepositItem extends DepositItem {
+  userId: number;
+  username: string;
+  userEmail: string;
+  userBalanceSyp: number;
+}
+
+export interface AdminStatusResponse {
+  needsSetup: boolean;
+  authenticated: boolean;
+}
+
+export interface AdminDepositsResponse {
+  deposits: AdminDepositItem[];
+  counts: {
+    total: number;
+    pending: number;
+    approved: number;
+    rejected: number;
+    totalApprovedSyp: number;
+  };
+}
+
+export interface AdminVerifyDepositResponse {
+  deposit: AdminDepositItem;
+  upstreamStatus: DepositStatus;
+  message: string;
+  creditedNow: boolean;
+  alreadyCredited: boolean;
+}

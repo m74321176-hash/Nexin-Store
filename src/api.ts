@@ -1,5 +1,10 @@
 import type {
   AccountSummaryResponse,
+  AdminDepositsResponse,
+  AdminStatusResponse,
+  AdminVerifyDepositResponse,
+  DepositItem,
+  PaymentMethodsResponse,
   SectionsResponse,
   UserProfile,
 } from './types';
@@ -116,5 +121,76 @@ export function fetchStoreSections(token: string) {
     '/api/sections',
     {method: 'GET'},
     token,
+  );
+}
+
+export function fetchPaymentMethods(token: string) {
+  return requestJson<PaymentMethodsResponse>(
+    '/api/deposit/payment-methods',
+    {method: 'GET'},
+    token,
+  );
+}
+
+export function fetchUserDeposits(token: string) {
+  return requestJson<{deposits: DepositItem[]}>(
+    '/api/deposits',
+    {method: 'GET'},
+    token,
+  );
+}
+
+export function createDeposit(
+  token: string,
+  payload: {methodId: string; amount: number; txId: string},
+) {
+  return requestJson<{message: string; deposit: DepositItem}>(
+    '/api/deposits',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    token,
+  );
+}
+
+export function fetchAdminStatus() {
+  return requestJson<AdminStatusResponse>('/api/admin/status', {
+    method: 'GET',
+  });
+}
+
+export function claimAdminPasscode(passcode: string) {
+  return requestJson<{ok: boolean}>('/api/admin/claim', {
+    method: 'POST',
+    body: JSON.stringify({passcode}),
+  });
+}
+
+export function loginAdmin(passcode: string) {
+  return requestJson<{ok: boolean}>('/api/admin/login', {
+    method: 'POST',
+    body: JSON.stringify({passcode}),
+  });
+}
+
+export function logoutAdmin() {
+  return requestJson<{ok: boolean}>('/api/admin/logout', {
+    method: 'POST',
+  });
+}
+
+export function fetchAdminDeposits() {
+  return requestJson<AdminDepositsResponse>('/api/admin/deposits', {
+    method: 'GET',
+  });
+}
+
+export function verifyAdminDeposit(depositId: number) {
+  return requestJson<AdminVerifyDepositResponse>(
+    `/api/admin/deposits/${depositId}/verify`,
+    {
+      method: 'POST',
+    },
   );
 }

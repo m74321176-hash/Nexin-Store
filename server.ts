@@ -22,6 +22,10 @@ interface AuthedRequest extends Request {
   tokenHash?: string;
 }
 
+interface AdminAuthedRequest extends Request {
+  adminTokenHash?: string;
+}
+
 class EmailServiceNotConfiguredError extends Error {
   constructor() {
     super('RESEND_API_KEY is not configured');
@@ -46,6 +50,8 @@ const SESSION_DAYS = 30;
 const SESSION_TTL_MS = SESSION_DAYS * 24 * 60 * 60 * 1000;
 const SESSION_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE_NAME = 'nexin_session';
+const ADMIN_COOKIE_NAME = 'nexin_admin_session';
+const inFlightDepositTxIds = new Set<string>();
 const PRIMARY_FROM_ADDRESS = 'Nexin-Store <no-reply@nexin-store.top>';
 const TESTING_FALLBACK_FROM_ADDRESS = 'Nexin-Store <onboarding@resend.dev>';
 
@@ -106,7 +112,7 @@ function extractBearerToken(req: Request): string | null {
   return token.length > 0 ? token : null;
 }
 
-function extractCookieToken(req: Request): string | null {
+function extractNamedCookieToken(req: Request, cookieName: string): string | null {
   const cookieHeader = req.headers.cookie;
   if (!cookieHeader) return null;
   const parts = cookieHeader.split(';');
@@ -114,7 +120,7 @@ function extractCookieToken(req: Request): string | null {
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
     const name = part.slice(0, idx).trim();
-    if (name !== SESSION_COOKIE_NAME) continue;
+    if (name !== cookieName) continue;
     const rawValue = part.slice(idx + 1).trim();
     if (!rawValue) return null;
     try {
@@ -125,6 +131,10 @@ function extractCookieToken(req: Request): string | null {
     }
   }
   return null;
+}
+
+function extractCookieToken(req: Request): string | null {
+  return extractNamedCookieToken(req, SESSION_COOKIE_NAME);
 }
 
 function extractSessionToken(req: Request): {
@@ -151,10 +161,15 @@ function isHttpsRequest(req: Request): boolean {
   return forwardedProto === 'https';
 }
 
-function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+function setNamedCookie(
+  req: Request,
+  res: Response,
+  cookieName: string,
+  rawToken: string,
+): void {
   const maxAgeSeconds = SESSION_DAYS * 24 * 60 * 60;
   const attrs = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    `${cookieName}=${encodeURIComponent(rawToken)}`,
     'Path=/',
     `Max-Age=${maxAgeSeconds}`,
     'HttpOnly',
@@ -167,9 +182,13 @@ function setSessionCookie(req: Request, res: Response, rawToken: string): void {
   res.append('Set-Cookie', attrs.join('; '));
 }
 
-function clearSessionCookie(req: Request, res: Response): void {
+function clearNamedCookie(
+  req: Request,
+  res: Response,
+  cookieName: string,
+): void {
   const attrs = [
-    `${SESSION_COOKIE_NAME}=`,
+    `${cookieName}=`,
     'Path=/',
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
@@ -181,6 +200,14 @@ function clearSessionCookie(req: Request, res: Response): void {
     attrs.push('SameSite=Lax');
   }
   res.append('Set-Cookie', attrs.join('; '));
+}
+
+function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+  setNamedCookie(req, res, SESSION_COOKIE_NAME, rawToken);
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  clearNamedCookie(req, res, SESSION_COOKIE_NAME);
 }
 
 function hasValidCookieMutationOrigin(req: Request): boolean {
@@ -232,6 +259,170 @@ function mapUserRow(row: {
     balanceSyp: Number(row.balance_syp),
     createdAt: new Date(row.created_at).toISOString(),
   };
+}
+
+function sanitizeHttpUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function normalizeDepositStatus(raw: unknown): string {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (
+    val === 'approved' ||
+    val === 'unapproved' ||
+    val === 'error_not_found' ||
+    val === 'pending'
+  ) {
+    return val;
+  }
+  if (val === 'rejected' || val === 'declined' || val === 'failed') {
+    return 'unapproved';
+  }
+  return 'pending';
+}
+
+function mapDepositRow(row: Record<string, unknown>) {
+  return {
+    id: Number(row.id),
+    depositId: Number(row.deposit_id),
+    depositNumber: String(row.deposit_number),
+    methodId: String(row.method_id),
+    methodName: String(row.method_name),
+    currency: String(row.currency),
+    amount: Number(row.amount),
+    creditAmountSyp: Number(row.credit_amount_syp),
+    feesEnabled: Boolean(row.fees_enabled),
+    feePercent: Number(row.fee_percent),
+    rate:
+      row.rate !== null && row.rate !== undefined ? Number(row.rate) : null,
+    netAmount: Number(row.net_amount),
+    txId: String(row.tx_id),
+    status: String(row.status),
+    statusMessage: String(row.status_message ?? ''),
+    credited: Boolean(row.credited),
+    creditedAt: row.credited_at
+      ? new Date(String(row.credited_at)).toISOString()
+      : null,
+    lastCheckedAt: row.last_checked_at
+      ? new Date(String(row.last_checked_at)).toISOString()
+      : null,
+    createdAt: new Date(String(row.created_at)).toISOString(),
+  };
+}
+
+function mapAdminDepositRow(row: Record<string, unknown>) {
+  return {
+    ...mapDepositRow(row),
+    userId: Number(row.user_id),
+    username: String(row.username ?? ''),
+    userEmail: String(row.user_email ?? ''),
+    userBalanceSyp: Number(row.user_balance_syp ?? 0),
+  };
+}
+
+async function getAdminPasscodeState(): Promise<{
+  envPasscode: string;
+  claimedHash: string | null;
+  needsSetup: boolean;
+}> {
+  const envPasscode = process.env.ADMIN_PASSCODE?.trim() ?? '';
+  if (envPasscode) {
+    return {envPasscode, claimedHash: null, needsSetup: false};
+  }
+  const db = await getDb();
+  const res = await db.query(
+    `SELECT value FROM app_settings WHERE key = 'admin_passcode_hash' LIMIT 1`,
+  );
+  const claimedHash =
+    res.rows.length > 0 ? String(res.rows[0].value ?? '') : null;
+  return {
+    envPasscode: '',
+    claimedHash: claimedHash || null,
+    needsSetup: !claimedHash,
+  };
+}
+
+async function requireAdminAuth(
+  req: AdminAuthedRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const cookieToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
+    const bearerToken = extractBearerToken(req);
+    const rawToken = bearerToken || cookieToken;
+    const source: 'bearer' | 'cookie' | null = bearerToken
+      ? 'bearer'
+      : cookieToken
+        ? 'cookie'
+        : null;
+
+    if (!rawToken || !source) {
+      res.status(401).json({error: 'يرجى تسجيل الدخول إلى لوحة التحكم أولاً'});
+      return;
+    }
+
+    const method = req.method.toUpperCase();
+    if (
+      source === 'cookie' &&
+      (method === 'POST' ||
+        method === 'PUT' ||
+        method === 'PATCH' ||
+        method === 'DELETE') &&
+      !hasValidCookieMutationOrigin(req)
+    ) {
+      res.status(403).json({error: 'طلب غير مصرح به'});
+      return;
+    }
+
+    const tokenHash = hashToken(rawToken);
+    const db = await getDb();
+    const result = await db.query(
+      `SELECT token_hash, expires_at FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
+      [tokenHash],
+    );
+
+    if (result.rows.length === 0) {
+      if (source === 'cookie') {
+        clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+      }
+      res.status(401).json({error: 'انتهت جلسة لوحة التحكم، يرجى تسجيل الدخول'});
+      return;
+    }
+
+    const expiresAtMs = new Date(result.rows[0].expires_at).getTime();
+    if (
+      Number.isFinite(expiresAtMs) &&
+      expiresAtMs - Date.now() < SESSION_RENEW_THRESHOLD_MS
+    ) {
+      const nextExpiresAt = new Date(Date.now() + SESSION_TTL_MS);
+      await db
+        .query(`UPDATE admin_sessions SET expires_at = $1 WHERE token_hash = $2`, [
+          nextExpiresAt,
+          tokenHash,
+        ])
+        .catch(() => {});
+      if (source === 'cookie') {
+        setNamedCookie(req, res, ADMIN_COOKIE_NAME, rawToken);
+      }
+    }
+
+    req.adminTokenHash = tokenHash;
+    next();
+  } catch (err) {
+    next(err);
+  }
 }
 
 function buildCodeEmailHtml(params: {
@@ -684,6 +875,902 @@ async function startServer() {
       next(err);
     }
   });
+
+  app.get(
+    '/api/deposit/payment-methods',
+    requireAuth,
+    async (_req: AuthedRequest, res, next) => {
+      try {
+        const {baseUrl, apiKey} = getScConfig();
+        if (!apiKey) {
+          res.status(503).json({
+            error: 'خدمة طرق الإيداع غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+          });
+          return;
+        }
+
+        const upstreamRes = await fetch(`${baseUrl}/payment-methods`, {
+          method: 'GET',
+          headers: {
+            'X-Api-Key': apiKey,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        if (!upstreamRes.ok) {
+          const bodyText = await upstreamRes.text().catch(() => '');
+          console.error(
+            'SC payment-methods API error:',
+            upstreamRes.status,
+            bodyText,
+          );
+          if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+            res.status(502).json({
+              error: 'تعذر التحقق من مفتاح SC_API لدى مزود طرق الدفع.',
+            });
+            return;
+          }
+          res.status(502).json({
+            error: 'تعذر جلب طرق الإيداع المتاحة حالياً، يرجى المحاولة لاحقاً.',
+          });
+          return;
+        }
+
+        const payload = (await upstreamRes.json()) as {
+          error?: boolean;
+          paymentMethods?: Array<Record<string, unknown>>;
+        };
+
+        if (payload?.error || !Array.isArray(payload?.paymentMethods)) {
+          res.status(502).json({
+            error: 'استجابة غير متوقعة من خدمة طرق الإيداع.',
+          });
+          return;
+        }
+
+        const methods = payload.paymentMethods
+          .filter((item) => {
+            if (!item || typeof item !== 'object') return false;
+            const status =
+              typeof item.status === 'string'
+                ? item.status.trim().toLowerCase()
+                : '';
+            if (status && status !== 'active' && status !== 'enabled') {
+              return false;
+            }
+            if (
+              item.enabled === false ||
+              item.disabled === true ||
+              item.hidden === true
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .map((item) => {
+            const rawFields = Array.isArray(item.depositFields)
+              ? item.depositFields
+              : [];
+            const depositFields = rawFields
+              .filter(
+                (f): f is Record<string, unknown> =>
+                  Boolean(f && typeof f === 'object'),
+              )
+              .map((f) => ({
+                name: String(f.name ?? ''),
+                label: String(f.label ?? f.name ?? ''),
+                labelEn:
+                  typeof f.labelEn === 'string' ? f.labelEn : undefined,
+                type: String(f.type ?? 'string'),
+                required: Boolean(f.required ?? true),
+                currency:
+                  typeof f.currency === 'string' ? f.currency : undefined,
+                min:
+                  typeof f.min === 'number' && Number.isFinite(f.min)
+                    ? f.min
+                    : undefined,
+                max:
+                  typeof f.max === 'number' && Number.isFinite(f.max)
+                    ? f.max
+                    : undefined,
+                minLength:
+                  typeof f.minLength === 'number' && Number.isFinite(f.minLength)
+                    ? f.minLength
+                    : undefined,
+                maxLength:
+                  typeof f.maxLength === 'number' && Number.isFinite(f.maxLength)
+                    ? f.maxLength
+                    : undefined,
+              }));
+
+            return {
+              id: String(item.id ?? ''),
+              name: String(item.name ?? ''),
+              nameAr: String(item.nameAr ?? item.name ?? ''),
+              currency: String(item.currency ?? 'SYP').toUpperCase(),
+              icon: sanitizeHttpUrl(item.icon),
+              minAmount: Number(item.minAmount ?? 0),
+              maxAmount: Number(item.maxAmount ?? 0),
+              feesEnabled: Boolean(item.feesEnabled),
+              feePercent: Number(item.feePercent ?? 0),
+              rate:
+                item.rate !== null &&
+                item.rate !== undefined &&
+                Number.isFinite(Number(item.rate))
+                  ? Number(item.rate)
+                  : null,
+              paymentAddress: String(item.paymentAddress ?? ''),
+              detailsText: String(item.detailsText ?? ''),
+              depositFields,
+            };
+          })
+          .filter((m) => m.id.length > 0);
+
+        res.json({
+          error: false,
+          count: methods.length,
+          paymentMethods: methods,
+        });
+      } catch (err) {
+        console.error('Failed to fetch SC payment methods:', err);
+        next(err);
+      }
+    },
+  );
+
+  app.get(
+    '/api/deposits',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const db = await getDb();
+        const result = await db.query(
+          `
+          SELECT *
+          FROM deposits
+          WHERE user_id = $1
+          ORDER BY created_at DESC
+          LIMIT 50
+          `,
+          [req.user!.id],
+        );
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          deposits: result.rows.map((row) => mapDepositRow(row)),
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/deposits',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      const methodId =
+        typeof req.body?.methodId === 'string' ? req.body.methodId.trim() : '';
+      const rawAmount = Number(req.body?.amount);
+      const txId =
+        typeof req.body?.txId === 'string' ? req.body.txId.trim() : '';
+      const txIdNormalized = txId.toLowerCase();
+
+      if (!methodId || methodId.length > 100) {
+        res.status(400).json({error: 'يرجى اختيار طريقة إيداع صالحة'});
+        return;
+      }
+      if (!Number.isFinite(rawAmount) || rawAmount <= 0 || rawAmount > 1_000_000_000) {
+        res.status(400).json({error: 'يرجى إدخال مبلغ إيداع صحيح'});
+        return;
+      }
+      if (txId.length < 3 || txId.length > 120) {
+        res.status(400).json({
+          error: 'رقم العملية يجب أن يكون بين 3 و120 محرفاً',
+        });
+        return;
+      }
+
+      if (inFlightDepositTxIds.has(txIdNormalized)) {
+        res.status(409).json({
+          error: 'يتم معالجة رقم العملية هذا حالياً، يرجى الانتظار وعدم التكرار.',
+        });
+        return;
+      }
+
+      inFlightDepositTxIds.add(txIdNormalized);
+      try {
+        const {baseUrl, apiKey} = getScConfig();
+        if (!apiKey) {
+          res.status(503).json({
+            error: 'خدمة الإيداع غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+          });
+          return;
+        }
+
+        const db = await getDb();
+        const existingTx = await db.query(
+          `SELECT deposit_id FROM deposits WHERE tx_id_normalized = $1 LIMIT 1`,
+          [txIdNormalized],
+        );
+
+        if (existingTx.rows.length > 0) {
+          res.status(409).json({
+            error: 'رقم العملية هذا مستخدم ومضاف مسبقاً، لا يمكن تكرار نفس العملية مرتين.',
+          });
+          return;
+        }
+
+        const upstreamRes = await fetch(`${baseUrl}/deposits`, {
+          method: 'POST',
+          headers: {
+            'X-Api-Key': apiKey,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            methodId,
+            amount: rawAmount,
+            txId,
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        const rawText = await upstreamRes.text().catch(() => '');
+        let payload: {
+          error?: boolean;
+          message?: string;
+          deposit?: Record<string, unknown>;
+        } = {};
+        if (rawText) {
+          try {
+            payload = JSON.parse(rawText);
+          } catch {
+            payload = {};
+          }
+        }
+
+        if (!upstreamRes.ok || payload?.error || !payload?.deposit) {
+          const upstreamMsg =
+            typeof payload?.message === 'string' && payload.message.trim()
+              ? payload.message.trim()
+              : 'تعذر إرسال طلب الإيداع، يرجى التأكد من البيانات والمحاولة لاحقاً.';
+          const status =
+            upstreamRes.status >= 400 && upstreamRes.status < 500
+              ? upstreamRes.status
+              : 502;
+          res.status(status).json({error: upstreamMsg});
+          return;
+        }
+
+        const d = payload.deposit;
+        const depositId = Number(d.depositId ?? d.id);
+        if (!Number.isSafeInteger(depositId) || depositId <= 0) {
+          res.status(502).json({
+            error: 'استجابة غير صالحة من مزود الإيداع (معرف الطلب مفقود).',
+          });
+          return;
+        }
+
+        const depositNumber = String(d.depositNumber ?? `#${depositId}`);
+        const confirmedMethodId = String(d.methodId ?? methodId);
+        const methodName = String(d.method ?? confirmedMethodId);
+        const currency = String(d.currency ?? 'SYP').trim().toUpperCase();
+        const confirmedAmount = Number(d.amount ?? rawAmount);
+        const feesEnabled = Boolean(d.feesEnabled);
+        const feePercent = Number(d.feePercent ?? 0);
+        const rate =
+          d.rate !== null && d.rate !== undefined && Number(d.rate) > 0
+            ? Number(d.rate)
+            : null;
+        const netAmount = Number(d.netAmount ?? confirmedAmount);
+        const confirmedTxId = String(d.txId ?? txId).trim();
+        const status = normalizeDepositStatus(d.status ?? 'pending');
+        const upstreamCreatedAt = d.createdAt
+          ? new Date(String(d.createdAt))
+          : new Date();
+
+        // SYP deposits are credited in SYP as-is (without deduction/conversion)
+        const creditAmountSyp =
+          currency === 'SYP' || !rate
+            ? Math.round(confirmedAmount)
+            : Math.round(confirmedAmount * rate);
+
+        if (!Number.isSafeInteger(creditAmountSyp) || creditAmountSyp <= 0) {
+          res.status(400).json({error: 'قيمة الإيداع بالليرة السورية غير صالحة'});
+          return;
+        }
+
+        const savedDeposit = await withTransaction(async (client) => {
+          const inserted = await client.query(
+            `
+            INSERT INTO deposits (
+              deposit_id,
+              deposit_number,
+              user_id,
+              method_id,
+              method_name,
+              currency,
+              amount,
+              credit_amount_syp,
+              fees_enabled,
+              fee_percent,
+              rate,
+              net_amount,
+              tx_id,
+              tx_id_normalized,
+              status,
+              status_message,
+              credited,
+              upstream_created_at
+            )
+            VALUES (
+              $1, $2, $3, $4, $5, $6, $7, $8,
+              $9, $10, $11, $12, $13, $14, $15, $16, FALSE, $17
+            )
+            RETURNING *
+            `,
+            [
+              depositId,
+              depositNumber,
+              req.user!.id,
+              confirmedMethodId,
+              methodName,
+              currency,
+              confirmedAmount,
+              creditAmountSyp,
+              feesEnabled,
+              feePercent,
+              rate,
+              netAmount,
+              confirmedTxId,
+              confirmedTxId.toLowerCase(),
+              status,
+              typeof payload.message === 'string' ? payload.message : '',
+              Number.isNaN(upstreamCreatedAt.getTime())
+                ? new Date()
+                : upstreamCreatedAt,
+            ],
+          );
+
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              req.user!.id,
+              `تم استلام طلب الإيداع ${depositNumber}`,
+              `طلب الإيداع بقيمة ${creditAmountSyp.toLocaleString('en-US')} SYP قيد المراجعة.`,
+            ],
+          );
+
+          return mapDepositRow(inserted.rows[0]);
+        });
+
+        res.status(201).json({
+          message:
+            typeof payload.message === 'string' && payload.message.trim()
+              ? payload.message.trim()
+              : `تم إرسال طلب الإيداع بنجاح — رقم الإيداع ${depositNumber}`,
+          deposit: savedDeposit,
+        });
+      } catch (err) {
+        const pgCode = (err as {code?: string})?.code;
+        if (pgCode === '23505') {
+          res.status(409).json({
+            error: 'رقم العملية أو رقم الإيداع مسجل مسبقاً، لا يمكن تكرار نفس العملية مرتين.',
+          });
+          return;
+        }
+        next(err);
+      } finally {
+        inFlightDepositTxIds.delete(txIdNormalized);
+      }
+    },
+  );
+
+  app.get('/api/admin/status', async (req, res, next) => {
+    try {
+      const state = await getAdminPasscodeState();
+      let authenticated = false;
+
+      const rawToken =
+        extractBearerToken(req) ||
+        extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
+      if (rawToken) {
+        const db = await getDb();
+        const sessionRes = await db.query(
+          `SELECT 1 FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
+          [hashToken(rawToken)],
+        );
+        authenticated = sessionRes.rows.length > 0;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        needsSetup: state.needsSetup,
+        authenticated,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/claim', async (req, res, next) => {
+    try {
+      if (!hasValidCookieMutationOrigin(req)) {
+        res.status(403).json({error: 'طلب غير مصرح به'});
+        return;
+      }
+
+      const state = await getAdminPasscodeState();
+      if (!state.needsSetup) {
+        res.status(409).json({
+          error: 'كلمة مرور لوحة التحكم مضبوطة بالفعل.',
+        });
+        return;
+      }
+
+      const passcode =
+        typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+      if (passcode.length < 8 || passcode.length > 128) {
+        res.status(400).json({
+          error: 'كلمة مرور لوحة التحكم يجب أن تكون بين 8 و128 محرفاً.',
+        });
+        return;
+      }
+
+      const passcodeHash = hashPassword(passcode);
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashToken(rawToken);
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+      const claimed = await withTransaction(async (client) => {
+        const inserted = await client.query(
+          `
+          INSERT INTO app_settings (key, value)
+          VALUES ('admin_passcode_hash', $1)
+          ON CONFLICT (key) DO NOTHING
+          RETURNING key
+          `,
+          [passcodeHash],
+        );
+
+        if (inserted.rows.length === 0) {
+          return false;
+        }
+
+        await client.query(
+          `INSERT INTO admin_sessions (token_hash, expires_at) VALUES ($1, $2)`,
+          [tokenHash, expiresAt],
+        );
+        return true;
+      });
+
+      if (!claimed) {
+        res.status(409).json({error: 'تم إعداد كلمة مرور لوحة التحكم مسبقاً.'});
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      setNamedCookie(req, res, ADMIN_COOKIE_NAME, rawToken);
+      res.status(201).json({ok: true});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/login', async (req, res, next) => {
+    try {
+      if (!hasValidCookieMutationOrigin(req)) {
+        res.status(403).json({error: 'طلب غير مصرح به'});
+        return;
+      }
+
+      const passcode =
+        typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+      if (!passcode) {
+        res.status(400).json({error: 'يرجى إدخال كلمة مرور لوحة التحكم'});
+        return;
+      }
+
+      const state = await getAdminPasscodeState();
+      if (state.needsSetup) {
+        res.status(409).json({error: 'يرجى تعيين كلمة مرور لوحة التحكم أولاً.'});
+        return;
+      }
+
+      let valid = false;
+      if (state.envPasscode) {
+        valid = constantTimeHashEquals(
+          hashToken(passcode),
+          hashToken(state.envPasscode),
+        );
+      } else if (state.claimedHash) {
+        valid = verifyPassword(passcode, state.claimedHash);
+      }
+
+      if (!valid) {
+        res.status(401).json({error: 'كلمة مرور لوحة التحكم غير صحيحة'});
+        return;
+      }
+
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashToken(rawToken);
+      const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+      const db = await getDb();
+      await db.query(`DELETE FROM admin_sessions WHERE expires_at <= NOW()`);
+      await db.query(
+        `INSERT INTO admin_sessions (token_hash, expires_at) VALUES ($1, $2)`,
+        [tokenHash, expiresAt],
+      );
+
+      res.setHeader('Cache-Control', 'no-store');
+      setNamedCookie(req, res, ADMIN_COOKIE_NAME, rawToken);
+      res.json({ok: true});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/admin/logout', async (req, res, next) => {
+    try {
+      const bearerToken = extractBearerToken(req);
+      const cookieToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
+
+      if (!bearerToken && cookieToken && !hasValidCookieMutationOrigin(req)) {
+        res.status(403).json({error: 'طلب غير مصرح به'});
+        return;
+      }
+
+      const tokenHashes = Array.from(
+        new Set(
+          [bearerToken, cookieToken]
+            .filter((t): t is string => Boolean(t))
+            .map((t) => hashToken(t)),
+        ),
+      );
+
+      if (tokenHashes.length > 0) {
+        const db = await getDb();
+        await db.query(
+          `DELETE FROM admin_sessions WHERE token_hash = ANY($1::text[])`,
+          [tokenHashes],
+        );
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+      res.json({ok: true});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get(
+    '/api/admin/deposits',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const db = await getDb();
+        const result = await db.query(
+          `
+          SELECT
+            d.*,
+            u.username,
+            u.email AS user_email,
+            u.balance_syp AS user_balance_syp
+          FROM deposits d
+          JOIN users u ON u.id = d.user_id
+          ORDER BY
+            CASE WHEN d.status = 'pending' THEN 0 ELSE 1 END,
+            d.created_at DESC
+          LIMIT 200
+          `,
+        );
+
+        const deposits = result.rows.map((row) => mapAdminDepositRow(row));
+        const counts = {
+          total: deposits.length,
+          pending: deposits.filter((d) => d.status === 'pending').length,
+          approved: deposits.filter((d) => d.status === 'approved').length,
+          rejected: deposits.filter(
+            (d) => d.status === 'unapproved' || d.status === 'error_not_found',
+          ).length,
+          totalApprovedSyp: deposits
+            .filter((d) => d.status === 'approved' && d.credited)
+            .reduce((sum, d) => sum + d.creditAmountSyp, 0),
+        };
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({deposits, counts});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/deposits/:depositId/verify',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const depositId = Number(req.params.depositId);
+        if (!Number.isSafeInteger(depositId) || depositId <= 0) {
+          res.status(400).json({error: 'رقم طلب الإيداع غير صالح'});
+          return;
+        }
+
+        const {baseUrl, apiKey} = getScConfig();
+        if (!apiKey) {
+          res.status(503).json({
+            error: 'خدمة التحقق غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+          });
+          return;
+        }
+
+        const db = await getDb();
+        const existingCheck = await db.query(
+          `SELECT deposit_id, credited, status FROM deposits WHERE deposit_id = $1 LIMIT 1`,
+          [depositId],
+        );
+        if (existingCheck.rows.length === 0) {
+          res.status(404).json({error: 'طلب الإيداع غير موجود'});
+          return;
+        }
+
+        const upstreamRes = await fetch(`${baseUrl}/deposits/${depositId}`, {
+          method: 'GET',
+          headers: {
+            'X-Api-Key': apiKey,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        const rawText = await upstreamRes.text().catch(() => '');
+        let payload: {
+          error?: boolean;
+          status?: string;
+          message?: string;
+          deposit?: Record<string, unknown>;
+        } = {};
+        if (rawText) {
+          try {
+            payload = JSON.parse(rawText);
+          } catch {
+            payload = {};
+          }
+        }
+
+        if (!upstreamRes.ok && upstreamRes.status >= 500) {
+          res.status(502).json({
+            error: 'تعذر التواصل مع خدمة التحقق حالياً، يرجى المحاولة لاحقاً.',
+          });
+          return;
+        }
+
+        const upstreamStatus = normalizeDepositStatus(
+          payload.status ?? payload.deposit?.status ?? (upstreamRes.status === 404 ? 'error_not_found' : 'pending'),
+        );
+        const upstreamMessage =
+          typeof payload.message === 'string' && payload.message.trim()
+            ? payload.message.trim()
+            : '';
+
+        const outcome = await withTransaction(async (client) => {
+          const lockedRes = await client.query(
+            `SELECT * FROM deposits WHERE deposit_id = $1 FOR UPDATE`,
+            [depositId],
+          );
+
+          if (lockedRes.rows.length === 0) {
+            return null;
+          }
+
+          const current = lockedRes.rows[0];
+          const wasPending = current.status === 'pending';
+
+          if (upstreamStatus === 'approved') {
+            if (Boolean(current.credited)) {
+              await client.query(
+                `
+                UPDATE deposits
+                SET status = 'approved',
+                    status_message = COALESCE(NULLIF($1, ''), status_message),
+                    last_checked_at = NOW(),
+                    updated_at = NOW()
+                WHERE deposit_id = $2
+                `,
+                [upstreamMessage, depositId],
+              );
+
+              const refreshed = await client.query(
+                `
+                SELECT d.*, u.username, u.email AS user_email, u.balance_syp AS user_balance_syp
+                FROM deposits d
+                JOIN users u ON u.id = d.user_id
+                WHERE d.deposit_id = $1
+                LIMIT 1
+                `,
+                [depositId],
+              );
+
+              return {
+                deposit: mapAdminDepositRow(refreshed.rows[0]),
+                upstreamStatus,
+                creditedNow: false,
+                alreadyCredited: true,
+                message: `تمت إضافة الطلب ${current.deposit_number} مسبقاً ولا يمكن تكرار الإضافة.`,
+              };
+            }
+
+            const creditSyp = Number(current.credit_amount_syp);
+            const claimUpdate = await client.query(
+              `
+              UPDATE deposits
+              SET status = 'approved',
+                  status_message = $1,
+                  credited = TRUE,
+                  credited_at = NOW(),
+                  last_checked_at = NOW(),
+                  updated_at = NOW()
+              WHERE deposit_id = $2 AND credited = FALSE
+              RETURNING *
+              `,
+              [
+                upstreamMessage ||
+                  'مقبولة ومضافة — تمت إضافة رصيد طلب الإيداع إلى الحساب',
+                depositId,
+              ],
+            );
+
+            let creditedNow = false;
+            if (claimUpdate.rows.length === 1 && creditSyp > 0) {
+              creditedNow = true;
+              await client.query(
+                `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
+                [creditSyp, current.user_id],
+              );
+
+              await client.query(
+                `INSERT INTO transactions (user_id, amount_syp, type, note) VALUES ($1, $2, 'deposit', $3)`,
+                [current.user_id, creditSyp, `إيداع مقبول ${current.deposit_number}`],
+              );
+
+              await client.query(
+                `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+                [
+                  current.user_id,
+                  `تم قبول الإيداع ${current.deposit_number}`,
+                  `تمت إضافة ${creditSyp.toLocaleString('en-US')} SYP إلى رصيدك بنجاح.`,
+                ],
+              );
+            }
+
+            const refreshed = await client.query(
+              `
+              SELECT d.*, u.username, u.email AS user_email, u.balance_syp AS user_balance_syp
+              FROM deposits d
+              JOIN users u ON u.id = d.user_id
+              WHERE d.deposit_id = $1
+              LIMIT 1
+              `,
+              [depositId],
+            );
+
+            return {
+              deposit: mapAdminDepositRow(refreshed.rows[0]),
+              upstreamStatus,
+              creditedNow,
+              alreadyCredited: !creditedNow,
+              message: creditedNow
+                ? `تم التحقق: الطلب ${current.deposit_number} مقبول، وتمت إضافة ${creditSyp.toLocaleString('en-US')} SYP إلى رصيد المستخدم.`
+                : `تمت إضافة الطلب ${current.deposit_number} مسبقاً.`,
+            };
+          }
+
+          if (
+            upstreamStatus === 'unapproved' ||
+            upstreamStatus === 'error_not_found'
+          ) {
+            const rejectionMessage =
+              upstreamMessage ||
+              (upstreamStatus === 'error_not_found'
+                ? 'رقم طلب الإيداع غير موجود لدى المزود ولم تتم إضافة أي رصيد.'
+                : 'مرفوضة ولم تتم إضافة أي رصيد.');
+
+            await client.query(
+              `
+              UPDATE deposits
+              SET status = $1,
+                  status_message = $2,
+                  last_checked_at = NOW(),
+                  updated_at = NOW()
+              WHERE deposit_id = $3
+              `,
+              [upstreamStatus, rejectionMessage, depositId],
+            );
+
+            if (wasPending) {
+              await client.query(
+                `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+                [
+                  current.user_id,
+                  `تم رفض طلب الإيداع ${current.deposit_number}`,
+                  rejectionMessage,
+                ],
+              );
+            }
+
+            const refreshed = await client.query(
+              `
+              SELECT d.*, u.username, u.email AS user_email, u.balance_syp AS user_balance_syp
+              FROM deposits d
+              JOIN users u ON u.id = d.user_id
+              WHERE d.deposit_id = $1
+              LIMIT 1
+              `,
+              [depositId],
+            );
+
+            return {
+              deposit: mapAdminDepositRow(refreshed.rows[0]),
+              upstreamStatus,
+              creditedNow: false,
+              alreadyCredited: false,
+              message: `تم التحقق: الطلب ${current.deposit_number} مرفوض ولم تتم إضافة أي رصيد.`,
+            };
+          }
+
+          await client.query(
+            `
+            UPDATE deposits
+            SET status = 'pending',
+                status_message = $1,
+                last_checked_at = NOW(),
+                updated_at = NOW()
+            WHERE deposit_id = $2
+            `,
+            [
+              upstreamMessage || 'طلب الإيداع ما زال قيد المراجعة.',
+              depositId,
+            ],
+          );
+
+          const refreshed = await client.query(
+            `
+            SELECT d.*, u.username, u.email AS user_email, u.balance_syp AS user_balance_syp
+            FROM deposits d
+            JOIN users u ON u.id = d.user_id
+            WHERE d.deposit_id = $1
+            LIMIT 1
+            `,
+            [depositId],
+          );
+
+          return {
+            deposit: mapAdminDepositRow(refreshed.rows[0]),
+            upstreamStatus: 'pending',
+            creditedNow: false,
+            alreadyCredited: false,
+            message: `الطلب ${current.deposit_number} ما زال قيد المراجعة.`,
+          };
+        });
+
+        if (!outcome) {
+          res.status(404).json({error: 'طلب الإيداع غير موجود'});
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(outcome);
+      } catch (err) {
+        console.error('Admin deposit verify failed:', err);
+        next(err);
+      }
+    },
+  );
 
   app.post('/api/auth/register/request-code', async (req, res, next) => {
     try {
