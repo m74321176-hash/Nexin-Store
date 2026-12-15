@@ -1,13 +1,16 @@
 import type {
   AccountSummaryResponse,
   AdminDepositsResponse,
+  AdminOrdersResponse,
   AdminStatusResponse,
   AdminUsersResponse,
   AdminVerifyDepositResponse,
+  CreateOrderResponse,
   DepositItem,
   PaymentMethodsResponse,
   SectionProductsResponse,
   SectionsResponse,
+  SyncOrdersResponse,
   UserProfile,
 } from './types';
 
@@ -147,6 +150,32 @@ export function fetchSectionProducts(token: string, sectionId: string) {
   );
 }
 
+export function createOrder(
+  token: string,
+  payload: {
+    productId: number;
+    qty: number;
+    dynamicFields: Record<string, string>;
+  },
+) {
+  return requestJson<CreateOrderResponse>(
+    '/api/orders',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    token,
+  );
+}
+
+export function syncProcessingOrders(token: string) {
+  return requestJson<SyncOrdersResponse>(
+    '/api/orders/sync-processing',
+    {method: 'POST'},
+    token,
+  );
+}
+
 export function fetchPaymentMethods(token: string) {
   return requestJson<PaymentMethodsResponse>(
     '/api/deposit/payment-methods',
@@ -266,6 +295,25 @@ export function fetchAdminUsers(
 ) {
   return requestJson<AdminUsersResponse>(
     '/api/admin/users',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminOrders(
+  searchQuery?: string,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  const trimmed = searchQuery?.trim() ?? '';
+  const url = trimmed
+    ? `/api/admin/orders?q=${encodeURIComponent(trimmed)}`
+    : '/api/admin/orders';
+  return requestJson<AdminOrdersResponse>(
+    url,
     {
       method: 'GET',
       headers: adminHeaders(adminToken),

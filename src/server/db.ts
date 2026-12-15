@@ -111,14 +111,75 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE TABLE IF NOT EXISTS orders (
       id SERIAL PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      order_number TEXT NOT NULL DEFAULT '',
+      ns_order_number TEXT NOT NULL DEFAULT '',
       title TEXT NOT NULL,
+      service_name TEXT NOT NULL DEFAULT '',
+      package_name TEXT NOT NULL DEFAULT '',
+      product_id BIGINT,
+      section_id TEXT NOT NULL DEFAULT '',
+      qty INTEGER NOT NULL DEFAULT 1,
       amount_syp BIGINT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      status TEXT NOT NULL DEFAULT 'processing',
+      dynamic_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
+      digital_code TEXT,
+      refunded BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS order_number TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS ns_order_number TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS service_name TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS package_name TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS product_id BIGINT;
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS section_id TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS qty INTEGER NOT NULL DEFAULT 1;
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS dynamic_fields JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS digital_code TEXT;
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS refunded BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    UPDATE orders
+    SET ns_order_number = 'NS-' || LPAD(id::text, 8, '0') || SUBSTR(MD5(id::text || '-' || COALESCE(order_number, '')), 1, 11)
+    WHERE ns_order_number = '';
 
     CREATE INDEX IF NOT EXISTS idx_orders_user_created
       ON orders(user_id, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_orders_created_desc
+      ON orders(created_at DESC, id DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_orders_user_status
+      ON orders(user_id, status);
+
+    CREATE INDEX IF NOT EXISTS idx_orders_order_number
+      ON orders(order_number);
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_ns_order_number_unique
+      ON orders(ns_order_number)
+      WHERE ns_order_number <> '';
 
     CREATE TABLE IF NOT EXISTS notifications (
       id SERIAL PRIMARY KEY,

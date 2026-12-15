@@ -28,10 +28,31 @@ export interface TransactionItem {
 
 export interface OrderItem {
   id: number;
+  orderNumber: string;
   title: string;
+  serviceName: string;
+  packageName: string;
+  productId: number | null;
+  sectionId: string;
+  qty: number;
   amountSyp: number;
-  status: string;
+  status: 'processing' | 'completed' | 'rejected' | string;
+  digitalCode: string | null;
+  dynamicFields: Record<string, string>;
   createdAt: string;
+}
+
+export interface CreateOrderResponse {
+  message: string;
+  order: OrderItem;
+  balanceSyp: number;
+}
+
+export interface SyncOrdersResponse {
+  checkedCount: number;
+  updatedCount: number;
+  balanceSyp: number;
+  orders: OrderItem[];
 }
 
 export interface NotificationItem {
@@ -246,4 +267,36 @@ export interface AdminUsersResponse {
     banned: number;
     totalBalanceSyp: number;
   };
+}
+
+export interface AdminOrderItem {
+  id: number;
+  nsOrderNumber: string;
+  scOrderNumber: string;
+  title: string;
+  serviceName: string;
+  packageName: string;
+  productId: number | null;
+  sectionId: string;
+  qty: number;
+  amountSyp: number;
+  status: 'processing' | 'completed' | 'rejected' | string;
+  digitalCode: string | null;
+  dynamicFields: Record<string, string>;
+  refunded: boolean;
+  createdAt: string;
+  updatedAt: string;
+  userId: number;
+  username: string;
+  userEmail: string;
+  userPhone: string;
+  userBalanceSyp: number;
+  userIsBanned: boolean;
+  userCreatedAt: string;
+}
+
+export interface AdminOrdersResponse {
+  orders: AdminOrderItem[];
+  query: string;
+  isSearch: boolean;
 }

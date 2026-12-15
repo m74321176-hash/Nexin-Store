@@ -33,6 +33,7 @@ import {AdminView} from './components/AdminView';
 import {AuthView} from './components/AuthView';
 import {DepositHistoryView} from './components/DepositHistoryView';
 import {DepositView} from './components/DepositView';
+import {OrdersView} from './components/OrdersView';
 import {
   clearCachedSectionProducts,
   SectionProductsView,
@@ -293,6 +294,7 @@ export default function App() {
     useState<'account' | 'deposit'>('account');
   const [authMode, setAuthMode] = useState<AuthMode>('login');
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [orderNotice, setOrderNotice] = useState<string | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
 
   const sessionEpochRef = useRef(0);
@@ -471,6 +473,7 @@ export default function App() {
       setFailedImages({});
       setAuthMode('login');
       setAuthNotice(null);
+      setOrderNotice(null);
       setActiveTab('home');
       setLoggingOut(false);
     }
@@ -616,7 +619,27 @@ export default function App() {
               <SectionProductsView
                 section={selectedSection}
                 authToken={authToken}
+                userBalanceSyp={balanceAmount}
                 onBack={() => setSelectedSection(null)}
+                onGoToDeposit={() => {
+                  setSelectedSection(null);
+                  setActiveTab('deposit');
+                }}
+                onOrderCreated={(newOrder, newBalanceSyp, message) => {
+                  setUser((prev) => {
+                    if (!prev) return prev;
+                    const nextUser = {...prev, balanceSyp: newBalanceSyp};
+                    writeCachedUser(nextUser);
+                    return nextUser;
+                  });
+                  setOrders((prev) => [
+                    newOrder,
+                    ...prev.filter((o) => o.id !== newOrder.id),
+                  ]);
+                  setOrderNotice(message ?? null);
+                  setSelectedSection(null);
+                  setActiveTab('orders');
+                }}
               />
             ) : (
               <section
@@ -873,44 +896,22 @@ export default function App() {
           ))}
 
         {activeTab === 'orders' &&
-          (user ? (
-            <section
-              dir="rtl"
-              aria-label="الطلبات"
-              className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
-            >
-              <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
-                <h1 className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                  الطلبات
-                </h1>
-                {orders.length === 0 ? (
-                  <div className="flex-1 flex items-center justify-center py-12">
-                    <p className="text-sm text-[#655942] dark:text-[#a89f8d] text-center">
-                      لا توجد طلبات حالياً
-                    </p>
-                  </div>
-                ) : (
-                  <ul className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
-                    {orders.map((order) => (
-                      <li
-                        key={order.id}
-                        className="py-4 flex items-center justify-between gap-4"
-                      >
-                        <span className="text-sm font-medium text-[#161410] dark:text-[#f6f2e9]">
-                          {order.title}
-                        </span>
-                        <span
-                          dir="ltr"
-                          className="font-[family-name:var(--font-display)] text-xs font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
-                        >
-                          {order.amountSyp.toLocaleString('en-US')} SYP
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </section>
+          (user && authToken ? (
+            <OrdersView
+              authToken={authToken}
+              orders={orders}
+              notice={orderNotice}
+              onDismissNotice={() => setOrderNotice(null)}
+              onOrdersSynced={(syncedOrders, newBalanceSyp) => {
+                setOrders(syncedOrders);
+                setUser((prev) => {
+                  if (!prev || prev.balanceSyp === newBalanceSyp) return prev;
+                  const nextUser = {...prev, balanceSyp: newBalanceSyp};
+                  writeCachedUser(nextUser);
+                  return nextUser;
+                });
+              }}
+            />
           ) : (
             <AuthView
               mode={authMode}

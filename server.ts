@@ -132,6 +132,18 @@ function generateSixDigitCode(): string {
   return crypto.randomInt(100000, 1000000).toString();
 }
 
+const NS_ORDER_ALPHANUM =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+
+function generateNsOrderNumber(): string {
+  const numericPart = `${Date.now().toString().slice(-6)}${crypto.randomInt(10, 100)}`;
+  let alphaPart = '';
+  for (let i = 0; i < 11; i += 1) {
+    alphaPart += NS_ORDER_ALPHANUM[crypto.randomInt(0, NS_ORDER_ALPHANUM.length)];
+  }
+  return `NS-${numericPart}${alphaPart}`;
+}
+
 function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return null;
@@ -340,6 +352,107 @@ function normalizeDepositStatus(raw: unknown): string {
     return 'unapproved';
   }
   return 'pending';
+}
+
+function normalizeOrderStatus(
+  raw: unknown,
+): 'processing' | 'completed' | 'rejected' {
+  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (
+    val === 'completed' ||
+    val === 'complete' ||
+    val === 'success' ||
+    val === 'delivered' ||
+    val === 'approved' ||
+    val === 'done'
+  ) {
+    return 'completed';
+  }
+  if (
+    val === 'rejected' ||
+    val === 'failed' ||
+    val === 'cancelled' ||
+    val === 'canceled' ||
+    val === 'refunded' ||
+    val === 'error'
+  ) {
+    return 'rejected';
+  }
+  return 'processing';
+}
+
+function parseDynamicFields(rawFields: unknown): Record<string, string> {
+  const dynamicFields: Record<string, string> = {};
+  if (rawFields && typeof rawFields === 'object' && !Array.isArray(rawFields)) {
+    for (const [k, v] of Object.entries(rawFields as Record<string, unknown>)) {
+      if (v !== null && v !== undefined) {
+        dynamicFields[k] = String(v);
+      }
+    }
+  }
+  return dynamicFields;
+}
+
+function mapOrderRow(row: Record<string, unknown>) {
+  return {
+    id: Number(row.id),
+    orderNumber: String(row.ns_order_number ?? ''),
+    title: String(row.title ?? ''),
+    serviceName: String(row.service_name ?? ''),
+    packageName: String(row.package_name ?? ''),
+    productId:
+      row.product_id !== null && row.product_id !== undefined
+        ? Number(row.product_id)
+        : null,
+    sectionId: String(row.section_id ?? ''),
+    qty: Number(row.qty ?? 1),
+    amountSyp: Number(row.amount_syp ?? 0),
+    status: normalizeOrderStatus(row.status),
+    digitalCode:
+      typeof row.digital_code === 'string' && row.digital_code.trim().length > 0
+        ? row.digital_code.trim()
+        : null,
+    dynamicFields: parseDynamicFields(row.dynamic_fields),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+  };
+}
+
+function mapAdminOrderRow(row: Record<string, unknown>) {
+  return {
+    id: Number(row.id),
+    nsOrderNumber: String(row.ns_order_number ?? ''),
+    scOrderNumber: String(row.order_number ?? ''),
+    title: String(row.title ?? ''),
+    serviceName: String(row.service_name ?? ''),
+    packageName: String(row.package_name ?? ''),
+    productId:
+      row.product_id !== null && row.product_id !== undefined
+        ? Number(row.product_id)
+        : null,
+    sectionId: String(row.section_id ?? ''),
+    qty: Number(row.qty ?? 1),
+    amountSyp: Number(row.amount_syp ?? 0),
+    status: normalizeOrderStatus(row.status),
+    digitalCode:
+      typeof row.digital_code === 'string' && row.digital_code.trim().length > 0
+        ? row.digital_code.trim()
+        : null,
+    dynamicFields: parseDynamicFields(row.dynamic_fields),
+    refunded: Boolean(row.refunded),
+    createdAt: new Date(String(row.created_at)).toISOString(),
+    updatedAt: row.updated_at
+      ? new Date(String(row.updated_at)).toISOString()
+      : new Date(String(row.created_at)).toISOString(),
+    userId: Number(row.user_id),
+    username: String(row.username ?? ''),
+    userEmail: String(row.user_email ?? ''),
+    userPhone: String(row.user_phone ?? ''),
+    userBalanceSyp: Number(row.user_balance_syp ?? 0),
+    userIsBanned: Boolean(row.user_is_banned),
+    userCreatedAt: row.user_created_at
+      ? new Date(String(row.user_created_at)).toISOString()
+      : '',
+  };
 }
 
 function mapDepositRow(row: Record<string, unknown>) {
@@ -1413,7 +1526,7 @@ async function startServer() {
               ? payload.catalogRevision
               : null;
 
-          void withTransaction(async (client) => {
+          await withTransaction(async (client) => {
             const productIds = allPackagesToSave.map((p) => p.id);
             await client.query(
               `DELETE FROM section_product_packages WHERE section_id = $1 AND NOT (product_id = ANY($2::bigint[]))`,
@@ -1503,6 +1616,564 @@ async function startServer() {
         });
       } catch (err) {
         console.error('Failed to fetch SC section products:', err);
+        next(err);
+      }
+    },
+  );
+
+  app.post('/api/orders', requireAuth, async (req: AuthedRequest, res, next) => {
+    try {
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as Record<string, unknown>)
+          : {};
+
+      const productId = Number(body.productId);
+      const qtyRaw = body.qty === undefined ? 1 : Number(body.qty);
+      const rawDynamicFields =
+        body.dynamicFields &&
+        typeof body.dynamicFields === 'object' &&
+        !Array.isArray(body.dynamicFields)
+          ? (body.dynamicFields as Record<string, unknown>)
+          : {};
+
+      if (!Number.isSafeInteger(productId) || productId <= 0) {
+        res.status(400).json({error: 'معرّف الباقة غير صالح'});
+        return;
+      }
+
+      if (!Number.isSafeInteger(qtyRaw) || qtyRaw <= 0) {
+        res.status(400).json({error: 'الكمية المطلوبة غير صالحة'});
+        return;
+      }
+
+      const {baseUrl, apiKey} = getScConfig();
+      if (!apiKey) {
+        res.status(503).json({
+          error: 'خدمة تنفيذ الطلبات غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
+        });
+        return;
+      }
+
+      const db = await getDb();
+      const pkgRes = await db.query(
+        `
+        SELECT
+          product_id, section_id, game_id, game_name, package_name,
+          price, available, is_active, min_qty, max_qty, dynamic_fields
+        FROM section_product_packages
+        WHERE product_id = $1
+        LIMIT 1
+        `,
+        [productId],
+      );
+
+      if (pkgRes.rows.length === 0) {
+        res.status(404).json({
+          error: 'بيانات هذه الباقة غير محفوظة بعد، يرجى فتح القسم وتحديثه أولاً.',
+        });
+        return;
+      }
+
+      const pkgRow = pkgRes.rows[0];
+      const isAvailable =
+        Boolean(pkgRow.available) && Number(pkgRow.is_active ?? 1) === 1;
+      if (!isAvailable) {
+        res.status(400).json({error: 'هذه الباقة غير متوفرة للشحن حالياً'});
+        return;
+      }
+
+      const minQty = Math.max(1, Number(pkgRow.min_qty ?? 1));
+      const maxQty = Math.max(minQty, Number(pkgRow.max_qty ?? 1));
+      if (qtyRaw < minQty || qtyRaw > maxQty) {
+        res.status(400).json({
+          error: `الكمية المسموحة لهذه الباقة هي من ${minQty} إلى ${maxQty}`,
+        });
+        return;
+      }
+
+      const expectedFields = Array.isArray(pkgRow.dynamic_fields)
+        ? (pkgRow.dynamic_fields as Array<{
+            name?: unknown;
+            label?: unknown;
+            required?: unknown;
+          }>)
+        : [];
+
+      const cleanDynamicFields: Record<string, string> = {};
+      for (const field of expectedFields) {
+        const fieldName = String(field.name ?? '').trim();
+        if (!fieldName) continue;
+        const fieldLabel = String(field.label ?? fieldName);
+        const val =
+          rawDynamicFields[fieldName] !== undefined &&
+          rawDynamicFields[fieldName] !== null
+            ? String(rawDynamicFields[fieldName]).trim()
+            : '';
+        if (Boolean(field.required) && val.length === 0) {
+          res.status(400).json({
+            error: `يرجى إدخال ${fieldLabel}`,
+          });
+          return;
+        }
+        if (val.length > 200) {
+          res.status(400).json({
+            error: `قيمة ${fieldLabel} طويلة جداً`,
+          });
+          return;
+        }
+        if (val.length > 0) {
+          cleanDynamicFields[fieldName] = val;
+        }
+      }
+
+      // Preserve any extra non-empty dynamic fields if schema had none explicitly listed
+      if (expectedFields.length === 0) {
+        for (const [k, v] of Object.entries(rawDynamicFields)) {
+          const key = k.trim();
+          const val = v !== null && v !== undefined ? String(v).trim() : '';
+          if (key && val && val.length <= 200) {
+            cleanDynamicFields[key] = val;
+          }
+        }
+      }
+
+      const unitPrice = Number(pkgRow.price ?? 0);
+      const totalCostSyp = Math.round(unitPrice * qtyRaw);
+      if (!Number.isFinite(totalCostSyp) || totalCostSyp <= 0) {
+        res.status(400).json({error: 'سعر الباقة غير صالح'});
+        return;
+      }
+
+      const userId = req.user!.id;
+
+      // Verify user balance & reserve amount atomically before upstream order call
+      const reserveResult = await withTransaction(async (client) => {
+        const userLock = await client.query(
+          `SELECT id, balance_syp, is_banned FROM users WHERE id = $1 FOR UPDATE`,
+          [userId],
+        );
+        if (userLock.rows.length === 0) {
+          return {ok: false as const, status: 401, error: 'الحساب غير موجود'};
+        }
+        if (Boolean(userLock.rows[0].is_banned)) {
+          return {
+            ok: false as const,
+            status: 403,
+            error: 'هذا الحساب محظور ولا يمكنه إجراء طلبات',
+          };
+        }
+        const currentBalance = Number(userLock.rows[0].balance_syp ?? 0);
+        if (currentBalance < totalCostSyp) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: `رصيدك الحالي (${currentBalance.toLocaleString('en-US')} SYP) غير كافٍ لإتمام هذا الطلب (${totalCostSyp.toLocaleString('en-US')} SYP).`,
+          };
+        }
+
+        const deducted = await client.query(
+          `UPDATE users SET balance_syp = balance_syp - $1 WHERE id = $2 RETURNING balance_syp`,
+          [totalCostSyp, userId],
+        );
+        return {
+          ok: true as const,
+          balanceAfterReserve: Number(deducted.rows[0].balance_syp ?? 0),
+        };
+      });
+
+      if (!reserveResult.ok) {
+        res.status(reserveResult.status).json({error: reserveResult.error});
+        return;
+      }
+
+      async function refundReservedBalance(): Promise<void> {
+        await withTransaction(async (client) => {
+          await client.query(
+            `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
+            [totalCostSyp, userId],
+          );
+        }).catch((refundErr) => {
+          console.error('CRITICAL: Failed to refund reserved order balance:', refundErr);
+        });
+      }
+
+      let upstreamRes: globalThis.Response;
+      try {
+        upstreamRes = await fetch(`${baseUrl}/orders`, {
+          method: 'POST',
+          headers: {
+            'X-Api-Key': apiKey,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            productId,
+            qty: qtyRaw,
+            dynamicFields: cleanDynamicFields,
+          }),
+          signal: AbortSignal.timeout(20_000),
+        });
+      } catch (fetchErr) {
+        await refundReservedBalance();
+        console.error('SC create order network error:', fetchErr);
+        res.status(502).json({
+          error: 'تعذر الاتصال بمزود تنفيذ الطلبات، لم يتم خصم الرصيد.',
+        });
+        return;
+      }
+
+      const payload = (await upstreamRes.json().catch(() => ({}))) as {
+        error?: boolean;
+        message?: string;
+        order?: {
+          orderId?: string;
+          status?: string;
+          product?: string;
+          productId?: number;
+          category?: string;
+          qty?: number;
+          price?: number;
+          newBalance?: number;
+          code?: string | null;
+        };
+      };
+
+      if (
+        !upstreamRes.ok ||
+        payload?.error ||
+        !payload?.order ||
+        !payload.order.orderId
+      ) {
+        await refundReservedBalance();
+        const errMsg =
+          typeof payload?.message === 'string' && payload.message.trim()
+            ? payload.message.trim()
+            : 'تعذر إرسال الطلب لدى المزود، لم يتم خصم الرصيد.';
+        res
+          .status(upstreamRes.status >= 400 && upstreamRes.status < 500 ? 400 : 502)
+          .json({error: errMsg});
+        return;
+      }
+
+      const upstreamOrder = payload.order;
+      const scOrderNumber = String(upstreamOrder.orderId).trim();
+      const initialStatus = normalizeOrderStatus(
+        upstreamOrder.status ?? 'processing',
+      );
+      const digitalCode =
+        typeof upstreamOrder.code === 'string' && upstreamOrder.code.trim().length > 0
+          ? upstreamOrder.code.trim()
+          : null;
+
+      const serviceName = String(pkgRow.game_name ?? '').trim();
+      const packageName = String(
+        upstreamOrder.product ?? pkgRow.package_name ?? '',
+      ).trim();
+      const title =
+        serviceName && packageName && serviceName !== packageName
+          ? `${serviceName} — ${packageName}`
+          : packageName || serviceName;
+
+      const finalized = await withTransaction(async (client) => {
+        const isImmediatelyRejected = initialStatus === 'rejected';
+        let finalBalance = reserveResult.balanceAfterReserve;
+
+        if (isImmediatelyRejected) {
+          const refundedRes = await client.query(
+            `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
+            [totalCostSyp, userId],
+          );
+          finalBalance = Number(refundedRes.rows[0].balance_syp ?? finalBalance);
+        }
+
+        let nsOrderNumber = generateNsOrderNumber();
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const dupCheck = await client.query(
+            `SELECT 1 FROM orders WHERE ns_order_number = $1 LIMIT 1`,
+            [nsOrderNumber],
+          );
+          if (dupCheck.rows.length === 0) break;
+          nsOrderNumber = generateNsOrderNumber();
+        }
+
+        const insertedOrder = await client.query(
+          `
+          INSERT INTO orders (
+            user_id, order_number, ns_order_number, title, service_name, package_name,
+            product_id, section_id, qty, amount_syp, status,
+            dynamic_fields, digital_code, refunded
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
+          RETURNING *
+          `,
+          [
+            userId,
+            scOrderNumber,
+            nsOrderNumber,
+            title,
+            serviceName,
+            packageName,
+            productId,
+            String(pkgRow.section_id ?? ''),
+            qtyRaw,
+            totalCostSyp,
+            initialStatus,
+            JSON.stringify(cleanDynamicFields),
+            digitalCode,
+            isImmediatelyRejected,
+          ],
+        );
+
+        await client.query(
+          `
+          INSERT INTO transactions (user_id, amount_syp, type, note)
+          VALUES ($1, $2, 'order', $3)
+          `,
+          [userId, -totalCostSyp, `طلب ${title} (${nsOrderNumber})`],
+        );
+
+        if (isImmediatelyRejected) {
+          await client.query(
+            `
+            INSERT INTO transactions (user_id, amount_syp, type, note)
+            VALUES ($1, $2, 'refund', $3)
+            `,
+            [userId, totalCostSyp, `استرجاع رصيد طلب مرفوض (${nsOrderNumber})`],
+          );
+        }
+
+        return {
+          order: mapOrderRow(insertedOrder.rows[0]),
+          balanceSyp: finalBalance,
+        };
+      });
+
+      res.status(201).json({
+        message: `تم استلام طلب ${packageName} برقم ${finalized.order.orderNumber} وإرساله للتنفيذ بنجاح`,
+        order: finalized.order,
+        balanceSyp: finalized.balanceSyp,
+      });
+    } catch (err) {
+      console.error('Failed to create order:', err);
+      next(err);
+    }
+  });
+
+  app.post(
+    '/api/orders/sync-processing',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const db = await getDb();
+        const userId = req.user!.id;
+
+        const processingRes = await db.query(
+          `
+          SELECT id, order_number, title, amount_syp, status, digital_code, refunded
+          FROM orders
+          WHERE user_id = $1 AND status = 'processing' AND order_number <> ''
+          ORDER BY created_at DESC
+          `,
+          [userId],
+        );
+
+        let updatedCount = 0;
+        const processingRows = processingRes.rows;
+        const checkedCount = processingRows.length;
+
+        if (checkedCount > 0) {
+          const {baseUrl, apiKey} = getScConfig();
+          if (apiKey) {
+            const orderIds = processingRows
+              .map((r) => String(r.order_number ?? '').trim())
+              .filter(Boolean);
+
+            const chunks: string[][] = [];
+            for (let i = 0; i < orderIds.length; i += 30) {
+              chunks.push(orderIds.slice(i, i + 30));
+            }
+
+            const upstreamMap = new Map<
+              string,
+              {status: 'processing' | 'completed' | 'rejected'; code: string | null}
+            >();
+
+            for (const chunk of chunks) {
+              const joinedIds = chunk.map(encodeURIComponent).join(',');
+              try {
+                const upstreamRes = await fetch(
+                  `${baseUrl}/orders/${joinedIds}`,
+                  {
+                    method: 'GET',
+                    headers: {
+                      'X-Api-Key': apiKey,
+                      Accept: 'application/json',
+                    },
+                    signal: AbortSignal.timeout(15_000),
+                  },
+                );
+
+                if (!upstreamRes.ok) {
+                  continue;
+                }
+
+                const payload = (await upstreamRes.json().catch(() => ({}))) as {
+                  error?: boolean;
+                  order?: Record<string, unknown>;
+                  orders?: Array<Record<string, unknown>>;
+                };
+
+                if (payload?.error) continue;
+
+                const list = Array.isArray(payload.orders)
+                  ? payload.orders
+                  : payload.order && typeof payload.order === 'object'
+                    ? [payload.order]
+                    : [];
+
+                for (const item of list) {
+                  if (!item || typeof item !== 'object' || item.error === true) {
+                    continue;
+                  }
+                  const oid = String(item.orderId ?? '').trim();
+                  if (!oid) continue;
+                  const nextStatus = normalizeOrderStatus(item.status);
+                  const nextCode =
+                    typeof item.code === 'string' && item.code.trim().length > 0
+                      ? item.code.trim()
+                      : null;
+                  upstreamMap.set(oid, {status: nextStatus, code: nextCode});
+                }
+              } catch (syncErr) {
+                console.warn('Order status check chunk failed:', syncErr);
+              }
+            }
+
+            if (upstreamMap.size > 0) {
+              await withTransaction(async (client) => {
+                for (const [scOrderNumber, info] of upstreamMap.entries()) {
+                  const lockedRes = await client.query(
+                    `
+                    SELECT id, ns_order_number, title, amount_syp, status, digital_code, refunded
+                    FROM orders
+                    WHERE user_id = $1 AND order_number = $2
+                    FOR UPDATE
+                    `,
+                    [userId, scOrderNumber],
+                  );
+
+                  if (lockedRes.rows.length === 0) continue;
+                  const row = lockedRes.rows[0];
+                  const currentStatus = normalizeOrderStatus(row.status);
+                  if (currentStatus !== 'processing') continue;
+
+                  const displayOrderNumber =
+                    String(row.ns_order_number ?? '').trim() || `#${row.id}`;
+
+                  const currentCode =
+                    typeof row.digital_code === 'string' &&
+                    row.digital_code.trim().length > 0
+                      ? row.digital_code.trim()
+                      : null;
+
+                  if (
+                    info.status === 'processing' &&
+                    (!info.code || info.code === currentCode)
+                  ) {
+                    continue;
+                  }
+
+                  const shouldRefund =
+                    info.status === 'rejected' && !Boolean(row.refunded);
+                  const amountSyp = Number(row.amount_syp ?? 0);
+
+                  await client.query(
+                    `
+                    UPDATE orders
+                    SET
+                      status = $1,
+                      digital_code = COALESCE($2, digital_code),
+                      refunded = CASE WHEN $3 THEN TRUE ELSE refunded END,
+                      updated_at = NOW()
+                    WHERE id = $4
+                    `,
+                    [info.status, info.code, shouldRefund, row.id],
+                  );
+
+                  if (shouldRefund && amountSyp > 0) {
+                    await client.query(
+                      `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
+                      [amountSyp, userId],
+                    );
+                    await client.query(
+                      `
+                      INSERT INTO transactions (user_id, amount_syp, type, note)
+                      VALUES ($1, $2, 'refund', $3)
+                      `,
+                      [
+                        userId,
+                        amountSyp,
+                        `استرجاع رصيد طلب مرفوض (${displayOrderNumber})`,
+                      ],
+                    );
+                    await client.query(
+                      `
+                      INSERT INTO notifications (user_id, title, body)
+                      VALUES ($1, $2, $3)
+                      `,
+                      [
+                        userId,
+                        'تم رفض الطلب وإرجاع الرصيد',
+                        `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${amountSyp.toLocaleString('en-US')} SYP إلى رصيدك.`,
+                      ],
+                    );
+                  } else if (info.status === 'completed') {
+                    await client.query(
+                      `
+                      INSERT INTO notifications (user_id, title, body)
+                      VALUES ($1, $2, $3)
+                      `,
+                      [
+                        userId,
+                        'اكتمل تنفيذ الطلب',
+                        info.code
+                          ? `اكتمل طلب ${row.title} (${displayOrderNumber}) وتم تسليم الكود الرقمي.`
+                          : `تم تنفيذ طلب ${row.title} (${displayOrderNumber}) بنجاح.`,
+                      ],
+                    );
+                  }
+
+                  updatedCount += 1;
+                }
+              });
+            }
+          }
+        }
+
+        const [ordersRes, userRes] = await Promise.all([
+          db.query(
+            `SELECT * FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+            [userId],
+          ),
+          db.query(`SELECT balance_syp FROM users WHERE id = $1 LIMIT 1`, [
+            userId,
+          ]),
+        ]);
+
+        const latestBalance =
+          userRes.rows.length > 0
+            ? Number(userRes.rows[0].balance_syp ?? req.user!.balanceSyp)
+            : req.user!.balanceSyp;
+
+        res.json({
+          checkedCount,
+          updatedCount,
+          balanceSyp: latestBalance,
+          orders: ordersRes.rows.map((r) => mapOrderRow(r)),
+        });
+      } catch (err) {
+        console.error('Failed to sync processing orders:', err);
         next(err);
       }
     },
@@ -2466,6 +3137,61 @@ async function startServer() {
         res.json(outcome);
       } catch (err) {
         console.error('Admin deposit verify failed:', err);
+        next(err);
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/orders',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+        const db = await getDb();
+
+        const baseSelect = `
+          SELECT
+            o.*,
+            u.username,
+            u.email AS user_email,
+            u.phone AS user_phone,
+            u.balance_syp AS user_balance_syp,
+            u.is_banned AS user_is_banned,
+            u.created_at AS user_created_at
+          FROM orders o
+          JOIN users u ON u.id = o.user_id
+        `;
+
+        const result =
+          rawQuery.length > 0
+            ? await db.query(
+                `
+                ${baseSelect}
+                WHERE
+                  o.ns_order_number ILIKE $1 ESCAPE '\\'
+                  OR o.order_number ILIKE $1 ESCAPE '\\'
+                ORDER BY o.created_at DESC, o.id DESC
+                LIMIT 50
+                `,
+                [`%${rawQuery.replace(/[%_\\]/g, '\\$&')}%`],
+              )
+            : await db.query(
+                `
+                ${baseSelect}
+                ORDER BY o.created_at DESC, o.id DESC
+                LIMIT 15
+                `,
+              );
+
+        const orders = result.rows.map((row) => mapAdminOrderRow(row));
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          orders,
+          query: rawQuery,
+          isSearch: rawQuery.length > 0,
+        });
+      } catch (err) {
         next(err);
       }
     },
@@ -3631,7 +4357,7 @@ async function startServer() {
           [userId],
         ),
         db.query(
-          `SELECT id, title, amount_syp, status, created_at FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`,
+          `SELECT * FROM orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
           [userId],
         ),
         db.query(
@@ -3649,13 +4375,7 @@ async function startServer() {
           note: r.note,
           createdAt: new Date(r.created_at).toISOString(),
         })),
-        orders: ordersRes.rows.map((r) => ({
-          id: Number(r.id),
-          title: r.title,
-          amountSyp: Number(r.amount_syp),
-          status: r.status,
-          createdAt: new Date(r.created_at).toISOString(),
-        })),
+        orders: ordersRes.rows.map((r) => mapOrderRow(r)),
         notifications: notifRes.rows.map((r) => ({
           id: Number(r.id),
           title: r.title,

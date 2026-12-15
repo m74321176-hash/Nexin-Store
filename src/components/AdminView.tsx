@@ -20,6 +20,7 @@ import {
   logoutAdmin,
   verifyAdminDeposit,
 } from '../api';
+import {AdminOrdersTab} from './AdminOrdersTab';
 import {AdminUsersTab} from './AdminUsersTab';
 import type {
   AdminDepositItem,
@@ -35,7 +36,7 @@ interface AdminViewProps {
   onExitAdmin: () => void;
 }
 
-type AdminSectionTab = 'deposits' | 'users';
+type AdminSectionTab = 'deposits' | 'orders' | 'users';
 type StatusFilter = 'all' | 'pending' | 'approved' | 'rejected';
 
 function getStatusInfo(status: DepositStatus) {
@@ -522,6 +523,19 @@ export function AdminView({
               <button
                 type="button"
                 role="tab"
+                aria-selected={activeSectionTab === 'orders'}
+                onClick={() => setActiveSectionTab('orders')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'orders'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                الطلبات
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={activeSectionTab === 'users'}
                 onClick={() => setActiveSectionTab('users')}
                 className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
@@ -536,6 +550,12 @@ export function AdminView({
 
             {activeSectionTab === 'users' ? (
               <AdminUsersTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : activeSectionTab === 'orders' ? (
+              <AdminOrdersTab
                 authToken={authToken}
                 adminToken={adminToken}
                 onSessionExpired={handleAdminSessionExpired}
