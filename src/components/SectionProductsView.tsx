@@ -1,15 +1,22 @@
 import {FormEvent, useCallback, useEffect, useState} from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Minus,
   Package,
   Plus,
   RefreshCw,
+  Send,
   XCircle,
 } from 'lucide-react';
 import {createOrder, fetchSectionProducts} from '../api';
+import {
+  calculateOrderTotal,
+  formatSypAmount,
+  roundSypAmount,
+} from '../format';
 import {
   getCachedSectionIconUrl,
   invalidateCachedSectionIcon,
@@ -191,7 +198,7 @@ export function SectionProductsView({
   const [selectedPackageId, setSelectedPackageId] = useState<number | null>(
     null,
   );
-  const [qty, setQty] = useState<number>(1);
+  const [qtyText, setQtyText] = useState<string>('1');
   const [dynamicValues, setDynamicValues] = useState<Record<string, string>>(
     {},
   );
@@ -248,7 +255,7 @@ export function SectionProductsView({
     setSelectedPackageId(null);
     setOrderError(null);
     setDynamicValues({});
-    setQty(1);
+    setQtyText('1');
     const cached = readCachedSectionProducts(section.id);
     setProducts(cached);
     setLoading(cached.length === 0);
@@ -273,15 +280,42 @@ export function SectionProductsView({
     products.find((g) => g.groupId === selectedGroupId) ?? null;
 
   const selectedPackage: ProductPackageItem | null =
-    selectedProduct?.packages.find((p) => p.id === selectedPackageId) ??
-    selectedProduct?.packages.find((p) => p.available) ??
-    selectedProduct?.packages[0] ??
-    null;
+    selectedProduct && selectedPackageId !== null
+      ? selectedProduct.packages.find((p) => p.id === selectedPackageId) ?? null
+      : null;
 
-  function selectPackage(pkg: ProductPackageItem) {
+  function openPackageDetails(pkg: ProductPackageItem) {
+    const initialQty = Math.max(1, Math.trunc(pkg.minQty || 1));
     setSelectedPackageId(pkg.id);
-    setQty(Math.max(1, pkg.minQty));
+    setQtyText(String(initialQty));
+    setDynamicValues({});
     setOrderError(null);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({top: 0, behavior: 'smooth'});
+    }
+  }
+
+  function parseSelectedQty(pkg: ProductPackageItem): {
+    raw: number;
+    valid: boolean;
+    minQty: number;
+    maxQty: number;
+  } {
+    const minQty = Math.max(1, Math.trunc(pkg.minQty || 1));
+    const maxQty = Math.max(minQty, Math.trunc(pkg.maxQty || minQty));
+    const trimmed = qtyText.trim();
+    const num = Number(trimmed);
+    const valid =
+      trimmed.length > 0 &&
+      Number.isSafeInteger(num) &&
+      num >= minQty &&
+      num <= maxQty;
+    return {
+      raw: Number.isFinite(num) ? Math.trunc(num) : 0,
+      valid,
+      minQty,
+      maxQty,
+    };
   }
 
   async function handleOrderSubmit(event: FormEvent) {
@@ -295,11 +329,11 @@ export function SectionProductsView({
       return;
     }
 
-    const minQty = Math.max(1, selectedPackage.minQty);
-    const maxQty = Math.max(minQty, selectedPackage.maxQty);
-    if (qty < minQty || qty > maxQty) {
+    const {raw: parsedQty, valid: qtyValid, minQty, maxQty} =
+      parseSelectedQty(selectedPackage);
+    if (!qtyValid) {
       setOrderError(
-        `الكمية المسموحة لهذه الباقة هي من ${minQty} إلى ${maxQty}`,
+        `الكمية المسموحة لهذه الباقة هي من ${minQty.toLocaleString('en-US')} إلى ${maxQty.toLocaleString('en-US')}`,
       );
       return;
     }
@@ -317,10 +351,16 @@ export function SectionProductsView({
       }
     }
 
-    const totalCostSyp = Math.round(selectedPackage.price * qty);
-    if (userBalanceSyp < totalCostSyp) {
+    const totalCostSyp = calculateOrderTotal(selectedPackage.price, parsedQty);
+    if (totalCostSyp <= 0) {
+      setOrderError('إجمالي تكلفة الطلب غير صالح');
+      return;
+    }
+
+    const currentBalance = roundSypAmount(userBalanceSyp, 10);
+    if (currentBalance < totalCostSyp) {
       setOrderError(
-        `رصيدك الحالي (${userBalanceSyp.toLocaleString('en-US')} SYP) غير كافٍ لإتمام هذا الطلب (${totalCostSyp.toLocaleString('en-US')} SYP).`,
+        `رصيدك الحالي (${formatSypAmount(currentBalance)} SYP) غير كافٍ لإتمام هذا الطلب (${formatSypAmount(totalCostSyp)} SYP).`,
       );
       return;
     }
@@ -329,7 +369,7 @@ export function SectionProductsView({
     try {
       const res = await createOrder(authToken, {
         productId: selectedPackage.id,
-        qty,
+        qty: parsedQty,
         dynamicFields: cleanFields,
       });
       onOrderCreated(res.order, res.balanceSyp, res.message);
@@ -344,22 +384,426 @@ export function SectionProductsView({
     }
   }
 
-  if (selectedProduct) {
+  // Page 3: Dedicated Package Details & Clear Order Form Page
+  if (selectedProduct && selectedPackage) {
     const productImageUrl = selectedProduct.imageUrl;
     const resolvedThumb =
       (productImageUrl && cachedImages[productImageUrl]) || productImageUrl;
 
-    const minQty = selectedPackage ? Math.max(1, selectedPackage.minQty) : 1;
-    const maxQty = selectedPackage
-      ? Math.max(minQty, selectedPackage.maxQty)
-      : 1;
-    const showQtyControl = Boolean(
-      selectedPackage && (selectedPackage.isAmount || maxQty > 1),
+    const {
+      raw: parsedQty,
+      valid: isQtyValid,
+      minQty,
+      maxQty,
+    } = parseSelectedQty(selectedPackage);
+    const showQtyControl = selectedPackage.isAmount || maxQty > 1;
+    const effectiveQty = isQtyValid
+      ? parsedQty
+      : parsedQty > 0
+        ? parsedQty
+        : minQty;
+    const totalCostSyp = calculateOrderTotal(
+      selectedPackage.price,
+      effectiveQty,
     );
-    const totalCostSyp = selectedPackage
-      ? Math.round(selectedPackage.price * qty)
-      : 0;
-    const hasEnoughBalance = userBalanceSyp >= totalCostSyp;
+    const currentBalance = roundSypAmount(userBalanceSyp, 10);
+    const hasEnoughBalance = currentBalance >= totalCostSyp;
+    const remainingBalance = roundSypAmount(currentBalance - totalCostSyp, 10);
+
+    return (
+      <section
+        dir="rtl"
+        aria-label={`تفاصيل باقة ${selectedPackage.name}`}
+        className="relative flex-1 w-full flex flex-col"
+      >
+        <div className="relative z-10 w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12">
+          <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col gap-5">
+            {/* Header */}
+            <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className="group relative w-12 h-12 rounded-xl overflow-hidden bg-[#f4eedf] dark:bg-[#171410] border border-[#e3d7b8] dark:border-[#d4af37]/25 shrink-0">
+                  <ProductSquareImage
+                    imageUrl={productImageUrl}
+                    cachedUrl={resolvedThumb}
+                    alt={selectedProduct.name}
+                    fallbackTitle={selectedProduct.name}
+                  />
+                </div>
+                <div className="min-w-0">
+                  <h1 className="text-lg sm:text-xl font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
+                    {selectedPackage.name}
+                  </h1>
+                  <p className="text-xs text-[#655942] dark:text-[#a89f8d] truncate">
+                    {selectedProduct.name} · {sectionTitle}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedPackageId(null);
+                  setOrderError(null);
+                  if (typeof window !== 'undefined') {
+                    window.scrollTo({top: 0, behavior: 'smooth'});
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>الباقات</span>
+              </button>
+            </div>
+
+            {/* Package Details Card */}
+            <div className="rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] p-5 sm:p-6 space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                  تفاصيل الباقة
+                </h2>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium ${
+                    selectedPackage.available
+                      ? 'text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-500/30'
+                      : 'text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-500/30'
+                  }`}
+                >
+                  {selectedPackage.available ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <XCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>
+                    {selectedPackage.availabilityLabel ||
+                      (selectedPackage.available ? 'متوفر' : 'غير متوفر')}
+                  </span>
+                </span>
+              </div>
+
+              <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="p-3.5 rounded-xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#fcfbf8] dark:bg-[#0f0e0c]">
+                  <dt className="text-[#655942] dark:text-[#a89f8d]">المنتج</dt>
+                  <dd className="mt-1 text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                    {selectedProduct.name}
+                  </dd>
+                </div>
+
+                <div className="p-3.5 rounded-xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#fcfbf8] dark:bg-[#0f0e0c]">
+                  <dt className="text-[#655942] dark:text-[#a89f8d]">
+                    {showQtyControl ? 'سعر الوحدة' : 'سعر الباقة'}
+                  </dt>
+                  <dd
+                    dir="ltr"
+                    className="mt-1 font-[family-name:var(--font-display)] text-base font-bold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums text-right"
+                  >
+                    {formatSypAmount(selectedPackage.price)} SYP
+                  </dd>
+                </div>
+
+                {showQtyControl && (
+                  <div className="sm:col-span-2 p-3.5 rounded-xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#fcfbf8] dark:bg-[#0f0e0c] flex items-center justify-between gap-3">
+                    <dt className="text-[#655942] dark:text-[#a89f8d]">
+                      الكمية المسموحة
+                    </dt>
+                    <dd
+                      dir="ltr"
+                      className="font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums"
+                    >
+                      {minQty.toLocaleString('en-US')} –{' '}
+                      {maxQty.toLocaleString('en-US')}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </div>
+
+            {/* Order Form Card */}
+            <form
+              onSubmit={handleOrderSubmit}
+              className="rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] p-5 sm:p-6 flex flex-col gap-5"
+            >
+              <div className="pb-3 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
+                <h2 className="text-sm sm:text-base font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                  بيانات الطلب
+                </h2>
+                <p className="mt-1 text-xs text-[#655942] dark:text-[#a89f8d]">
+                  أكمل الحقول التالية بدقة ثم اضغط على زر إرسال الطلب.
+                </p>
+              </div>
+
+              {orderError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200"
+                >
+                  <AlertCircle
+                    className="w-4 h-4 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <span>{orderError}</span>
+                </div>
+              )}
+
+              {selectedPackage.dynamicFields.length > 0 && (
+                <div className="flex flex-col gap-4">
+                  {selectedPackage.dynamicFields.map((field) => {
+                    const inputId = `order-field-${selectedPackage.id}-${field.name}`;
+                    const helperText =
+                      field.placeholder &&
+                      field.placeholder.trim() !== field.label.trim()
+                        ? field.placeholder.trim()
+                        : null;
+                    return (
+                      <div
+                        key={field.name}
+                        className="p-4 rounded-xl border border-[#e8dfc8] dark:border-[#d4af37]/20 bg-[#fcfbf8] dark:bg-[#0f0e0c] space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor={inputId}
+                            className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]"
+                          >
+                            {field.label}
+                          </label>
+                          {field.required ? (
+                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#f4eedf] dark:bg-[#1f1a10] text-[#9a6f1a] dark:text-[#d4af37]">
+                              مطلوب
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
+                              اختياري
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          id={inputId}
+                          type={field.type === 'number' ? 'number' : 'text'}
+                          required={field.required}
+                          dir="ltr"
+                          value={dynamicValues[field.name] ?? ''}
+                          onChange={(e) =>
+                            setDynamicValues((prev) => ({
+                              ...prev,
+                              [field.name]: e.target.value,
+                            }))
+                          }
+                          placeholder={field.placeholder || field.label}
+                          className="w-full h-12 px-4 rounded-xl border-2 border-[#dfd1af] dark:border-[#d4af37]/35 bg-white dark:bg-[#151310] text-sm sm:text-base font-medium text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:border-[#9a6f1a] dark:focus:border-[#d4af37] transition-colors"
+                        />
+                        {helperText && (
+                          <p className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
+                            {helperText}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {showQtyControl && (
+                <div className="p-4 rounded-xl border border-[#e8dfc8] dark:border-[#d4af37]/20 bg-[#fcfbf8] dark:bg-[#0f0e0c] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor={`order-qty-${selectedPackage.id}`}
+                      className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]"
+                    >
+                      الكمية المطلوبة
+                    </label>
+                    <span
+                      dir="ltr"
+                      className="text-xs font-medium text-[#655942] dark:text-[#a89f8d] tabular-nums"
+                    >
+                      {minQty.toLocaleString('en-US')} –{' '}
+                      {maxQty.toLocaleString('en-US')}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = Math.max(minQty, effectiveQty - 1);
+                        setQtyText(String(next));
+                      }}
+                      disabled={effectiveQty <= minQty}
+                      aria-label="إنقاص الكمية"
+                      className="w-12 h-12 rounded-xl border-2 border-[#dfd1af] dark:border-[#d4af37]/35 bg-white dark:bg-[#151310] inline-flex items-center justify-center text-[#161410] dark:text-[#f6f2e9] disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      <Minus className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                    <input
+                      id={`order-qty-${selectedPackage.id}`}
+                      type="text"
+                      inputMode="numeric"
+                      dir="ltr"
+                      value={qtyText}
+                      onChange={(e) => {
+                        const digitsOnly = e.target.value.replace(/[^\d]/g, '');
+                        setQtyText(digitsOnly);
+                        setOrderError(null);
+                      }}
+                      onBlur={() => {
+                        const num = Number(qtyText.trim());
+                        if (!qtyText.trim() || !Number.isFinite(num)) {
+                          setQtyText(String(minQty));
+                          return;
+                        }
+                        const clamped = Math.min(
+                          maxQty,
+                          Math.max(minQty, Math.trunc(num)),
+                        );
+                        setQtyText(String(clamped));
+                      }}
+                      className="flex-1 h-12 px-4 text-center rounded-xl border-2 border-[#dfd1af] dark:border-[#d4af37]/35 bg-white dark:bg-[#151310] font-[family-name:var(--font-display)] text-base font-bold text-[#161410] dark:text-[#f6f2e9] tabular-nums focus:outline-none focus:border-[#9a6f1a] dark:focus:border-[#d4af37]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = Math.min(maxQty, effectiveQty + 1);
+                        setQtyText(String(next));
+                      }}
+                      disabled={effectiveQty >= maxQty}
+                      aria-label="زيادة الكمية"
+                      className="w-12 h-12 rounded-xl border-2 border-[#dfd1af] dark:border-[#d4af37]/35 bg-white dark:bg-[#151310] inline-flex items-center justify-center text-[#161410] dark:text-[#f6f2e9] disabled:opacity-40 cursor-pointer shrink-0"
+                    >
+                      <Plus className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  </div>
+
+                  {!isQtyValid && (
+                    <p className="text-xs font-medium text-red-700 dark:text-red-400">
+                      يرجى إدخال كمية بين {minQty.toLocaleString('en-US')} و{' '}
+                      {maxQty.toLocaleString('en-US')}.
+                    </p>
+                  )}
+
+                  <div className="pt-1 flex items-center justify-between gap-2 text-xs text-[#655942] dark:text-[#a89f8d]">
+                    <span>حساب التكلفة</span>
+                    <span dir="ltr" className="font-mono tabular-nums">
+                      {formatSypAmount(selectedPackage.price)} ×{' '}
+                      {effectiveQty.toLocaleString('en-US')} ={' '}
+                      <strong className="text-[#9a6f1a] dark:text-[#d4af37]">
+                        {formatSypAmount(totalCostSyp)} SYP
+                      </strong>
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {/* Price & Balance Summary */}
+              <div className="rounded-xl border border-[#efe7d4] dark:border-[#d4af37]/20 bg-[#faf7ef] dark:bg-[#171410] p-4 space-y-2.5 text-xs tabular-nums">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[#655942] dark:text-[#a89f8d]">
+                    سعر الوحدة
+                  </span>
+                  <span
+                    dir="ltr"
+                    className="font-[family-name:var(--font-display)] font-medium text-[#161410] dark:text-[#f6f2e9]"
+                  >
+                    {formatSypAmount(selectedPackage.price)} SYP
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[#655942] dark:text-[#a89f8d]">
+                    الكمية
+                  </span>
+                  <span
+                    dir="ltr"
+                    className="font-semibold text-[#161410] dark:text-[#f6f2e9]"
+                  >
+                    × {effectiveQty.toLocaleString('en-US')}
+                  </span>
+                </div>
+                <div className="pt-2 border-t border-[#e8dfc8] dark:border-[#d4af37]/15 flex items-center justify-between gap-3">
+                  <span className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                    المبلغ الإجمالي
+                  </span>
+                  <span
+                    dir="ltr"
+                    className="font-[family-name:var(--font-display)] text-lg font-bold text-[#9a6f1a] dark:text-[#d4af37]"
+                  >
+                    {formatSypAmount(totalCostSyp)} SYP
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <span className="text-[#655942] dark:text-[#a89f8d]">
+                    رصيدك المتاح
+                  </span>
+                  <span
+                    dir="ltr"
+                    className={`font-[family-name:var(--font-display)] font-semibold ${
+                      hasEnoughBalance
+                        ? 'text-[#161410] dark:text-[#f6f2e9]'
+                        : 'text-red-700 dark:text-red-400'
+                    }`}
+                  >
+                    {formatSypAmount(currentBalance)} SYP
+                  </span>
+                </div>
+                {hasEnoughBalance && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[#655942] dark:text-[#a89f8d]">
+                      الرصيد المتبقي بعد الطلب
+                    </span>
+                    <span
+                      dir="ltr"
+                      className="font-[family-name:var(--font-display)] font-medium text-emerald-700 dark:text-emerald-400"
+                    >
+                      {formatSypAmount(remainingBalance)} SYP
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {!selectedPackage.available ? (
+                <p className="text-xs font-medium text-red-700 dark:text-red-400">
+                  هذه الباقة غير متوفرة للشحن حالياً.
+                </p>
+              ) : !hasEnoughBalance ? (
+                <div className="flex flex-col gap-2.5">
+                  <p className="text-xs font-medium text-red-700 dark:text-red-400">
+                    رصيدك الحالي غير كافٍ لإتمام هذا الطلب.
+                  </p>
+                  {onGoToDeposit && (
+                    <button
+                      type="button"
+                      onClick={onGoToDeposit}
+                      className="w-full h-11 px-4 rounded-xl border border-[#d6c293] dark:border-[#d4af37]/40 bg-[#f6efe0] dark:bg-[#171410] text-xs font-semibold text-[#9a6f1a] dark:text-[#d4af37] hover:brightness-95 transition-all cursor-pointer"
+                    >
+                      الانتقال إلى صفحة الإيداع
+                    </button>
+                  )}
+                </div>
+              ) : null}
+
+              <button
+                type="submit"
+                disabled={
+                  submittingOrder ||
+                  !selectedPackage.available ||
+                  !isQtyValid ||
+                  !hasEnoughBalance
+                }
+                className="w-full h-13 px-5 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-base font-bold inline-flex items-center justify-center gap-2 hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] whitespace-nowrap"
+              >
+                <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>
+                  {submittingOrder ? 'جارٍ إرسال الطلب...' : 'إرسال الطلب'}
+                </span>
+              </button>
+            </form>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  // Page 2: Packages Selection Page (for selected product)
+  if (selectedProduct) {
+    const productImageUrl = selectedProduct.imageUrl;
+    const resolvedThumb =
+      (productImageUrl && cachedImages[productImageUrl]) || productImageUrl;
 
     return (
       <section
@@ -396,6 +840,9 @@ export function SectionProductsView({
                   setSelectedGroupId(null);
                   setSelectedPackageId(null);
                   setOrderError(null);
+                  if (typeof window !== 'undefined') {
+                    window.scrollTo({top: 0, behavior: 'smooth'});
+                  }
                 }}
                 className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-2 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-xs font-medium text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
@@ -407,7 +854,7 @@ export function SectionProductsView({
             <div className="pt-6 flex flex-col gap-4">
               <div className="flex items-baseline justify-between gap-3">
                 <h2 className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                  اختر الباقة
+                  اختر الباقة لعرض التفاصيل وإرسال الطلب
                 </h2>
                 <span className="text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums">
                   متوفر{' '}
@@ -423,17 +870,20 @@ export function SectionProductsView({
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {selectedProduct.packages.map((pkg) => {
-                    const isSelected = selectedPackage?.id === pkg.id;
+                    const minQty = Math.max(1, Math.trunc(pkg.minQty || 1));
+                    const maxQty = Math.max(
+                      minQty,
+                      Math.trunc(pkg.maxQty || minQty),
+                    );
+                    const hasQtyRange = pkg.isAmount || maxQty > 1;
                     return (
                       <button
                         key={pkg.id}
                         type="button"
-                        onClick={() => selectPackage(pkg)}
-                        className={`text-right p-4 rounded-2xl border transition-all duration-150 cursor-pointer flex items-center justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] ${
-                          isSelected
-                            ? 'border-[#9a6f1a] dark:border-[#d4af37] bg-[#faf4e4] dark:bg-[#1b1710] shadow-xs'
-                            : 'border-[#e3d7b8] dark:border-[#d4af37]/20 bg-white dark:bg-[#13110e] hover:border-[#c89b3c] dark:hover:border-[#d4af37]/45'
-                        } ${!pkg.available ? 'opacity-70' : ''}`}
+                        onClick={() => openPackageDetails(pkg)}
+                        className={`group text-right p-4 rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/20 bg-white dark:bg-[#13110e] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] hover:bg-[#faf4e4]/45 dark:hover:bg-[#1b1710]/70 transition-all duration-150 cursor-pointer flex items-center justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] ${
+                          !pkg.available ? 'opacity-75' : ''
+                        }`}
                       >
                         <div className="min-w-0 flex flex-col gap-1">
                           <span className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
@@ -463,192 +913,31 @@ export function SectionProductsView({
                                   (pkg.available ? 'متوفر' : 'غير متوفر')}
                               </span>
                             </span>
-                            {(pkg.isAmount || pkg.maxQty > 1) && (
+                            {hasQtyRange && (
                               <span className="text-[#655942] dark:text-[#a89f8d] tabular-nums">
-                                · الكمية {pkg.minQty}–{pkg.maxQty}
+                                · الكمية {minQty.toLocaleString('en-US')}–
+                                {maxQty.toLocaleString('en-US')}
                               </span>
                             )}
                           </div>
                         </div>
 
-                        <div
-                          dir="ltr"
-                          className="shrink-0 font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
-                        >
-                          {pkg.price.toLocaleString('en-US')} SYP
+                        <div className="shrink-0 flex items-center gap-2.5">
+                          <div
+                            dir="ltr"
+                            className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
+                          >
+                            {formatSypAmount(pkg.price)} SYP
+                          </div>
+                          <ArrowLeft
+                            className="w-4 h-4 text-[#9b8f77] group-hover:text-[#9a6f1a] dark:group-hover:text-[#d4af37] transition-colors shrink-0"
+                            aria-hidden="true"
+                          />
                         </div>
                       </button>
                     );
                   })}
                 </div>
-              )}
-
-              {selectedPackage && (
-                <form
-                  onSubmit={handleOrderSubmit}
-                  className="mt-2 rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] p-5 sm:p-6 flex flex-col gap-4"
-                >
-                  <div className="flex items-center justify-between gap-3 pb-3 border-b border-[#efe7d4] dark:border-[#d4af37]/15">
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-[#9a6f1a] dark:text-[#d4af37]">
-                        بيانات الطلب المطلوبة
-                      </p>
-                      <p className="mt-0.5 text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
-                        {selectedProduct.name} — {selectedPackage.name}
-                      </p>
-                    </div>
-                    <span
-                      dir="ltr"
-                      className="font-[family-name:var(--font-display)] text-base font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums shrink-0"
-                    >
-                      {totalCostSyp.toLocaleString('en-US')} SYP
-                    </span>
-                  </div>
-
-                  {orderError && (
-                    <div
-                      role="alert"
-                      className="flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200"
-                    >
-                      <AlertCircle
-                        className="w-4 h-4 shrink-0 mt-0.5"
-                        aria-hidden="true"
-                      />
-                      <span>{orderError}</span>
-                    </div>
-                  )}
-
-                  {selectedPackage.dynamicFields.map((field) => {
-                    const inputId = `order-field-${selectedPackage.id}-${field.name}`;
-                    return (
-                      <div key={field.name}>
-                        <label
-                          htmlFor={inputId}
-                          className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5"
-                        >
-                          {field.label}
-                          {field.required && (
-                            <span className="text-[#9a6f1a] dark:text-[#d4af37] mr-1">
-                              *
-                            </span>
-                          )}
-                        </label>
-                        <input
-                          id={inputId}
-                          type={field.type === 'number' ? 'number' : 'text'}
-                          required={field.required}
-                          dir="ltr"
-                          value={dynamicValues[field.name] ?? ''}
-                          onChange={(e) =>
-                            setDynamicValues((prev) => ({
-                              ...prev,
-                              [field.name]: e.target.value,
-                            }))
-                          }
-                          placeholder={field.placeholder || field.label}
-                          className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#fcfbf8] dark:bg-[#171410] text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] dark:placeholder:text-[#6f6756] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                        />
-                      </div>
-                    );
-                  })}
-
-                  {showQtyControl && (
-                    <div>
-                      <label
-                        htmlFor={`order-qty-${selectedPackage.id}`}
-                        className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5"
-                      >
-                        الكمية ({minQty} – {maxQty})
-                      </label>
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setQty((prev) => Math.max(minQty, prev - 1))}
-                          disabled={qty <= minQty}
-                          aria-label="إنقاص الكمية"
-                          className="w-10 h-10 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#fcfbf8] dark:bg-[#171410] inline-flex items-center justify-center text-[#161410] dark:text-[#f6f2e9] disabled:opacity-40 cursor-pointer"
-                        >
-                          <Minus className="w-4 h-4" aria-hidden="true" />
-                        </button>
-                        <input
-                          id={`order-qty-${selectedPackage.id}`}
-                          type="number"
-                          min={minQty}
-                          max={maxQty}
-                          dir="ltr"
-                          value={qty}
-                          onChange={(e) => {
-                            const val = Number(e.target.value);
-                            if (Number.isFinite(val)) {
-                              setQty(
-                                Math.min(maxQty, Math.max(minQty, Math.round(val))),
-                              );
-                            }
-                          }}
-                          className="w-20 h-10 text-center rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#fcfbf8] dark:bg-[#171410] font-[family-name:var(--font-display)] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setQty((prev) => Math.min(maxQty, prev + 1))}
-                          disabled={qty >= maxQty}
-                          aria-label="زيادة الكمية"
-                          className="w-10 h-10 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#fcfbf8] dark:bg-[#171410] inline-flex items-center justify-center text-[#161410] dark:text-[#f6f2e9] disabled:opacity-40 cursor-pointer"
-                        >
-                          <Plus className="w-4 h-4" aria-hidden="true" />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="rounded-xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#faf7ef] dark:bg-[#171410] px-4 py-3 flex items-center justify-between gap-3 text-xs tabular-nums">
-                    <span className="text-[#655942] dark:text-[#a89f8d]">
-                      رصيدك المتاح
-                    </span>
-                    <span
-                      dir="ltr"
-                      className={`font-[family-name:var(--font-display)] font-semibold ${
-                        hasEnoughBalance
-                          ? 'text-[#161410] dark:text-[#f6f2e9]'
-                          : 'text-red-700 dark:text-red-400'
-                      }`}
-                    >
-                      {userBalanceSyp.toLocaleString('en-US')} SYP
-                    </span>
-                  </div>
-
-                  {!selectedPackage.available ? (
-                    <p className="text-xs text-red-700 dark:text-red-400">
-                      هذه الباقة غير متوفرة للشحن حالياً.
-                    </p>
-                  ) : !hasEnoughBalance ? (
-                    <div className="flex flex-col gap-2.5">
-                      <p className="text-xs text-red-700 dark:text-red-400">
-                        رصيدك الحالي غير كافٍ لإتمام هذا الطلب.
-                      </p>
-                      {onGoToDeposit && (
-                        <button
-                          type="button"
-                          onClick={onGoToDeposit}
-                          className="w-full h-11 px-4 rounded-xl border border-[#d6c293] dark:border-[#d4af37]/40 bg-[#f6efe0] dark:bg-[#171410] text-xs font-semibold text-[#9a6f1a] dark:text-[#d4af37] hover:brightness-95 transition-all cursor-pointer"
-                        >
-                          الانتقال إلى صفحة الإيداع
-                        </button>
-                      )}
-                    </div>
-                  ) : null}
-
-                  <button
-                    type="submit"
-                    disabled={
-                      submittingOrder ||
-                      !selectedPackage.available ||
-                      !hasEnoughBalance
-                    }
-                    className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] whitespace-nowrap"
-                  >
-                    {submittingOrder ? 'جارٍ إرسال الطلب...' : 'إرسال الطلب'}
-                  </button>
-                </form>
               )}
             </div>
           </div>
@@ -657,6 +946,7 @@ export function SectionProductsView({
     );
   }
 
+  // Page 1: Products Grid Page
   return (
     <section
       dir="rtl"
@@ -757,13 +1047,11 @@ export function SectionProductsView({
                   type="button"
                   onClick={() => {
                     setSelectedGroupId(product.groupId);
-                    const firstAvailable =
-                      product.packages.find((p) => p.available) ??
-                      product.packages[0] ??
-                      null;
-                    setSelectedPackageId(firstAvailable?.id ?? null);
-                    setQty(Math.max(1, firstAvailable?.minQty ?? 1));
+                    setSelectedPackageId(null);
                     setOrderError(null);
+                    if (typeof window !== 'undefined') {
+                      window.scrollTo({top: 0, behavior: 'smooth'});
+                    }
                   }}
                   className="nexin-card-enter group text-right flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15 min-w-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37] rounded-xl"
                 >

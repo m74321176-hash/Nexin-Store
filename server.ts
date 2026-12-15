@@ -144,6 +144,23 @@ function generateNsOrderNumber(): string {
   return `NS-${numericPart}${alphaPart}`;
 }
 
+function roundSypAmount(value: number, decimals = 10): number {
+  if (!Number.isFinite(value)) return 0;
+  const fixed = Number(value.toFixed(decimals));
+  return Object.is(fixed, -0) ? 0 : fixed;
+}
+
+function formatSypAmount(value: number): string {
+  const normalized = roundSypAmount(value, 10);
+  if (!Number.isFinite(normalized) || normalized === 0) {
+    return '0';
+  }
+  return normalized.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 10,
+  });
+}
+
 function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return null;
@@ -1386,6 +1403,15 @@ async function startServer() {
               item.gameName ?? item.game_name ?? productName,
             );
 
+            const parsedMinQty = Math.max(
+              1,
+              Math.trunc(Number(item.minQty ?? item.min_qty ?? 1) || 1),
+            );
+            const parsedMaxQty = Math.max(
+              parsedMinQty,
+              Math.trunc(Number(item.maxQty ?? item.max_qty ?? parsedMinQty) || parsedMinQty),
+            );
+
             return {
               id: Number(item.id ?? 0),
               gameId: parsedGameId,
@@ -1395,7 +1421,7 @@ async function startServer() {
               ),
               gameName,
               name: productName,
-              price: Number(item.price ?? 0),
+              price: roundSypAmount(Number(item.price ?? 0), 10),
               available: isAvailable,
               availability:
                 availabilityRaw || (isAvailable ? 'available' : 'unavailable'),
@@ -1405,8 +1431,8 @@ async function startServer() {
               ),
               isActive: Number.isFinite(isActiveVal) ? isActiveVal : 0,
               isAmount: Boolean(item.isAmount ?? item.is_amount ?? false),
-              minQty: Math.max(1, Number(item.minQty ?? item.min_qty ?? 1)),
-              maxQty: Math.max(1, Number(item.maxQty ?? item.max_qty ?? 1)),
+              minQty: parsedMinQty,
+              maxQty: parsedMaxQty,
               imageUrl: resolveProductImageUrl(
                 item.image_url ?? item.imageUrl ?? item.icon,
               ),
@@ -1738,8 +1764,8 @@ async function startServer() {
         }
       }
 
-      const unitPrice = Number(pkgRow.price ?? 0);
-      const totalCostSyp = Math.round(unitPrice * qtyRaw);
+      const unitPrice = roundSypAmount(Number(pkgRow.price ?? 0), 10);
+      const totalCostSyp = roundSypAmount(unitPrice * qtyRaw, 10);
       if (!Number.isFinite(totalCostSyp) || totalCostSyp <= 0) {
         res.status(400).json({error: 'سعر الباقة غير صالح'});
         return;
@@ -1763,12 +1789,15 @@ async function startServer() {
             error: 'هذا الحساب محظور ولا يمكنه إجراء طلبات',
           };
         }
-        const currentBalance = Number(userLock.rows[0].balance_syp ?? 0);
+        const currentBalance = roundSypAmount(
+          Number(userLock.rows[0].balance_syp ?? 0),
+          10,
+        );
         if (currentBalance < totalCostSyp) {
           return {
             ok: false as const,
             status: 400,
-            error: `رصيدك الحالي (${currentBalance.toLocaleString('en-US')} SYP) غير كافٍ لإتمام هذا الطلب (${totalCostSyp.toLocaleString('en-US')} SYP).`,
+            error: `رصيدك الحالي (${formatSypAmount(currentBalance)} SYP) غير كافٍ لإتمام هذا الطلب (${formatSypAmount(totalCostSyp)} SYP).`,
           };
         }
 
@@ -1778,7 +1807,10 @@ async function startServer() {
         );
         return {
           ok: true as const,
-          balanceAfterReserve: Number(deducted.rows[0].balance_syp ?? 0),
+          balanceAfterReserve: roundSypAmount(
+            Number(deducted.rows[0].balance_syp ?? 0),
+            10,
+          ),
         };
       });
 
@@ -2125,7 +2157,7 @@ async function startServer() {
                       [
                         userId,
                         'تم رفض الطلب وإرجاع الرصيد',
-                        `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${amountSyp.toLocaleString('en-US')} SYP إلى رصيدك.`,
+                        `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${formatSypAmount(amountSyp)} SYP إلى رصيدك.`,
                       ],
                     );
                   } else if (info.status === 'completed') {
@@ -3222,7 +3254,7 @@ async function startServer() {
             SELECT
               user_id,
               COUNT(*)::int AS deposits_count,
-              COALESCE(SUM(CASE WHEN status = 'approved' AND credited THEN credit_amount_syp ELSE 0 END), 0)::bigint AS approved_deposits_syp
+              COALESCE(SUM(CASE WHEN status = 'approved' AND credited THEN credit_amount_syp ELSE 0 END), 0)::numeric AS approved_deposits_syp
             FROM deposits
             GROUP BY user_id
           ) dep ON dep.user_id = u.id
@@ -3240,7 +3272,10 @@ async function startServer() {
           total: users.length,
           active: users.filter((u) => !u.isBanned).length,
           banned: users.filter((u) => u.isBanned).length,
-          totalBalanceSyp: users.reduce((sum, u) => sum + u.balanceSyp, 0),
+          totalBalanceSyp: roundSypAmount(
+            users.reduce((sum, u) => sum + u.balanceSyp, 0),
+            10,
+          ),
         };
 
         res.setHeader('Cache-Control', 'no-store');
@@ -3266,7 +3301,8 @@ async function startServer() {
           req.body?.operation === 'add' || req.body?.operation === 'deduct'
             ? req.body.operation
             : null;
-        const amount = Number(req.body?.amount);
+        const rawAmount = Number(req.body?.amount);
+        const amount = roundSypAmount(rawAmount, 10);
         const noteRaw =
           typeof req.body?.note === 'string' ? req.body.note.trim() : '';
 
@@ -3275,11 +3311,7 @@ async function startServer() {
           return;
         }
 
-        if (
-          !Number.isFinite(amount) ||
-          !Number.isSafeInteger(amount) ||
-          amount <= 0
-        ) {
+        if (!Number.isFinite(rawAmount) || !Number.isFinite(amount) || amount <= 0) {
           res.status(400).json({
             error: 'يرجى إدخال مبلغ صحيح أكبر من الصفر بالليرة السورية',
           });
@@ -3300,7 +3332,10 @@ async function startServer() {
             return {status: 'not_found' as const};
           }
 
-          const currentBalance = Number(userRes.rows[0].balance_syp);
+          const currentBalance = roundSypAmount(
+            Number(userRes.rows[0].balance_syp),
+            10,
+          );
           if (operation === 'deduct' && currentBalance < amount) {
             return {status: 'insufficient' as const};
           }
@@ -3335,14 +3370,14 @@ async function startServer() {
                 ? 'تمت إضافة رصيد إلى حسابك'
                 : 'تم خصم رصيد من حسابك',
               operation === 'add'
-                ? `تمت إضافة ${amount.toLocaleString('en-US')} SYP إلى رصيدك (${note}).`
-                : `تم خصم ${amount.toLocaleString('en-US')} SYP من رصيدك (${note}).`,
+                ? `تمت إضافة ${formatSypAmount(amount)} SYP إلى رصيدك (${note}).`
+                : `تم خصم ${formatSypAmount(amount)} SYP من رصيدك (${note}).`,
             ],
           );
 
           return {
             status: 'ok' as const,
-            balanceSyp: Number(updated.rows[0].balance_syp),
+            balanceSyp: roundSypAmount(Number(updated.rows[0].balance_syp), 10),
           };
         });
 
@@ -3363,8 +3398,8 @@ async function startServer() {
           balanceSyp: outcome.balanceSyp,
           message:
             operation === 'add'
-              ? `تمت إضافة ${amount.toLocaleString('en-US')} SYP إلى رصيد المستخدم.`
-              : `تم خصم ${amount.toLocaleString('en-US')} SYP من رصيد المستخدم.`,
+              ? `تمت إضافة ${formatSypAmount(amount)} SYP إلى رصيد المستخدم.`
+              : `تم خصم ${formatSypAmount(amount)} SYP من رصيد المستخدم.`,
         });
       } catch (err) {
         next(err);

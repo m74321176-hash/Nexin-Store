@@ -16,6 +16,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {fetchAdminOrders} from '../api';
+import {formatSypAmount} from '../format';
 import type {AdminOrderItem} from '../types';
 
 interface AdminOrdersTabProps {
@@ -183,7 +184,7 @@ export function AdminOrdersTab({
               dir="ltr"
               className="font-[family-name:var(--font-display)] text-xl font-bold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums shrink-0"
             >
-              {selectedOrder.amountSyp.toLocaleString('en-US')} SYP
+              {formatSypAmount(selectedOrder.amountSyp)} SYP
             </div>
           </div>
 
@@ -480,7 +481,7 @@ export function AdminOrdersTab({
                   dir="ltr"
                   className="mt-1 font-[family-name:var(--font-display)] font-semibold text-right tabular-nums text-[#9a6f1a] dark:text-[#d4af37]"
                 >
-                  {selectedOrder.userBalanceSyp.toLocaleString('en-US')} SYP
+                  {formatSypAmount(selectedOrder.userBalanceSyp)} SYP
                 </dd>
               </div>
               <div className="p-3 rounded-xl border border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#fcfbf8] dark:bg-[#0f0e0c]">
@@ -661,7 +662,7 @@ export function AdminOrdersTab({
                         dir="ltr"
                         className="py-3.5 px-4 font-[family-name:var(--font-display)] font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums text-right whitespace-nowrap"
                       >
-                        {order.amountSyp.toLocaleString('en-US')} SYP
+                        {formatSypAmount(order.amountSyp)} SYP
                       </td>
                       <td className="py-3.5 px-4">
                         <span
@@ -747,7 +748,7 @@ export function AdminOrdersTab({
                       dir="ltr"
                       className="font-[family-name:var(--font-display)] font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
                     >
-                      {order.amountSyp.toLocaleString('en-US')} SYP
+                      {formatSypAmount(order.amountSyp)} SYP
                     </span>
                   </div>
 

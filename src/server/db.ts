@@ -40,7 +40,7 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       email TEXT NOT NULL UNIQUE,
       phone TEXT NOT NULL DEFAULT '',
       password_hash TEXT NOT NULL,
-      balance_syp BIGINT NOT NULL DEFAULT 0,
+      balance_syp NUMERIC(24, 10) NOT NULL DEFAULT 0,
       is_banned BOOLEAN NOT NULL DEFAULT FALSE,
       banned_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -99,7 +99,7 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE TABLE IF NOT EXISTS transactions (
       id SERIAL PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      amount_syp BIGINT NOT NULL,
+      amount_syp NUMERIC(24, 10) NOT NULL,
       type TEXT NOT NULL,
       note TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -119,7 +119,7 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       product_id BIGINT,
       section_id TEXT NOT NULL DEFAULT '',
       qty INTEGER NOT NULL DEFAULT 1,
-      amount_syp BIGINT NOT NULL,
+      amount_syp NUMERIC(24, 10) NOT NULL,
       status TEXT NOT NULL DEFAULT 'processing',
       dynamic_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
       digital_code TEXT,
@@ -202,7 +202,7 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       method_name TEXT NOT NULL,
       currency TEXT NOT NULL DEFAULT 'SYP',
       amount DOUBLE PRECISION NOT NULL,
-      credit_amount_syp BIGINT NOT NULL,
+      credit_amount_syp NUMERIC(24, 10) NOT NULL,
       fees_enabled BOOLEAN NOT NULL DEFAULT FALSE,
       fee_percent DOUBLE PRECISION NOT NULL DEFAULT 0,
       rate DOUBLE PRECISION,
@@ -262,6 +262,34 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
 
     CREATE INDEX IF NOT EXISTS idx_section_product_packages_section
       ON section_product_packages(section_id, game_id, product_id);
+
+    DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'balance_syp' AND data_type <> 'numeric'
+      ) THEN
+        ALTER TABLE users ALTER COLUMN balance_syp TYPE NUMERIC(24, 10);
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'transactions' AND column_name = 'amount_syp' AND data_type <> 'numeric'
+      ) THEN
+        ALTER TABLE transactions ALTER COLUMN amount_syp TYPE NUMERIC(24, 10);
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'orders' AND column_name = 'amount_syp' AND data_type <> 'numeric'
+      ) THEN
+        ALTER TABLE orders ALTER COLUMN amount_syp TYPE NUMERIC(24, 10);
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'deposits' AND column_name = 'credit_amount_syp' AND data_type <> 'numeric'
+      ) THEN
+        ALTER TABLE deposits ALTER COLUMN credit_amount_syp TYPE NUMERIC(24, 10);
+      END IF;
+    END $$;
   `);
 }
 

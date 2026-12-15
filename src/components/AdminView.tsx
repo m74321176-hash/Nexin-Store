@@ -22,6 +22,7 @@ import {
 } from '../api';
 import {AdminOrdersTab} from './AdminOrdersTab';
 import {AdminUsersTab} from './AdminUsersTab';
+import {formatSypAmount} from '../format';
 import type {
   AdminDepositItem,
   AdminDepositsResponse,
@@ -595,7 +596,7 @@ export function AdminView({
                   dir="ltr"
                   className="mt-1.5 text-2xl font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums text-right"
                 >
-                  {counts.totalApprovedSyp.toLocaleString('en-US')}
+                  {formatSypAmount(counts.totalApprovedSyp)}
                 </p>
               </div>
             </div>
@@ -751,7 +752,7 @@ export function AdminView({
                               dir="ltr"
                               className="py-3.5 px-4 font-[family-name:var(--font-display)] font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums text-right"
                             >
-                              {dep.creditAmountSyp.toLocaleString('en-US')} SYP
+                              {formatSypAmount(dep.creditAmountSyp)} SYP
                             </td>
                             <td className="py-3.5 px-4">
                               <span
@@ -832,7 +833,7 @@ export function AdminView({
                               dir="ltr"
                               className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
                             >
-                              {dep.creditAmountSyp.toLocaleString('en-US')} SYP
+                              {formatSypAmount(dep.creditAmountSyp)} SYP
                             </span>
                             <span dir="ltr" className="tabular-nums">
                               {formatDate(dep.createdAt)}

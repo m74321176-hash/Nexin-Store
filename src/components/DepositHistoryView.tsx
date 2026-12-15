@@ -8,6 +8,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {fetchUserDeposits} from '../api';
+import {formatSypAmount} from '../format';
 import type {DepositItem, DepositStatus} from '../types';
 
 interface DepositHistoryViewProps {
@@ -212,7 +213,7 @@ export function DepositHistoryView({
                       dir="ltr"
                       className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
                     >
-                      {dep.creditAmountSyp.toLocaleString('en-US')} SYP
+                      {formatSypAmount(dep.creditAmountSyp)} SYP
                     </span>
                     <span
                       className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusInfo.textClass}`}

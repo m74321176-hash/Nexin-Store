@@ -27,6 +27,7 @@ import {
   updateAdminUserPhone,
   updateAdminUserUsername,
 } from '../api';
+import {formatSypAmount} from '../format';
 import type {AdminUserItem, AdminUsersResponse} from '../types';
 
 interface AdminUsersTabProps {
@@ -167,7 +168,7 @@ export function AdminUsersTab({
   async function handleBalanceAction(operation: 'add' | 'deduct') {
     if (!selectedUser || actionBusy) return;
     const parsedAmount = Number(balanceAmount);
-    if (!Number.isSafeInteger(parsedAmount) || parsedAmount <= 0) {
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
       setDrawerFeedback({
         type: 'error',
         text: 'يرجى إدخال مبلغ صحيح أكبر من الصفر بالليرة السورية.',
@@ -422,7 +423,7 @@ export function AdminUsersTab({
             dir="ltr"
             className="mt-1.5 text-2xl font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums text-right"
           >
-            {counts.totalBalanceSyp.toLocaleString('en-US')}
+            {formatSypAmount(counts.totalBalanceSyp)}
           </p>
         </div>
       </div>
@@ -572,7 +573,7 @@ export function AdminUsersTab({
                       dir="ltr"
                       className="py-3.5 px-4 font-[family-name:var(--font-display)] font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums text-right"
                     >
-                      {u.balanceSyp.toLocaleString('en-US')} SYP
+                      {formatSypAmount(u.balanceSyp)} SYP
                     </td>
                     <td className="py-3.5 px-4">
                       {u.isBanned ? (
@@ -652,7 +653,7 @@ export function AdminUsersTab({
                       dir="ltr"
                       className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
                     >
-                      {u.balanceSyp.toLocaleString('en-US')} SYP
+                      {formatSypAmount(u.balanceSyp)} SYP
                     </span>
                     <span dir="ltr" className="tabular-nums">
                       {formatDate(u.createdAt)}
@@ -699,7 +700,7 @@ export function AdminUsersTab({
                     dir="ltr"
                     className="font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
                   >
-                    {selectedUser.balanceSyp.toLocaleString('en-US')} SYP
+                    {formatSypAmount(selectedUser.balanceSyp)} SYP
                   </span>
                 </p>
               </div>
@@ -749,8 +750,8 @@ export function AdminUsersTab({
                     <input
                       id="admin-balance-amount"
                       type="number"
-                      min={1}
-                      step={1}
+                      min="0.000001"
+                      step="any"
                       dir="ltr"
                       value={balanceAmount}
                       onChange={(e) => setBalanceAmount(e.target.value)}

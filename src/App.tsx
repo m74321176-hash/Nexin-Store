@@ -38,6 +38,7 @@ import {
   clearCachedSectionProducts,
   SectionProductsView,
 } from './components/SectionProductsView';
+import {formatSypAmount} from './format';
 import iconApps from './assets/images/icon_section_apps_1797357094315.jpg';
 import iconCards from './assets/images/icon_section_cards_1797357092520.jpg';
 import iconGames from './assets/images/icon_section_games_1797357094462.jpg';
@@ -496,7 +497,7 @@ export default function App() {
   }
 
   const balanceAmount = user?.balanceSyp ?? 0;
-  const formattedBalance = balanceAmount.toLocaleString('en-US');
+  const formattedBalance = formatSypAmount(balanceAmount);
   const isDark = theme === 'dark';
 
   if (isAdminRoute) {

@@ -10,6 +10,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {syncProcessingOrders} from '../api';
+import {formatSypAmount} from '../format';
 import type {OrderItem} from '../types';
 
 interface OrdersViewProps {
@@ -218,7 +219,7 @@ export function OrdersView({
                         dir="ltr"
                         className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
                       >
-                        {order.amountSyp.toLocaleString('en-US')} SYP
+                        {formatSypAmount(order.amountSyp)} SYP
                       </span>
                       <span
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium ${statusInfo.badgeClass}`}
