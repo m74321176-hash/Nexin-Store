@@ -2,6 +2,7 @@ import type {
   AccountSummaryResponse,
   AdminDepositsResponse,
   AdminStatusResponse,
+  AdminUsersResponse,
   AdminVerifyDepositResponse,
   DepositItem,
   PaymentMethodsResponse,
@@ -231,6 +232,154 @@ export function verifyAdminDeposit(
     `/api/admin/deposits/${depositId}/verify`,
     {
       method: 'POST',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminUsers(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminUsersResponse>(
+    '/api/admin/users',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function adjustAdminUserBalance(
+  userId: number,
+  payload: {operation: 'add' | 'deduct'; amount: number; note?: string},
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; balanceSyp: number; message: string}>(
+    `/api/admin/users/${userId}/balance`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function sendAdminUserNotification(
+  userId: number,
+  payload: {title: string; body: string},
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; message: string}>(
+    `/api/admin/users/${userId}/notify`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function setAdminUserBan(
+  userId: number,
+  banned: boolean,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; isBanned: boolean; message: string}>(
+    `/api/admin/users/${userId}/ban`,
+    {
+      method: 'PATCH',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({banned}),
+    },
+    authToken,
+  );
+}
+
+export function updateAdminUserPassword(
+  userId: number,
+  newPassword: string,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; message: string}>(
+    `/api/admin/users/${userId}/password`,
+    {
+      method: 'PATCH',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({newPassword}),
+    },
+    authToken,
+  );
+}
+
+export function updateAdminUserPhone(
+  userId: number,
+  phone: string,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; phone: string; message: string}>(
+    `/api/admin/users/${userId}/phone`,
+    {
+      method: 'PATCH',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({phone}),
+    },
+    authToken,
+  );
+}
+
+export function updateAdminUserUsername(
+  userId: number,
+  username: string,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; username: string; message: string}>(
+    `/api/admin/users/${userId}/username`,
+    {
+      method: 'PATCH',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({username}),
+    },
+    authToken,
+  );
+}
+
+export function updateAdminUserEmail(
+  userId: number,
+  email: string,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; email: string; message: string}>(
+    `/api/admin/users/${userId}/email`,
+    {
+      method: 'PATCH',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({email}),
+    },
+    authToken,
+  );
+}
+
+export function deleteAdminUser(
+  userId: number,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{ok: boolean; message: string}>(
+    `/api/admin/users/${userId}`,
+    {
+      method: 'DELETE',
       headers: adminHeaders(adminToken),
     },
     authToken,

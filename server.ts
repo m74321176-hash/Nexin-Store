@@ -13,6 +13,7 @@ interface AuthenticatedUser {
   id: number;
   username: string;
   email: string;
+  phone: string;
   balanceSyp: number;
   isAdmin: boolean;
   createdAt: string;
@@ -45,6 +46,7 @@ class EmailDeliveryError extends Error {
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_.-]{3,30}$/;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE_REGEX = /^[0-9+\-\s()]{0,24}$/;
 const SIX_DIGIT_CODE_REGEX = /^\d{6}$/;
 const MAX_CODE_ATTEMPTS = 5;
 const SESSION_DAYS = 30;
@@ -274,6 +276,7 @@ function mapUserRow(row: {
   id: number;
   username: string;
   email: string;
+  phone?: string | null;
   balance_syp: string | number;
   created_at: Date | string;
 }): AuthenticatedUser {
@@ -281,9 +284,30 @@ function mapUserRow(row: {
     id: Number(row.id),
     username: row.username,
     email: row.email,
+    phone: typeof row.phone === 'string' ? row.phone : '',
     balanceSyp: Number(row.balance_syp),
     isAdmin: isUserAdminEmail(row.email),
     createdAt: new Date(row.created_at).toISOString(),
+  };
+}
+
+function mapAdminUserRow(row: Record<string, unknown>) {
+  const email = String(row.email ?? '');
+  return {
+    id: Number(row.id),
+    username: String(row.username ?? ''),
+    email,
+    phone: typeof row.phone === 'string' ? row.phone : '',
+    balanceSyp: Number(row.balance_syp ?? 0),
+    isBanned: Boolean(row.is_banned),
+    bannedAt: row.banned_at
+      ? new Date(String(row.banned_at)).toISOString()
+      : null,
+    isAdmin: isUserAdminEmail(email),
+    depositsCount: Number(row.deposits_count ?? 0),
+    approvedDepositsSyp: Number(row.approved_deposits_syp ?? 0),
+    ordersCount: Number(row.orders_count ?? 0),
+    createdAt: new Date(String(row.created_at)).toISOString(),
   };
 }
 
@@ -417,7 +441,7 @@ async function resolveAuthenticatedUserSession(
   const db = await getDb();
   const result = await db.query(
     `
-    SELECT u.id, u.username, u.email, u.balance_syp, u.created_at, s.expires_at
+    SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at, s.expires_at
     FROM sessions s
     JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = $1 AND s.expires_at > NOW()
@@ -434,6 +458,15 @@ async function resolveAuthenticatedUserSession(
   }
 
   const row = result.rows[0];
+  if (Boolean(row.is_banned)) {
+    await db
+      .query(`DELETE FROM sessions WHERE user_id = $1`, [row.id])
+      .catch(() => {});
+    if (extracted.source === 'cookie') {
+      clearSessionCookie(req, res);
+    }
+    return null;
+  }
   const expiresAtMs = new Date(row.expires_at).getTime();
   if (
     Number.isFinite(expiresAtMs) &&
@@ -899,7 +932,7 @@ async function requireAuth(
     const db = await getDb();
     const result = await db.query(
       `
-      SELECT u.id, u.username, u.email, u.balance_syp, u.created_at, s.expires_at
+      SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at, s.expires_at
       FROM sessions s
       JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = $1 AND s.expires_at > NOW()
@@ -917,6 +950,16 @@ async function requireAuth(
     }
 
     const row = result.rows[0];
+    if (Boolean(row.is_banned)) {
+      await db
+        .query(`DELETE FROM sessions WHERE user_id = $1`, [row.id])
+        .catch(() => {});
+      if (extracted.source === 'cookie') {
+        clearSessionCookie(req, res);
+      }
+      res.status(403).json({error: 'تم حظر هذا الحساب من قبل الإدارة.'});
+      return;
+    }
     const expiresAtMs = new Date(row.expires_at).getTime();
     if (
       Number.isFinite(expiresAtMs) &&
@@ -2013,6 +2056,600 @@ async function startServer() {
     },
   );
 
+  app.get(
+    '/api/admin/users',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const db = await getDb();
+        const result = await db.query(
+          `
+          SELECT
+            u.id,
+            u.username,
+            u.email,
+            u.phone,
+            u.balance_syp,
+            u.is_banned,
+            u.banned_at,
+            u.created_at,
+            COALESCE(dep.deposits_count, 0) AS deposits_count,
+            COALESCE(dep.approved_deposits_syp, 0) AS approved_deposits_syp,
+            COALESCE(ord.orders_count, 0) AS orders_count
+          FROM users u
+          LEFT JOIN (
+            SELECT
+              user_id,
+              COUNT(*)::int AS deposits_count,
+              COALESCE(SUM(CASE WHEN status = 'approved' AND credited THEN credit_amount_syp ELSE 0 END), 0)::bigint AS approved_deposits_syp
+            FROM deposits
+            GROUP BY user_id
+          ) dep ON dep.user_id = u.id
+          LEFT JOIN (
+            SELECT user_id, COUNT(*)::int AS orders_count
+            FROM orders
+            GROUP BY user_id
+          ) ord ON ord.user_id = u.id
+          ORDER BY u.created_at DESC, u.id DESC
+          `,
+        );
+
+        const users = result.rows.map((row) => mapAdminUserRow(row));
+        const counts = {
+          total: users.length,
+          active: users.filter((u) => !u.isBanned).length,
+          banned: users.filter((u) => u.isBanned).length,
+          totalBalanceSyp: users.reduce((sum, u) => sum + u.balanceSyp, 0),
+        };
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({users, counts});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/users/:id/balance',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const operation =
+          req.body?.operation === 'add' || req.body?.operation === 'deduct'
+            ? req.body.operation
+            : null;
+        const amount = Number(req.body?.amount);
+        const noteRaw =
+          typeof req.body?.note === 'string' ? req.body.note.trim() : '';
+
+        if (!operation) {
+          res.status(400).json({error: 'نوع العملية غير صالح (إضافة أو خصم)'});
+          return;
+        }
+
+        if (
+          !Number.isFinite(amount) ||
+          !Number.isSafeInteger(amount) ||
+          amount <= 0
+        ) {
+          res.status(400).json({
+            error: 'يرجى إدخال مبلغ صحيح أكبر من الصفر بالليرة السورية',
+          });
+          return;
+        }
+
+        if (noteRaw.length > 200) {
+          res.status(400).json({error: 'الملاحظة طويلة جداً (الحد الأقصى 200 حرف)'});
+          return;
+        }
+
+        const outcome = await withTransaction(async (client) => {
+          const userRes = await client.query(
+            `SELECT id, balance_syp FROM users WHERE id = $1 FOR UPDATE`,
+            [targetId],
+          );
+          if (userRes.rows.length === 0) {
+            return {status: 'not_found' as const};
+          }
+
+          const currentBalance = Number(userRes.rows[0].balance_syp);
+          if (operation === 'deduct' && currentBalance < amount) {
+            return {status: 'insufficient' as const};
+          }
+
+          const delta = operation === 'add' ? amount : -amount;
+          const updated = await client.query(
+            `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING *`,
+            [delta, targetId],
+          );
+
+          const note =
+            noteRaw ||
+            (operation === 'add'
+              ? 'إضافة رصيد من لوحة التحكم'
+              : 'خصم رصيد من لوحة التحكم');
+
+          await client.query(
+            `INSERT INTO transactions (user_id, amount_syp, type, note) VALUES ($1, $2, $3, $4)`,
+            [
+              targetId,
+              delta,
+              operation === 'add' ? 'admin_credit' : 'admin_debit',
+              note,
+            ],
+          );
+
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              targetId,
+              operation === 'add'
+                ? 'تمت إضافة رصيد إلى حسابك'
+                : 'تم خصم رصيد من حسابك',
+              operation === 'add'
+                ? `تمت إضافة ${amount.toLocaleString('en-US')} SYP إلى رصيدك (${note}).`
+                : `تم خصم ${amount.toLocaleString('en-US')} SYP من رصيدك (${note}).`,
+            ],
+          );
+
+          return {
+            status: 'ok' as const,
+            balanceSyp: Number(updated.rows[0].balance_syp),
+          };
+        });
+
+        if (outcome.status === 'not_found') {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+        if (outcome.status === 'insufficient') {
+          res.status(400).json({
+            error: 'رصيد المستخدم الحالي أقل من المبلغ المطلوب خصمه',
+          });
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          balanceSyp: outcome.balanceSyp,
+          message:
+            operation === 'add'
+              ? `تمت إضافة ${amount.toLocaleString('en-US')} SYP إلى رصيد المستخدم.`
+              : `تم خصم ${amount.toLocaleString('en-US')} SYP من رصيد المستخدم.`,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/users/:id/notify',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const title =
+          typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+        const body =
+          typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+
+        if (!title || title.length > 140) {
+          res.status(400).json({
+            error: 'يرجى إدخال عنوان التنبيه (بحد أقصى 140 حرفاً)',
+          });
+          return;
+        }
+
+        if (!body || body.length > 1000) {
+          res.status(400).json({
+            error: 'يرجى إدخال نص التنبيه (بحد أقصى 1000 حرف)',
+          });
+          return;
+        }
+
+        const db = await getDb();
+        const exists = await db.query(
+          `SELECT id FROM users WHERE id = $1 LIMIT 1`,
+          [targetId],
+        );
+        if (exists.rows.length === 0) {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+
+        await db.query(
+          `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+          [targetId, title, body],
+        );
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(201).json({
+          ok: true,
+          message: 'تم إرسال التنبيه إلى المستخدم بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/admin/users/:id/ban',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        if (typeof req.body?.banned !== 'boolean') {
+          res.status(400).json({error: 'قيمة حالة الحظر غير صالحة'});
+          return;
+        }
+        const banned = req.body.banned;
+
+        const db = await getDb();
+        const targetRes = await db.query(
+          `SELECT id, email FROM users WHERE id = $1 LIMIT 1`,
+          [targetId],
+        );
+        if (targetRes.rows.length === 0) {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+
+        const target = targetRes.rows[0];
+        if (
+          banned &&
+          (Number(target.id) === req.user!.id ||
+            isUserAdminEmail(String(target.email)))
+        ) {
+          res.status(400).json({
+            error: 'لا يمكن حظر حساب الإدارة الرئيسي.',
+          });
+          return;
+        }
+
+        await withTransaction(async (client) => {
+          await client.query(
+            `
+            UPDATE users
+            SET is_banned = $1,
+                banned_at = CASE WHEN $1 THEN NOW() ELSE NULL END
+            WHERE id = $2
+            `,
+            [banned, targetId],
+          );
+
+          if (banned) {
+            await client.query(`DELETE FROM sessions WHERE user_id = $1`, [
+              targetId,
+            ]);
+          }
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          isBanned: banned,
+          message: banned
+            ? 'تم حظر المستخدم وإنهاء جلساته النشطة.'
+            : 'تم فك الحظر عن حساب المستخدم بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/admin/users/:id/password',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const newPassword =
+          typeof req.body?.newPassword === 'string'
+            ? req.body.newPassword
+            : '';
+        if (newPassword.length < 8 || newPassword.length > 128) {
+          res.status(400).json({
+            error: 'كلمة المرور الجديدة يجب أن تكون بين 8 و128 محرفاً',
+          });
+          return;
+        }
+
+        const db = await getDb();
+        const exists = await db.query(
+          `SELECT id FROM users WHERE id = $1 LIMIT 1`,
+          [targetId],
+        );
+        if (exists.rows.length === 0) {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+
+        const passwordHash = hashPassword(newPassword);
+        await withTransaction(async (client) => {
+          await client.query(
+            `UPDATE users SET password_hash = $1 WHERE id = $2`,
+            [passwordHash, targetId],
+          );
+          if (targetId !== req.user!.id) {
+            await client.query(`DELETE FROM sessions WHERE user_id = $1`, [
+              targetId,
+            ]);
+          }
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              targetId,
+              'تحديث كلمة المرور',
+              'تم تغيير كلمة مرور حسابك من قبل إدارة المتجر.',
+            ],
+          );
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          message: 'تم تغيير كلمة مرور المستخدم بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/admin/users/:id/phone',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const phone =
+          typeof req.body?.phone === 'string' ? req.body.phone.trim() : '';
+        if (!PHONE_REGEX.test(phone)) {
+          res.status(400).json({
+            error: 'صيغة رقم الهاتف غير صالحة (أرقام و + فقط بحد أقصى 24 محرفاً)',
+          });
+          return;
+        }
+        if (phone.length > 0 && phone.replace(/\D/g, '').length < 6) {
+          res.status(400).json({
+            error: 'رقم الهاتف يجب أن يحتوي على 6 أرقام على الأقل أو يترك فارغاً لمسحه',
+          });
+          return;
+        }
+
+        const db = await getDb();
+        const updated = await db.query(
+          `UPDATE users SET phone = $1 WHERE id = $2 RETURNING id, phone`,
+          [phone, targetId],
+        );
+        if (updated.rows.length === 0) {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          phone: String(updated.rows[0].phone ?? ''),
+          message: phone
+            ? 'تم تحديث رقم الهاتف بنجاح.'
+            : 'تم مسح رقم الهاتف بنجاح.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/admin/users/:id/username',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const username =
+          typeof req.body?.username === 'string'
+            ? req.body.username.trim()
+            : '';
+        if (!USERNAME_REGEX.test(username)) {
+          res.status(400).json({
+            error:
+              'اسم المستخدم يجب أن يكون بين 3 و30 حرفاً (أحرف إنجليزية، أرقام، أو _ . - فقط)',
+          });
+          return;
+        }
+
+        const usernameLower = username.toLowerCase();
+        const db = await getDb();
+        const conflict = await db.query(
+          `SELECT id FROM users WHERE username_lower = $1 AND id <> $2 LIMIT 1`,
+          [usernameLower, targetId],
+        );
+        if (conflict.rows.length > 0) {
+          res.status(409).json({error: 'اسم المستخدم مستخدم لحساب آخر بالفعل'});
+          return;
+        }
+
+        const updated = await db.query(
+          `UPDATE users SET username = $1, username_lower = $2 WHERE id = $3 RETURNING id, username`,
+          [username, usernameLower, targetId],
+        );
+        if (updated.rows.length === 0) {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          username: String(updated.rows[0].username),
+          message: 'تم تغيير اسم المستخدم بنجاح.',
+        });
+      } catch (err) {
+        const pgCode = (err as {code?: string})?.code;
+        if (pgCode === '23505') {
+          res.status(409).json({error: 'اسم المستخدم مستخدم لحساب آخر بالفعل'});
+          return;
+        }
+        next(err);
+      }
+    },
+  );
+
+  app.patch(
+    '/api/admin/users/:id/email',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const email =
+          typeof req.body?.email === 'string'
+            ? req.body.email.trim().toLowerCase()
+            : '';
+        if (!EMAIL_REGEX.test(email) || email.length > 254) {
+          res.status(400).json({error: 'يرجى إدخال بريد إلكتروني صحيح'});
+          return;
+        }
+
+        const db = await getDb();
+        const targetRes = await db.query(
+          `SELECT id, email FROM users WHERE id = $1 LIMIT 1`,
+          [targetId],
+        );
+        if (targetRes.rows.length === 0) {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+
+        const target = targetRes.rows[0];
+        if (
+          Number(target.id) === req.user!.id ||
+          isUserAdminEmail(String(target.email))
+        ) {
+          res.status(400).json({
+            error:
+              'لا يمكن تغيير البريد الإلكتروني لحساب الإدارة الرئيسي حفاظاً على صلاحية الدخول.',
+          });
+          return;
+        }
+
+        const conflict = await db.query(
+          `SELECT id FROM users WHERE email = $1 AND id <> $2 LIMIT 1`,
+          [email, targetId],
+        );
+        if (conflict.rows.length > 0) {
+          res.status(409).json({error: 'البريد الإلكتروني مسجل لحساب آخر بالفعل'});
+          return;
+        }
+
+        await db.query(`UPDATE users SET email = $1 WHERE id = $2`, [
+          email,
+          targetId,
+        ]);
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          email,
+          message: 'تم تغيير البريد الإلكتروني بنجاح.',
+        });
+      } catch (err) {
+        const pgCode = (err as {code?: string})?.code;
+        if (pgCode === '23505') {
+          res.status(409).json({error: 'البريد الإلكتروني مسجل لحساب آخر بالفعل'});
+          return;
+        }
+        next(err);
+      }
+    },
+  );
+
+  app.delete(
+    '/api/admin/users/:id',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const targetId = Number(req.params.id);
+        if (!Number.isSafeInteger(targetId) || targetId <= 0) {
+          res.status(400).json({error: 'معرّف المستخدم غير صالح'});
+          return;
+        }
+
+        const db = await getDb();
+        const targetRes = await db.query(
+          `SELECT id, email FROM users WHERE id = $1 LIMIT 1`,
+          [targetId],
+        );
+        if (targetRes.rows.length === 0) {
+          res.status(404).json({error: 'المستخدم غير موجود'});
+          return;
+        }
+
+        const target = targetRes.rows[0];
+        if (
+          Number(target.id) === req.user!.id ||
+          isUserAdminEmail(String(target.email))
+        ) {
+          res.status(400).json({
+            error: 'لا يمكن حذف حساب الإدارة الرئيسي.',
+          });
+          return;
+        }
+
+        await db.query(`DELETE FROM users WHERE id = $1`, [targetId]);
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          message: 'تم حذف حساب المستخدم وجميع سجلاته المرتبطة بشكل نهائي.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
   app.post('/api/auth/register/request-code', async (req, res, next) => {
     try {
       const username =
@@ -2205,7 +2842,7 @@ async function startServer() {
           `
           INSERT INTO users (username, username_lower, email, password_hash, balance_syp)
           VALUES ($1, $2, $3, $4, 0)
-          RETURNING id, username, email, balance_syp, created_at
+          RETURNING id, username, email, phone, balance_syp, created_at
           `,
           [
             pending.username,
@@ -2289,7 +2926,7 @@ async function startServer() {
       const db = await getDb();
       const result = await db.query(
         `
-        SELECT id, username, email, password_hash, balance_syp, created_at
+        SELECT id, username, email, phone, password_hash, balance_syp, is_banned, created_at
         FROM users
         WHERE username_lower = $1 OR email = $1
         LIMIT 1
@@ -2306,6 +2943,13 @@ async function startServer() {
       const row = result.rows[0];
       if (!verifyPassword(password, row.password_hash)) {
         res.status(401).json({error: 'بيانات الدخول غير صحيحة'});
+        return;
+      }
+
+      if (Boolean(row.is_banned)) {
+        res.status(403).json({
+          error: 'تم حظر هذا الحساب من قبل الإدارة، لا يمكن تسجيل الدخول.',
+        });
         return;
       }
 

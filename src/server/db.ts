@@ -38,10 +38,22 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       username TEXT NOT NULL,
       username_lower TEXT NOT NULL UNIQUE,
       email TEXT NOT NULL UNIQUE,
+      phone TEXT NOT NULL DEFAULT '',
       password_hash TEXT NOT NULL,
       balance_syp BIGINT NOT NULL DEFAULT 0,
+      is_banned BOOLEAN NOT NULL DEFAULT FALSE,
+      banned_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS is_banned BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS banned_at TIMESTAMPTZ;
 
     CREATE TABLE IF NOT EXISTS email_verification_codes (
       id SERIAL PRIMARY KEY,

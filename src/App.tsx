@@ -29,6 +29,12 @@ import {
 import {AdminView} from './components/AdminView';
 import {AuthView} from './components/AuthView';
 import {DepositView} from './components/DepositView';
+import iconApps from './assets/images/icon_section_apps_1797357094315.jpg';
+import iconCards from './assets/images/icon_section_cards_1797357092520.jpg';
+import iconGames from './assets/images/icon_section_games_1797357094462.jpg';
+import iconSubscriptions from './assets/images/icon_section_subscriptions_1797357094047.jpg';
+import iconTelegram from './assets/images/icon_section_telegram_1797357314665.jpg';
+import iconTelecom from './assets/images/icon_section_telecom_1797357096817.jpg';
 import type {
   AuthMode,
   BottomTab,
@@ -40,11 +46,12 @@ import type {
 } from './types';
 
 const SECTION_IMAGES = {
-  games: '/src/assets/images/section_game_charge_1797352069013.jpg',
-  apps: '/src/assets/images/section_app_charge_1797352070290.jpg',
-  cards: '/src/assets/images/section_gift_cards_1797352071595.jpg',
-  subscriptions: '/src/assets/images/section_subscriptions_1797352070444.jpg',
-  telecom: '/src/assets/images/section_telecom_balance_1797352070177.jpg',
+  games: iconGames,
+  apps: iconApps,
+  cards: iconCards,
+  subscriptions: iconSubscriptions,
+  telegram: iconTelegram,
+  telecom: iconTelecom,
 } as const;
 
 const SECTION_IMAGE_POOL = [
@@ -57,20 +64,23 @@ const SECTION_IMAGE_POOL = [
 
 function getSectionImage(section: StoreSection, index: number): string {
   const haystack = `${section.id} ${section.name} ${section.title}`.toLowerCase();
-  if (/(game|gaming|play|pubg|freefire|ألعاب|العاب|لعبة|ببجي)/.test(haystack)) {
+  if (/(telegram|tg|تلغرام|تليجرام|تيليجرام|تيلغرام|تلقرام|تلجرام)/.test(haystack)) {
+    return SECTION_IMAGES.telegram;
+  }
+  if (/(game|gaming|play|pubg|freefire|ff|mlbb|valorant|cod|fortnite|ألعاب|العاب|لعبة|ببجي|فري|شدات|جواهر|لعب)/.test(haystack)) {
     return SECTION_IMAGES.games;
   }
-  if (/(app|application|program|تطبيق|برامج)/.test(haystack)) {
-    return SECTION_IMAGES.apps;
-  }
-  if (/(card|gift|voucher|بطاق|كروت|كرت|هدايا)/.test(haystack)) {
+  if (/(card|gift|voucher|itunes|playstation|xbox|steam|razer|بطاق|كروت|كرت|هدايا|قسائ|قسايم)/.test(haystack)) {
     return SECTION_IMAGES.cards;
   }
-  if (/(sub|stream|media|account|اشتراك|حساب|بث|موسيقى)/.test(haystack)) {
+  if (/(sub|stream|media|account|netflix|spotify|shahid|vip|youtube|iptv|اشتراك|حساب|بث|موسيقى|منصات)/.test(haystack)) {
     return SECTION_IMAGES.subscriptions;
   }
-  if (/(balance|telecom|sim|mobile|net|social|رصيد|اتصال|تواصل|انترنت|إنترنت)/.test(haystack)) {
+  if (/(balance|telecom|sim|mobile|net|syriatel|mtn|internet|data|wifi|وحدات|رصيد|اتصال|شريحه|شريحة|سيريتل|انترنت|إنترنت|باقات)/.test(haystack)) {
     return SECTION_IMAGES.telecom;
+  }
+  if (/(app|application|program|chat|voice|live|social|tiktok|bigo|yalla|تطبيق|برامج|دردشة|صوت|لايف|تواصل)/.test(haystack)) {
+    return SECTION_IMAGES.apps;
   }
   return SECTION_IMAGE_POOL[index % SECTION_IMAGE_POOL.length];
 }
@@ -451,7 +461,7 @@ export default function App() {
                           key={section.id || `${title}-${index}`}
                           className="group flex flex-col pb-3 sm:pb-4 border-b border-[#efe7d4]/80 dark:border-[#d4af37]/15 min-w-0"
                         >
-                          <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-[#f4eedf] dark:bg-[#151310]">
+                          <div className="relative aspect-square w-full overflow-hidden rounded-[18%] bg-[#090806]">
                             {!imageFailed ? (
                               <img
                                 src={imageUrl}
@@ -463,7 +473,7 @@ export default function App() {
                                     [section.id]: true,
                                   }))
                                 }
-                                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                                className="w-full h-full object-cover scale-[1.01] transition-transform duration-300 group-hover:scale-[1.04]"
                               />
                             ) : (
                               <div className="w-full h-full flex flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#f4eedf] to-[#e9dec2] dark:from-[#1b1813] dark:to-[#12100c] text-[#9a6f1a] dark:text-[#d4af37] p-2 text-center">
@@ -532,6 +542,19 @@ export default function App() {
                       {user.email}
                     </span>
                   </div>
+                  {user.phone && (
+                    <div className="py-4 flex items-center justify-between gap-4">
+                      <span className="text-xs text-[#655942] dark:text-[#a89f8d]">
+                        رقم الهاتف
+                      </span>
+                      <span
+                        dir="ltr"
+                        className="text-xs sm:text-sm font-mono font-medium text-[#161410] dark:text-[#f6f2e9] tabular-nums"
+                      >
+                        {user.phone}
+                      </span>
+                    </div>
+                  )}
                   <div className="py-4 flex items-center justify-between gap-4">
                     <span className="text-xs text-[#655942] dark:text-[#a89f8d]">
                       الرصيد الحالي

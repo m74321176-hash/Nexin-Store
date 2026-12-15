@@ -6,6 +6,7 @@ export interface UserProfile {
   id: number;
   username: string;
   email: string;
+  phone?: string;
   balanceSyp: number;
   isAdmin?: boolean;
   createdAt: string;
@@ -158,4 +159,29 @@ export interface AdminVerifyDepositResponse {
   message: string;
   creditedNow: boolean;
   alreadyCredited: boolean;
+}
+
+export interface AdminUserItem {
+  id: number;
+  username: string;
+  email: string;
+  phone: string;
+  balanceSyp: number;
+  isBanned: boolean;
+  bannedAt: string | null;
+  isAdmin: boolean;
+  depositsCount: number;
+  approvedDepositsSyp: number;
+  ordersCount: number;
+  createdAt: string;
+}
+
+export interface AdminUsersResponse {
+  users: AdminUserItem[];
+  counts: {
+    total: number;
+    active: number;
+    banned: number;
+    totalBalanceSyp: number;
+  };
 }

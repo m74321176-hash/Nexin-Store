@@ -20,6 +20,7 @@ import {
   logoutAdmin,
   verifyAdminDeposit,
 } from '../api';
+import {AdminUsersTab} from './AdminUsersTab';
 import type {
   AdminDepositItem,
   AdminDepositsResponse,
@@ -34,6 +35,7 @@ interface AdminViewProps {
   onExitAdmin: () => void;
 }
 
+type AdminSectionTab = 'deposits' | 'users';
 type StatusFilter = 'all' | 'pending' | 'approved' | 'rejected';
 
 function getStatusInfo(status: DepositStatus) {
@@ -106,6 +108,8 @@ export function AdminView({
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
+  const [activeSectionTab, setActiveSectionTab] =
+    useState<AdminSectionTab>('deposits');
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [verifyingId, setVerifyingId] = useState<number | null>(null);
@@ -115,6 +119,10 @@ export function AdminView({
   } | null>(null);
 
   const isDark = theme === 'dark';
+
+  const handleAdminSessionExpired = useCallback(() => {
+    setAuthenticated(false);
+  }, []);
 
   const loadDeposits = useCallback(
     async (overrideAdminToken?: string | null) => {
@@ -493,6 +501,47 @@ export function AdminView({
           </div>
         ) : (
           <div className="flex flex-col gap-7">
+            <div
+              role="tablist"
+              aria-label="أقسام لوحة التحكم"
+              className="inline-flex items-center gap-1 self-start p-1 rounded-xl bg-[#f4eedf] dark:bg-[#171410] border border-[#e3d7b8] dark:border-[#d4af37]/25"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSectionTab === 'deposits'}
+                onClick={() => setActiveSectionTab('deposits')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'deposits'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                طلبات الإيداع
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSectionTab === 'users'}
+                onClick={() => setActiveSectionTab('users')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'users'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                إدارة المستخدمين
+              </button>
+            </div>
+
+            {activeSectionTab === 'users' ? (
+              <AdminUsersTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : (
+              <>
             <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#e3d7b8] dark:border-[#d4af37]/20 rounded-xl bg-white dark:bg-[#13110e] divide-y lg:divide-y-0 lg:divide-x lg:divide-x-reverse divide-[#efe7d4] dark:divide-[#d4af37]/15">
               <div className="p-4 sm:p-5">
                 <p className="text-xs text-[#655942] dark:text-[#a89f8d]">
@@ -790,6 +839,8 @@ export function AdminView({
                   })}
                 </div>
               </div>
+            )}
+              </>
             )}
           </div>
         )}
