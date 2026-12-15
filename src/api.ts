@@ -22,6 +22,106 @@ import type {
 
 export const COOKIE_SESSION_TOKEN = '__cookie_session__';
 
+export interface AuthSessionResponse {
+  token: string;
+  accessToken?: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  refreshExpiresIn?: number;
+  user: UserProfile;
+}
+
+let inMemoryAccessToken: string | null = null;
+let inMemoryRefreshToken: string | null = null;
+let inFlightRefreshPromise: Promise<boolean> | null = null;
+
+function setClientAuthTokens(
+  accessToken?: string | null,
+  refreshToken?: string | null,
+): void {
+  if (typeof accessToken === 'string' && accessToken.trim()) {
+    inMemoryAccessToken = accessToken.trim();
+  }
+  if (typeof refreshToken === 'string' && refreshToken.trim()) {
+    inMemoryRefreshToken = refreshToken.trim();
+  }
+}
+
+export function clearClientAuthTokens(): void {
+  inMemoryAccessToken = null;
+  inMemoryRefreshToken = null;
+}
+
+function shouldAttemptTokenRefresh(url: string, errorMessage?: string): boolean {
+  if (
+    url.startsWith('/api/auth/login') ||
+    url.startsWith('/api/auth/refresh') ||
+    url.startsWith('/api/auth/logout') ||
+    url.startsWith('/api/auth/register/') ||
+    url.startsWith('/api/auth/forgot-password') ||
+    url.startsWith('/api/auth/reset-password') ||
+    url.startsWith('/api/admin/login') ||
+    url.startsWith('/api/admin/claim') ||
+    url.startsWith('/api/admin/logout') ||
+    url === '/api/news'
+  ) {
+    return false;
+  }
+  if (errorMessage && errorMessage.includes('PIN')) {
+    return false;
+  }
+  return true;
+}
+
+export function refreshAuthSession(): Promise<boolean> {
+  if (inFlightRefreshPromise) {
+    return inFlightRefreshPromise;
+  }
+
+  inFlightRefreshPromise = (async () => {
+    try {
+      const headers = new Headers();
+      headers.set('X-Requested-With', 'XMLHttpRequest');
+      if (inMemoryRefreshToken) {
+        headers.set('Content-Type', 'application/json');
+      }
+
+      const response = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: inMemoryRefreshToken
+          ? JSON.stringify({refreshToken: inMemoryRefreshToken})
+          : undefined,
+      });
+
+      const data = (await response.json().catch(() => ({}))) as Partial<
+        AuthSessionResponse
+      > & {error?: string};
+
+      if (!response.ok) {
+        clearClientAuthTokens();
+        return false;
+      }
+
+      const nextAccess = data.accessToken ?? data.token;
+      if (!nextAccess) {
+        clearClientAuthTokens();
+        return false;
+      }
+
+      setClientAuthTokens(nextAccess, data.refreshToken);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inFlightRefreshPromise = null;
+    }
+  })();
+
+  return inFlightRefreshPromise;
+}
+
 export class ApiError extends Error {
   status: number;
 
@@ -36,14 +136,23 @@ async function requestJson<T>(
   url: string,
   options: RequestInit = {},
   token?: string | null,
+  isRetry = false,
 ): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('X-Requested-With', 'XMLHttpRequest');
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (token && token !== COOKIE_SESSION_TOKEN) {
-    headers.set('Authorization', `Bearer ${token}`);
+
+  const effectiveToken =
+    token !== undefined && token !== null
+      ? inMemoryAccessToken || (token !== COOKIE_SESSION_TOKEN ? token : null)
+      : url === '/api/auth/me'
+        ? inMemoryAccessToken
+        : null;
+
+  if (effectiveToken && effectiveToken !== COOKIE_SESSION_TOKEN) {
+    headers.set('Authorization', `Bearer ${effectiveToken}`);
   }
 
   const response = await fetch(url, {
@@ -55,6 +164,22 @@ async function requestJson<T>(
   const data = (await response.json().catch(() => ({}))) as {
     error?: string;
   } & T;
+
+  if (
+    response.status === 401 &&
+    !isRetry &&
+    shouldAttemptTokenRefresh(url, data.error)
+  ) {
+    const refreshed = await refreshAuthSession();
+    if (refreshed) {
+      return requestJson<T>(
+        url,
+        options,
+        inMemoryAccessToken ?? COOKIE_SESSION_TOKEN,
+        true,
+      );
+    }
+  }
 
   if (!response.ok) {
     throw new ApiError(
@@ -77,33 +202,52 @@ export function requestRegisterCode(payload: {
   });
 }
 
-export function verifyRegisterCode(payload: {email: string; code: string}) {
-  return requestJson<{token: string; user: UserProfile}>(
+export async function verifyRegisterCode(payload: {email: string; code: string}) {
+  const data = await requestJson<AuthSessionResponse>(
     '/api/auth/register/verify',
     {
       method: 'POST',
       body: JSON.stringify(payload),
     },
   );
+  setClientAuthTokens(data.accessToken ?? data.token, data.refreshToken);
+  return data;
 }
 
-export function loginAccount(payload: {identifier: string; password: string}) {
-  return requestJson<{token: string; user: UserProfile}>('/api/auth/login', {
+export async function loginAccount(payload: {
+  identifier: string;
+  password: string;
+}) {
+  const data = await requestJson<AuthSessionResponse>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+  setClientAuthTokens(data.accessToken ?? data.token, data.refreshToken);
+  return data;
 }
 
-export function logoutAccount(token?: string | null) {
-  return requestJson<{ok: boolean}>(
-    '/api/auth/logout',
-    {method: 'POST'},
-    token,
-  );
+export async function logoutAccount(token?: string | null) {
+  const refreshToken = inMemoryRefreshToken;
+  try {
+    return await requestJson<{ok: boolean}>(
+      '/api/auth/logout',
+      {
+        method: 'POST',
+        body: refreshToken ? JSON.stringify({refreshToken}) : undefined,
+      },
+      token,
+    );
+  } finally {
+    clearClientAuthTokens();
+  }
 }
 
 export function fetchCurrentSession() {
-  return requestJson<{user: UserProfile}>('/api/auth/me', {method: 'GET'});
+  return requestJson<{user: UserProfile}>(
+    '/api/auth/me',
+    {method: 'GET'},
+    COOKIE_SESSION_TOKEN,
+  );
 }
 
 export function requestPasswordReset(email: string) {
@@ -143,11 +287,11 @@ export function requestAccountDeleteCode(token: string, username: string) {
   );
 }
 
-export function confirmAccountDelete(
+export async function confirmAccountDelete(
   token: string,
   payload: {username: string; code: string},
 ) {
-  return requestJson<{ok: boolean; message: string}>(
+  const data = await requestJson<{ok: boolean; message: string}>(
     '/api/account/delete/confirm',
     {
       method: 'POST',
@@ -155,6 +299,8 @@ export function confirmAccountDelete(
     },
     token,
   );
+  clearClientAuthTokens();
+  return data;
 }
 
 export function markNotificationRead(token: string, id: number) {

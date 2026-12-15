@@ -24,6 +24,7 @@ import {
 import {
   ApiError,
   COOKIE_SESSION_TOKEN,
+  clearClientAuthTokens,
   fetchAccountSummary,
   fetchCurrentSession,
   fetchPublicNews,
@@ -455,19 +456,50 @@ export default function App() {
     };
   }, []);
 
-  const loadAccountData = useCallback(async (token: string) => {
-    const epoch = sessionEpochRef.current;
-    try {
-      const summary = await fetchAccountSummary(token);
-      if (epoch !== sessionEpochRef.current) return;
-      setUser(summary.user);
-      writeCachedUser(summary.user);
-      setOrders(summary.orders);
-      setNotifications(summary.notifications);
-    } catch {
-      // Keep active session state if summary fetch temporarily fails
+  const clearClientSessionState = useCallback((noticeMessage?: string | null) => {
+    sessionEpochRef.current += 1;
+    clearClientAuthTokens();
+    writeCachedUser(null);
+    writeCachedSections([]);
+    clearCachedSectionProducts();
+    setDeleteAccountOpen(false);
+    setAuthToken(null);
+    setUser(null);
+    setOrders([]);
+    setNotifications([]);
+    setSections([]);
+    setSelectedSection(null);
+    setSectionsLoading(false);
+    setSectionsError(null);
+    setFailedImages({});
+    setOrderNotice(null);
+    if (noticeMessage !== undefined) {
+      setAuthNotice(noticeMessage);
     }
   }, []);
+
+  const loadAccountData = useCallback(
+    async (token: string) => {
+      const epoch = sessionEpochRef.current;
+      try {
+        const summary = await fetchAccountSummary(token);
+        if (epoch !== sessionEpochRef.current) return;
+        setUser(summary.user);
+        writeCachedUser(summary.user);
+        setOrders(summary.orders);
+        setNotifications(summary.notifications);
+      } catch (err) {
+        if (epoch !== sessionEpochRef.current) return;
+        if (
+          err instanceof ApiError &&
+          (err.status === 401 || err.status === 403)
+        ) {
+          clearClientSessionState(err.status === 403 ? err.message : undefined);
+        }
+      }
+    },
+    [clearClientSessionState],
+  );
 
   const loadSections = useCallback(async (token: string) => {
     const epoch = sessionEpochRef.current;
@@ -533,22 +565,13 @@ export default function App() {
           err instanceof ApiError &&
           (err.status === 401 || err.status === 403)
         ) {
-          sessionEpochRef.current += 1;
-          writeCachedUser(null);
-          writeCachedSections([]);
-          setAuthToken(null);
-          setUser(null);
-          setOrders([]);
-          setNotifications([]);
-          setSections([]);
-          setSectionsLoading(false);
-          setSectionsError(null);
+          clearClientSessionState(err.status === 403 ? err.message : undefined);
         }
       });
     return () => {
       active = false;
     };
-  }, [isAdminRoute, loadAccountData, loadSections]);
+  }, [clearClientSessionState, isAdminRoute, loadAccountData, loadSections]);
 
   useEffect(() => {
     if (isAdminRoute || !authToken || !user) return;
@@ -577,25 +600,15 @@ export default function App() {
     setLoggingOut(true);
     manualAuthRef.current = true;
     sessionEpochRef.current += 1;
+    clearClientAuthTokens();
     writeCachedUser(null);
     writeCachedSections([]);
     clearCachedSectionProducts();
     try {
       await logoutAccount(authToken).catch(() => {});
     } finally {
-      setAuthToken(null);
-      setUser(null);
-      setOrders([]);
-      setNotifications([]);
-      setSections([]);
-      setSelectedSection(null);
-      setSectionsLoading(false);
-      setSectionsError(null);
-      setFailedImages({});
+      clearClientSessionState(null);
       setAuthMode('login');
-      setAuthNotice(null);
-      setOrderNotice(null);
-      setDeleteAccountOpen(false);
       setActiveTab('home');
       setLoggingOut(false);
     }
@@ -603,23 +616,8 @@ export default function App() {
 
   function handleAccountDeleted(message: string) {
     manualAuthRef.current = true;
-    sessionEpochRef.current += 1;
-    writeCachedUser(null);
-    writeCachedSections([]);
-    clearCachedSectionProducts();
-    setDeleteAccountOpen(false);
-    setAuthToken(null);
-    setUser(null);
-    setOrders([]);
-    setNotifications([]);
-    setSections([]);
-    setSelectedSection(null);
-    setSectionsLoading(false);
-    setSectionsError(null);
-    setFailedImages({});
-    setOrderNotice(null);
+    clearClientSessionState(message || 'تم حذف حسابك وجميع بياناتك بشكل نهائي.');
     setAuthMode('login');
-    setAuthNotice(message || 'تم حذف حسابك وجميع بياناتك بشكل نهائي.');
     setActiveTab('home');
   }
 

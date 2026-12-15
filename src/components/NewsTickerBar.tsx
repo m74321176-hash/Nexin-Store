@@ -6,14 +6,12 @@ interface NewsTickerBarProps {
   enabled: boolean;
   speedPxPerSec: number;
   items: NewsTickerItem[];
-  label?: string;
 }
 
 export function NewsTickerBar({
   enabled,
   speedPxPerSec,
   items,
-  label = 'آخر الأخبار',
 }: NewsTickerBarProps) {
   const activeItems = useMemo(
     () => items.filter((item) => item.isActive && item.text.trim().length > 0),
@@ -132,15 +130,18 @@ export function NewsTickerBar({
       dir="rtl"
       role="region"
       aria-label="شريط الأخبار"
-      className="w-full border-t border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#f7f2e4]/95 dark:bg-[#14120e]/95 transition-colors duration-200"
-      onMouseEnter={() => animationRef.current?.pause()}
-      onMouseLeave={() => animationRef.current?.play()}
+      onMouseDown={(e) => e.preventDefault()}
+      onCopy={(e) => e.preventDefault()}
+      onCut={(e) => e.preventDefault()}
+      onDragStart={(e) => e.preventDefault()}
+      onContextMenu={(e) => e.preventDefault()}
+      className="w-full border-t border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#f7f2e4]/95 dark:bg-[#14120e]/95 transition-colors duration-200 cursor-default select-none [-webkit-user-select:none] [-webkit-touch-callout:none] [-webkit-tap-highlight-color:transparent]"
     >
-      <div className="mx-auto max-w-[1280px] px-4 sm:px-10 h-8 sm:h-9 flex items-center gap-2.5 overflow-hidden">
-        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-[10.5px] sm:text-[11px] font-semibold whitespace-nowrap shrink-0 shadow-2xs">
-          <Megaphone className="w-3 h-3 shrink-0" aria-hidden="true" />
-          <span>{label}</span>
-        </span>
+      <div className="pointer-events-none select-none mx-auto max-w-[1280px] px-4 sm:px-10 h-8 sm:h-9 flex items-center gap-2.5 overflow-hidden">
+        <Megaphone
+          className="w-3.5 h-3.5 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+          aria-hidden="true"
+        />
 
         <div
           ref={viewportRef}

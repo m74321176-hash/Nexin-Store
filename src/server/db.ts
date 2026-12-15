@@ -80,17 +80,63 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_email_verification_email
       ON email_verification_codes(email, created_at DESC);
 
+    CREATE TABLE IF NOT EXISTS refresh_tokens (
+      id SERIAL PRIMARY KEY,
+      token_hash TEXT NOT NULL UNIQUE,
+      encrypted_token TEXT NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      family_id TEXT NOT NULL,
+      replaced_by_hash TEXT,
+      revoked_at TIMESTAMPTZ,
+      expires_at TIMESTAMPTZ NOT NULL,
+      last_used_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    ALTER TABLE refresh_tokens
+      ADD COLUMN IF NOT EXISTS encrypted_token TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE refresh_tokens
+      ADD COLUMN IF NOT EXISTS family_id TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE refresh_tokens
+      ADD COLUMN IF NOT EXISTS replaced_by_hash TEXT;
+
+    ALTER TABLE refresh_tokens
+      ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+
+    ALTER TABLE refresh_tokens
+      ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ;
+
+    ALTER TABLE refresh_tokens
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id
+      ON refresh_tokens(user_id, expires_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family_id
+      ON refresh_tokens(family_id);
+
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
+      encrypted_token TEXT NOT NULL DEFAULT '',
+      refresh_token_id INTEGER REFERENCES refresh_tokens(id) ON DELETE CASCADE,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       expires_at TIMESTAMPTZ NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
     ALTER TABLE sessions
+      ADD COLUMN IF NOT EXISTS encrypted_token TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE sessions
+      ADD COLUMN IF NOT EXISTS refresh_token_id INTEGER REFERENCES refresh_tokens(id) ON DELETE CASCADE;
+
+    ALTER TABLE sessions
       ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
     CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_refresh_token_id ON sessions(refresh_token_id);
 
     CREATE TABLE IF NOT EXISTS password_reset_tokens (
       id SERIAL PRIMARY KEY,
@@ -463,6 +509,7 @@ export interface SchemaVerificationResult {
 const EXPECTED_TABLES = [
   'users',
   'email_verification_codes',
+  'refresh_tokens',
   'sessions',
   'password_reset_tokens',
   'account_deletion_tokens',

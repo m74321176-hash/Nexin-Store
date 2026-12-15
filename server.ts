@@ -62,8 +62,16 @@ const MAX_CODE_ATTEMPTS = 5;
 const SESSION_DAYS = 30;
 const SESSION_TTL_MS = SESSION_DAYS * 24 * 60 * 60 * 1000;
 const SESSION_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
+const ACCESS_TOKEN_TTL_MS = 15 * 60 * 1000;
+const ACCESS_TOKEN_MAX_AGE_SECONDS = 15 * 60;
+const REFRESH_TOKEN_DAYS = 30;
+const REFRESH_TOKEN_TTL_MS = REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000;
+const REFRESH_TOKEN_MAX_AGE_SECONDS = REFRESH_TOKEN_DAYS * 24 * 60 * 60;
+const REFRESH_TOKEN_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
 const SESSION_COOKIE_NAME = 'nexin_session';
+const REFRESH_COOKIE_NAME = 'nexin_refresh_session';
 const ADMIN_COOKIE_NAME = 'nexin_admin_session';
+const EPHEMERAL_TOKEN_ENCRYPTION_KEY = crypto.randomBytes(32);
 const inFlightDepositTxIds = new Set<string>();
 const PRIMARY_FROM_ADDRESS = 'Nexin-Store <no-reply@nexin-store.top>';
 const TESTING_FALLBACK_FROM_ADDRESS = 'Nexin-Store <onboarding@resend.dev>';
@@ -129,6 +137,87 @@ function verifyPassword(password: string, storedHash: string): boolean {
 
 function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function getTokenEncryptionKey(): Buffer {
+  const configured =
+    process.env.TOKEN_ENCRYPTION_KEY?.trim() ||
+    process.env.SESSION_SECRET?.trim() ||
+    '';
+  if (configured) {
+    return crypto
+      .createHash('sha256')
+      .update(stripWrappingQuotes(configured), 'utf8')
+      .digest();
+  }
+  return EPHEMERAL_TOKEN_ENCRYPTION_KEY;
+}
+
+interface EncryptedLoginTokenPayload {
+  v: 1;
+  typ: 'access' | 'refresh';
+  uid: number;
+  jti: string;
+  exp: number;
+}
+
+function encryptLoginToken(payload: EncryptedLoginTokenPayload): string {
+  const key = getTokenEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `enc.v1.${iv.toString('base64url')}.${authTag.toString('base64url')}.${ciphertext.toString('base64url')}`;
+}
+
+function decryptLoginToken(
+  rawToken: string,
+  expectedType: 'access' | 'refresh',
+): EncryptedLoginTokenPayload | null {
+  if (!rawToken || !rawToken.startsWith('enc.v1.')) return null;
+  const parts = rawToken.split('.');
+  if (parts.length !== 5) return null;
+  const [, , ivB64, tagB64, dataB64] = parts;
+  if (!ivB64 || !tagB64 || !dataB64) return null;
+
+  try {
+    const iv = Buffer.from(ivB64, 'base64url');
+    const authTag = Buffer.from(tagB64, 'base64url');
+    const ciphertext = Buffer.from(dataB64, 'base64url');
+    if (iv.length !== 12 || authTag.length !== 16 || ciphertext.length === 0) {
+      return null;
+    }
+    const key = getTokenEncryptionKey();
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(authTag);
+    const decrypted = Buffer.concat([
+      decipher.update(ciphertext),
+      decipher.final(),
+    ]);
+    const parsed = JSON.parse(
+      decrypted.toString('utf8'),
+    ) as Partial<EncryptedLoginTokenPayload>;
+
+    if (
+      parsed.v !== 1 ||
+      parsed.typ !== expectedType ||
+      typeof parsed.uid !== 'number' ||
+      !Number.isSafeInteger(parsed.uid) ||
+      parsed.uid <= 0 ||
+      typeof parsed.jti !== 'string' ||
+      parsed.jti.length < 16 ||
+      typeof parsed.exp !== 'number' ||
+      !Number.isFinite(parsed.exp) ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+
+    return parsed as EncryptedLoginTokenPayload;
+  } catch {
+    return null;
+  }
 }
 
 function constantTimeHashEquals(hashA: string, hashB: string): boolean {
@@ -232,8 +321,8 @@ function setNamedCookie(
   res: Response,
   cookieName: string,
   rawToken: string,
+  maxAgeSeconds = SESSION_DAYS * 24 * 60 * 60,
 ): void {
-  const maxAgeSeconds = SESSION_DAYS * 24 * 60 * 60;
   const attrs = [
     `${cookieName}=${encodeURIComponent(rawToken)}`,
     'Path=/',
@@ -268,12 +357,110 @@ function clearNamedCookie(
   res.append('Set-Cookie', attrs.join('; '));
 }
 
-function setSessionCookie(req: Request, res: Response, rawToken: string): void {
-  setNamedCookie(req, res, SESSION_COOKIE_NAME, rawToken);
+function setAuthCookies(
+  req: Request,
+  res: Response,
+  tokens: {accessToken: string; refreshToken: string},
+): void {
+  setNamedCookie(
+    req,
+    res,
+    SESSION_COOKIE_NAME,
+    tokens.accessToken,
+    ACCESS_TOKEN_MAX_AGE_SECONDS,
+  );
+  setNamedCookie(
+    req,
+    res,
+    REFRESH_COOKIE_NAME,
+    tokens.refreshToken,
+    REFRESH_TOKEN_MAX_AGE_SECONDS,
+  );
 }
 
 function clearSessionCookie(req: Request, res: Response): void {
   clearNamedCookie(req, res, SESSION_COOKIE_NAME);
+  clearNamedCookie(req, res, REFRESH_COOKIE_NAME);
+}
+
+interface QueryableDb {
+  query: (text: string, params?: unknown[]) => Promise<{rows: Record<string, unknown>[]}>;
+}
+
+async function createEncryptedSessionPair(
+  dbClient: QueryableDb,
+  userId: number,
+  options?: {familyId?: string; refreshExpiresAt?: Date},
+): Promise<{
+  accessToken: string;
+  refreshToken: string;
+  accessExpiresAt: Date;
+  refreshExpiresAt: Date;
+  refreshTokenId: number;
+  refreshTokenHash: string;
+  accessTokenHash: string;
+}> {
+  const familyId = options?.familyId ?? crypto.randomBytes(16).toString('hex');
+  const refreshExpiresAt =
+    options?.refreshExpiresAt ?? new Date(Date.now() + REFRESH_TOKEN_TTL_MS);
+  const refreshJti = crypto.randomBytes(32).toString('hex');
+  const refreshTokenHash = hashToken(refreshJti);
+  const encryptedRefreshToken = encryptLoginToken({
+    v: 1,
+    typ: 'refresh',
+    uid: userId,
+    jti: refreshJti,
+    exp: refreshExpiresAt.getTime(),
+  });
+
+  const refreshInsert = await dbClient.query(
+    `
+    INSERT INTO refresh_tokens (token_hash, encrypted_token, user_id, family_id, expires_at)
+    VALUES ($1, $2, $3, $4, $5)
+    RETURNING id
+    `,
+    [refreshTokenHash, encryptedRefreshToken, userId, familyId, refreshExpiresAt],
+  );
+  const refreshTokenId = Number(refreshInsert.rows[0].id);
+
+  const accessExpiresAt = new Date(Date.now() + ACCESS_TOKEN_TTL_MS);
+  const accessJti = crypto.randomBytes(32).toString('hex');
+  const accessTokenHash = hashToken(accessJti);
+  const encryptedAccessToken = encryptLoginToken({
+    v: 1,
+    typ: 'access',
+    uid: userId,
+    jti: accessJti,
+    exp: accessExpiresAt.getTime(),
+  });
+
+  await dbClient.query(
+    `
+    INSERT INTO sessions (token_hash, encrypted_token, refresh_token_id, user_id, expires_at)
+    VALUES ($1, $2, $3, $4, $5)
+    `,
+    [accessTokenHash, encryptedAccessToken, refreshTokenId, userId, accessExpiresAt],
+  );
+
+  return {
+    accessToken: encryptedAccessToken,
+    refreshToken: encryptedRefreshToken,
+    accessExpiresAt,
+    refreshExpiresAt,
+    refreshTokenId,
+    refreshTokenHash,
+    accessTokenHash,
+  };
+}
+
+async function revokeUserAuthTokens(
+  dbClient: QueryableDb,
+  userId: number,
+): Promise<void> {
+  await dbClient.query(`DELETE FROM sessions WHERE user_id = $1`, [userId]);
+  await dbClient.query(`DELETE FROM refresh_tokens WHERE user_id = $1`, [
+    userId,
+  ]);
 }
 
 function hasValidCookieMutationOrigin(req: Request): boolean {
@@ -591,51 +778,55 @@ async function resolveAuthenticatedUserSession(
   const extracted = extractSessionToken(req);
   if (!extracted) return null;
 
-  const tokenHash = hashToken(extracted.token);
+  const decoded = decryptLoginToken(extracted.token, 'access');
+  if (!decoded) {
+    if (extracted.source === 'cookie') {
+      clearNamedCookie(req, res, SESSION_COOKIE_NAME);
+    }
+    return null;
+  }
+
+  const tokenHash = hashToken(decoded.jti);
   const db = await getDb();
   const result = await db.query(
     `
-    SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at, s.expires_at
+    SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at,
+           s.expires_at, s.encrypted_token, rt.revoked_at AS refresh_revoked_at, rt.expires_at AS refresh_expires_at
     FROM sessions s
     JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = $1 AND s.expires_at > NOW()
+    LEFT JOIN refresh_tokens rt ON rt.id = s.refresh_token_id
+    WHERE s.token_hash = $1 AND s.user_id = $2 AND s.expires_at > NOW()
     LIMIT 1
     `,
-    [tokenHash],
+    [tokenHash, decoded.uid],
   );
 
   if (result.rows.length === 0) {
     if (extracted.source === 'cookie') {
-      clearSessionCookie(req, res);
+      clearNamedCookie(req, res, SESSION_COOKIE_NAME);
     }
     return null;
   }
 
   const row = result.rows[0];
+  if (
+    !row.encrypted_token ||
+    row.refresh_revoked_at !== null ||
+    (row.refresh_expires_at &&
+      new Date(row.refresh_expires_at).getTime() <= Date.now())
+  ) {
+    if (extracted.source === 'cookie') {
+      clearNamedCookie(req, res, SESSION_COOKIE_NAME);
+    }
+    return null;
+  }
+
   if (Boolean(row.is_banned)) {
-    await db
-      .query(`DELETE FROM sessions WHERE user_id = $1`, [row.id])
-      .catch(() => {});
+    await revokeUserAuthTokens(db, Number(row.id)).catch(() => {});
     if (extracted.source === 'cookie') {
       clearSessionCookie(req, res);
     }
     return null;
-  }
-  const expiresAtMs = new Date(row.expires_at).getTime();
-  if (
-    Number.isFinite(expiresAtMs) &&
-    expiresAtMs - Date.now() < SESSION_RENEW_THRESHOLD_MS
-  ) {
-    const nextExpiresAt = new Date(Date.now() + SESSION_TTL_MS);
-    await db
-      .query(`UPDATE sessions SET expires_at = $1 WHERE token_hash = $2`, [
-        nextExpiresAt,
-        tokenHash,
-      ])
-      .catch(() => {});
-    if (extracted.source === 'cookie') {
-      setSessionCookie(req, res, extracted.token);
-    }
   }
 
   return {
@@ -1082,53 +1273,59 @@ async function requireAuth(
       return;
     }
 
-    const tokenHash = hashToken(extracted.token);
+    const decoded = decryptLoginToken(extracted.token, 'access');
+    if (!decoded) {
+      if (extracted.source === 'cookie') {
+        clearNamedCookie(req, res, SESSION_COOKIE_NAME);
+      }
+      res.status(401).json({error: 'انتهت صلاحية التوكن، يرجى التحديث أو تسجيل الدخول'});
+      return;
+    }
+
+    const tokenHash = hashToken(decoded.jti);
     const db = await getDb();
     const result = await db.query(
       `
-      SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at, s.expires_at
+      SELECT u.id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at,
+             s.expires_at, s.encrypted_token, rt.revoked_at AS refresh_revoked_at, rt.expires_at AS refresh_expires_at
       FROM sessions s
       JOIN users u ON u.id = s.user_id
-      WHERE s.token_hash = $1 AND s.expires_at > NOW()
+      LEFT JOIN refresh_tokens rt ON rt.id = s.refresh_token_id
+      WHERE s.token_hash = $1 AND s.user_id = $2 AND s.expires_at > NOW()
       LIMIT 1
       `,
-      [tokenHash],
+      [tokenHash, decoded.uid],
     );
 
     if (result.rows.length === 0) {
       if (extracted.source === 'cookie') {
-        clearSessionCookie(req, res);
+        clearNamedCookie(req, res, SESSION_COOKIE_NAME);
       }
       res.status(401).json({error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول'});
       return;
     }
 
     const row = result.rows[0];
+    if (
+      !row.encrypted_token ||
+      row.refresh_revoked_at !== null ||
+      (row.refresh_expires_at &&
+        new Date(row.refresh_expires_at).getTime() <= Date.now())
+    ) {
+      if (extracted.source === 'cookie') {
+        clearNamedCookie(req, res, SESSION_COOKIE_NAME);
+      }
+      res.status(401).json({error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول'});
+      return;
+    }
+
     if (Boolean(row.is_banned)) {
-      await db
-        .query(`DELETE FROM sessions WHERE user_id = $1`, [row.id])
-        .catch(() => {});
+      await revokeUserAuthTokens(db, Number(row.id)).catch(() => {});
       if (extracted.source === 'cookie') {
         clearSessionCookie(req, res);
       }
       res.status(403).json({error: 'تم حظر هذا الحساب من قبل الإدارة.'});
       return;
-    }
-    const expiresAtMs = new Date(row.expires_at).getTime();
-    if (
-      Number.isFinite(expiresAtMs) &&
-      expiresAtMs - Date.now() < SESSION_RENEW_THRESHOLD_MS
-    ) {
-      const nextExpiresAt = new Date(Date.now() + SESSION_TTL_MS);
-      await db
-        .query(`UPDATE sessions SET expires_at = $1 WHERE token_hash = $2`, [
-          nextExpiresAt,
-          tokenHash,
-        ])
-        .catch(() => {});
-      if (extracted.source === 'cookie') {
-        setSessionCookie(req, res, extracted.token);
-      }
     }
 
     req.user = mapUserRow(row);
@@ -5197,9 +5394,7 @@ async function startServer() {
           );
 
           if (banned) {
-            await client.query(`DELETE FROM sessions WHERE user_id = $1`, [
-              targetId,
-            ]);
+            await revokeUserAuthTokens(client, targetId);
           }
         });
 
@@ -5256,9 +5451,7 @@ async function startServer() {
             [passwordHash, targetId],
           );
           if (targetId !== req.user!.id) {
-            await client.query(`DELETE FROM sessions WHERE user_id = $1`, [
-              targetId,
-            ]);
+            await revokeUserAuthTokens(client, targetId);
           }
           await client.query(
             `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
@@ -5633,11 +5826,6 @@ async function startServer() {
       }
 
       const providedCodeHash = hashToken(code);
-      const rawToken = crypto.randomBytes(32).toString('hex');
-      const tokenHash = hashToken(rawToken);
-      const sessionExpiresAt = new Date(
-        Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000,
-      );
 
       const outcome = await withTransaction(async (client) => {
         const pendingRes = await client.query(
@@ -5713,10 +5901,7 @@ async function startServer() {
 
         const createdUser = mapUserRow(insertedUser.rows[0]);
 
-        await client.query(
-          `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
-          [tokenHash, createdUser.id, sessionExpiresAt],
-        );
+        const tokens = await createEncryptedSessionPair(client, createdUser.id);
 
         await client.query(
           `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
@@ -5727,7 +5912,7 @@ async function startServer() {
           ],
         );
 
-        return {status: 'ok' as const, user: createdUser};
+        return {status: 'ok' as const, user: createdUser, tokens};
       });
 
       if (outcome.status === 'expired') {
@@ -5750,8 +5935,15 @@ async function startServer() {
       }
 
       res.setHeader('Cache-Control', 'no-store');
-      setSessionCookie(req, res, rawToken);
-      res.status(201).json({token: rawToken, user: outcome.user});
+      setAuthCookies(req, res, outcome.tokens);
+      res.status(201).json({
+        token: outcome.tokens.accessToken,
+        accessToken: outcome.tokens.accessToken,
+        refreshToken: outcome.tokens.refreshToken,
+        expiresIn: ACCESS_TOKEN_MAX_AGE_SECONDS,
+        refreshExpiresIn: REFRESH_TOKEN_MAX_AGE_SECONDS,
+        user: outcome.user,
+      });
     } catch (err) {
       const pgCode = (err as {code?: string; constraint?: string})?.code;
       const constraint = (err as {constraint?: string})?.constraint ?? '';
@@ -5812,22 +6004,185 @@ async function startServer() {
         return;
       }
 
-      const rawToken = crypto.randomBytes(32).toString('hex');
-      const tokenHash = hashToken(rawToken);
-      const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
-
-      await db.query(
-        `DELETE FROM sessions WHERE user_id = $1 AND expires_at <= NOW()`,
-        [row.id],
-      );
-      await db.query(
-        `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
-        [tokenHash, row.id, expiresAt],
-      );
+      const tokens = await withTransaction(async (client) => {
+        await client.query(
+          `DELETE FROM sessions WHERE user_id = $1 AND expires_at <= NOW()`,
+          [row.id],
+        );
+        await client.query(
+          `DELETE FROM refresh_tokens WHERE user_id = $1 AND expires_at <= NOW()`,
+          [row.id],
+        );
+        return createEncryptedSessionPair(client, Number(row.id));
+      });
 
       res.setHeader('Cache-Control', 'no-store');
-      setSessionCookie(req, res, rawToken);
-      res.json({token: rawToken, user: mapUserRow(row)});
+      setAuthCookies(req, res, tokens);
+      res.json({
+        token: tokens.accessToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresIn: ACCESS_TOKEN_MAX_AGE_SECONDS,
+        refreshExpiresIn: REFRESH_TOKEN_MAX_AGE_SECONDS,
+        user: mapUserRow(row),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/refresh', async (req, res, next) => {
+    try {
+      const bodyToken =
+        typeof req.body?.refreshToken === 'string'
+          ? req.body.refreshToken.trim()
+          : '';
+      const cookieRefreshToken = extractNamedCookieToken(
+        req,
+        REFRESH_COOKIE_NAME,
+      );
+      const rawRefreshToken = bodyToken || cookieRefreshToken || '';
+      const usedCookie = !bodyToken && Boolean(cookieRefreshToken);
+
+      if (usedCookie && !hasValidCookieMutationOrigin(req)) {
+        res.status(403).json({error: 'طلب غير مصرح به'});
+        return;
+      }
+
+      if (!rawRefreshToken) {
+        clearSessionCookie(req, res);
+        res.status(401).json({error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول'});
+        return;
+      }
+
+      const decoded = decryptLoginToken(rawRefreshToken, 'refresh');
+      if (!decoded) {
+        clearSessionCookie(req, res);
+        res.status(401).json({error: 'رمز التحديث غير صالح أو منتهي الصلاحية'});
+        return;
+      }
+
+      const refreshHash = hashToken(decoded.jti);
+
+      const outcome = await withTransaction(async (client) => {
+        const tokenRes = await client.query(
+          `
+          SELECT rt.id AS refresh_id, rt.user_id, rt.family_id, rt.encrypted_token,
+                 rt.revoked_at, rt.expires_at,
+                 u.id AS u_id, u.username, u.email, u.phone, u.balance_syp, u.is_banned, u.created_at
+          FROM refresh_tokens rt
+          JOIN users u ON u.id = rt.user_id
+          WHERE rt.token_hash = $1 AND rt.user_id = $2
+          LIMIT 1
+          FOR UPDATE OF rt
+          `,
+          [refreshHash, decoded.uid],
+        );
+
+        if (tokenRes.rows.length === 0) {
+          return {status: 'invalid' as const};
+        }
+
+        const row = tokenRes.rows[0];
+        if (!row.encrypted_token) {
+          return {status: 'invalid' as const};
+        }
+
+        if (row.revoked_at !== null) {
+          await client.query(
+            `UPDATE refresh_tokens SET revoked_at = NOW() WHERE family_id = $1 AND revoked_at IS NULL`,
+            [row.family_id],
+          );
+          await client.query(
+            `
+            DELETE FROM sessions
+            WHERE refresh_token_id IN (SELECT id FROM refresh_tokens WHERE family_id = $1)
+            `,
+            [row.family_id],
+          );
+          return {status: 'revoked' as const};
+        }
+
+        const refreshExpiresAtMs = new Date(String(row.expires_at)).getTime();
+        if (!Number.isFinite(refreshExpiresAtMs) || refreshExpiresAtMs <= Date.now()) {
+          return {status: 'expired' as const};
+        }
+
+        if (Boolean(row.is_banned)) {
+          await revokeUserAuthTokens(client, Number(row.user_id));
+          return {status: 'banned' as const};
+        }
+
+        const nextRefreshExpiresAt =
+          refreshExpiresAtMs - Date.now() < REFRESH_TOKEN_RENEW_THRESHOLD_MS
+            ? new Date(Date.now() + REFRESH_TOKEN_TTL_MS)
+            : new Date(refreshExpiresAtMs);
+
+        const nextTokens = await createEncryptedSessionPair(
+          client,
+          Number(row.user_id),
+          {
+            familyId: String(row.family_id),
+            refreshExpiresAt: nextRefreshExpiresAt,
+          },
+        );
+
+        await client.query(
+          `
+          UPDATE refresh_tokens
+          SET revoked_at = NOW(),
+              last_used_at = NOW(),
+              replaced_by_hash = $1
+          WHERE id = $2
+          `,
+          [nextTokens.refreshTokenHash, row.refresh_id],
+        );
+
+        await client.query(
+          `DELETE FROM sessions WHERE refresh_token_id = $1`,
+          [row.refresh_id],
+        );
+
+        return {
+          status: 'ok' as const,
+          tokens: nextTokens,
+          user: mapUserRow({
+            id: Number(row.u_id),
+            username: String(row.username),
+            email: String(row.email),
+            phone: typeof row.phone === 'string' ? row.phone : '',
+            balance_syp: row.balance_syp as string | number,
+            created_at: row.created_at as Date | string,
+          }),
+        };
+      });
+
+      if (outcome.status === 'banned') {
+        clearSessionCookie(req, res);
+        res.status(403).json({
+          error: 'تم حظر هذا الحساب من قبل الإدارة، لا يمكن تجديد الجلسة.',
+        });
+        return;
+      }
+
+      if (outcome.status !== 'ok') {
+        clearSessionCookie(req, res);
+        res.status(401).json({
+          error: 'انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً',
+        });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      setAuthCookies(req, res, outcome.tokens);
+      res.json({
+        token: outcome.tokens.accessToken,
+        accessToken: outcome.tokens.accessToken,
+        refreshToken: outcome.tokens.refreshToken,
+        expiresIn: ACCESS_TOKEN_MAX_AGE_SECONDS,
+        refreshExpiresIn: REFRESH_TOKEN_MAX_AGE_SECONDS,
+        user: outcome.user,
+      });
     } catch (err) {
       next(err);
     }
@@ -5837,19 +6192,45 @@ async function startServer() {
     try {
       const bearerToken = extractBearerToken(req);
       const cookieToken = extractCookieToken(req);
+      const bodyRefreshToken =
+        typeof req.body?.refreshToken === 'string'
+          ? req.body.refreshToken.trim()
+          : '';
+      const cookieRefreshToken = extractNamedCookieToken(
+        req,
+        REFRESH_COOKIE_NAME,
+      );
       const adminHeaderToken = String(req.headers['x-admin-token'] ?? '').trim();
       const adminCookieToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
 
-      if (!bearerToken && cookieToken && !hasValidCookieMutationOrigin(req)) {
+      if (
+        !bearerToken &&
+        (cookieToken || cookieRefreshToken) &&
+        !hasValidCookieMutationOrigin(req)
+      ) {
         res.status(403).json({error: 'طلب غير مصرح به'});
         return;
       }
 
-      const tokenHashes = Array.from(
+      const accessTokenHashes = Array.from(
         new Set(
           [bearerToken, cookieToken]
             .filter((t): t is string => Boolean(t))
-            .map((t) => hashToken(t)),
+            .map((t) => {
+              const decoded = decryptLoginToken(t, 'access');
+              return decoded ? hashToken(decoded.jti) : hashToken(t);
+            }),
+        ),
+      );
+
+      const refreshTokenHashes = Array.from(
+        new Set(
+          [bodyRefreshToken, cookieRefreshToken]
+            .filter((t): t is string => Boolean(t))
+            .map((t) => {
+              const decoded = decryptLoginToken(t, 'refresh');
+              return decoded ? hashToken(decoded.jti) : hashToken(t);
+            }),
         ),
       );
 
@@ -5861,12 +6242,46 @@ async function startServer() {
         ),
       );
 
-      if (tokenHashes.length > 0 || adminTokenHashes.length > 0) {
+      if (
+        accessTokenHashes.length > 0 ||
+        refreshTokenHashes.length > 0 ||
+        adminTokenHashes.length > 0
+      ) {
         const db = await getDb();
-        if (tokenHashes.length > 0) {
+        if (accessTokenHashes.length > 0) {
+          await db.query(
+            `
+            UPDATE refresh_tokens
+            SET revoked_at = COALESCE(revoked_at, NOW())
+            WHERE id IN (
+              SELECT refresh_token_id FROM sessions
+              WHERE token_hash = ANY($1::text[]) AND refresh_token_id IS NOT NULL
+            )
+            `,
+            [accessTokenHashes],
+          );
           await db.query(`DELETE FROM sessions WHERE token_hash = ANY($1::text[])`, [
-            tokenHashes,
+            accessTokenHashes,
           ]);
+        }
+        if (refreshTokenHashes.length > 0) {
+          await db.query(
+            `
+            DELETE FROM sessions
+            WHERE refresh_token_id IN (
+              SELECT id FROM refresh_tokens WHERE token_hash = ANY($1::text[])
+            )
+            `,
+            [refreshTokenHashes],
+          );
+          await db.query(
+            `
+            UPDATE refresh_tokens
+            SET revoked_at = COALESCE(revoked_at, NOW())
+            WHERE token_hash = ANY($1::text[])
+            `,
+            [refreshTokenHashes],
+          );
         }
         if (adminTokenHashes.length > 0) {
           await db.query(
@@ -6035,9 +6450,7 @@ async function startServer() {
           `UPDATE users SET password_hash = $1 WHERE id = $2`,
           [newPasswordHash, row.user_id],
         );
-        await client.query(`DELETE FROM sessions WHERE user_id = $1`, [
-          row.user_id,
-        ]);
+        await revokeUserAuthTokens(client, Number(row.user_id));
 
         return 'ok' as const;
       });
