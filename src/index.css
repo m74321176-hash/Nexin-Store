@@ -1,0 +1,29 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Outfit", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans Arabic", "Outfit", system-ui, sans-serif;
+}
+
+@layer base {
+  html {
+    background-color: #fcfbf8;
+    color: #161410;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html.dark {
+    background-color: #0a0a09;
+    color: #f6f2e9;
+  }
+
+  body {
+    background-color: inherit;
+    color: inherit;
+    font-family: var(--font-sans);
+  }
+}
