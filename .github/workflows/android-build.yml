@@ -24,20 +24,50 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
 
-      - name: Install Android SDK 35 & Build Tools
+      - name: Verify Android SDK 35, Build Tools 35.0.0, and Platform Tools
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::ANDROID_HOME is not configured or does not exist."
+            exit 1
+          fi
+          for required_dir in \
+            "$SDK_ROOT/platform-tools" \
+            "$SDK_ROOT/platforms/android-35" \
+            "$SDK_ROOT/build-tools/35.0.0"; do
+            if [ ! -d "$required_dir" ]; then
+              echo "::error::Missing required Android SDK directory: $required_dir"
+              exit 1
+            fi
+          done
+          for required_bin in \
+            "$SDK_ROOT/platform-tools/adb" \
+            "$SDK_ROOT/build-tools/35.0.0/apksigner" \
+            "$SDK_ROOT/build-tools/35.0.0/aapt2"; do
+            if [ ! -x "$required_bin" ]; then
+              echo "::error::Missing required executable Android SDK tool: $required_bin"
+              exit 1
+            fi
+          done
+          echo "Verified Android SDK at: $SDK_ROOT"
+          echo " - platform-tools: OK"
+          echo " - platforms;android-35: OK"
+          echo " - build-tools;35.0.0: OK"
 
       - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
