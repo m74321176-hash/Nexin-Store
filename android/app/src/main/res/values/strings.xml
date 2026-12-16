@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NEXIN STORE</string>
+    <string name="offline_title">لا يوجد اتصال بالإنترنت</string>
+    <string name="offline_subtitle">تحقق من اتصالك بالشبكة ثم أعد المحاولة، وسيتم تحديث المتجر تلقائياً فور عودة الاتصال.</string>
+    <string name="offline_retry">إعادة المحاولة</string>
+    <string name="download_started">بدأ تنزيل الملف…</string>
+    <string name="download_failed">تعذر تنزيل الملف، يرجى المحاولة لاحقاً.</string>
+</resources>

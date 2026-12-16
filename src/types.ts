@@ -463,4 +463,30 @@ export interface AdminBroadcastHistoryResponse {
   history: AdminBroadcastItem[];
 }
 
+export interface NativeGoogleAuthResultPayload {
+  success: boolean;
+  intent: 'login' | 'link';
+  exchangeCode?: string;
+  error?: string;
+  cancelled?: boolean;
+}
+
+export interface NexinAndroidBridge {
+  isOfficialApp?: () => boolean;
+  requestGoogleSignIn?: (intent: 'login' | 'link', linkTicket: string) => void;
+  syncAuthState?: (
+    isAuthenticated: boolean,
+    userId: number,
+    usernameRequired: boolean,
+  ) => void;
+}
+
+declare global {
+  interface Window {
+    NexinAndroid?: NexinAndroidBridge;
+    __nexinOnGoogleAuthResult?: (payload: NativeGoogleAuthResultPayload) => void;
+  }
+}
+
+
 

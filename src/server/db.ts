@@ -553,6 +553,18 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_support_messages_conv_created
       ON support_messages(conversation_id, created_at ASC, id ASC);
 
+    CREATE TABLE IF NOT EXISTS native_auth_exchanges (
+      code_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      intent TEXT NOT NULL DEFAULT 'session',
+      expires_at TIMESTAMPTZ NOT NULL,
+      consumed_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_native_auth_exchanges_user
+      ON native_auth_exchanges(user_id, expires_at DESC);
+
     DO $$
     BEGIN
       IF EXISTS (
@@ -608,6 +620,7 @@ const EXPECTED_TABLES = [
   'catalog_cache',
   'support_conversations',
   'support_messages',
+  'native_auth_exchanges',
 ] as const;
 
 export async function ensureDatabaseSchema(): Promise<SchemaVerificationResult> {

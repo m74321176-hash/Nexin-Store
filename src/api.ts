@@ -78,7 +78,9 @@ function shouldAttemptTokenRefresh(url: string, errorMessage?: string): boolean 
     url.startsWith('/api/auth/register/') ||
     url.startsWith('/api/auth/forgot-password') ||
     url.startsWith('/api/auth/reset-password') ||
-    (url.startsWith('/api/auth/google/') && !url.includes('intent=link')) ||
+    (url.startsWith('/api/auth/google/') &&
+      !url.includes('intent=link') &&
+      !url.startsWith('/api/auth/google/native/link-challenge')) ||
     url.startsWith('/api/admin/login') ||
     url.startsWith('/api/admin/claim') ||
     url.startsWith('/api/admin/logout') ||
@@ -286,6 +288,24 @@ export function getGoogleAuthUrl(
     `/api/auth/google/url?intent=${encodeURIComponent(intent)}`,
     {method: 'GET'},
     intent === 'link' ? token : undefined,
+  );
+}
+
+export function exchangeNativeGoogleSession(exchangeCode: string) {
+  return requestJson<{ok: boolean; user: UserProfile}>(
+    '/api/auth/google/native/session',
+    {
+      method: 'POST',
+      body: JSON.stringify({exchangeCode}),
+    },
+  );
+}
+
+export function requestGoogleNativeLinkChallenge(token?: string | null) {
+  return requestJson<{linkTicket: string}>(
+    '/api/auth/google/native/link-challenge',
+    {method: 'POST'},
+    token ?? COOKIE_SESSION_TOKEN,
   );
 }
 

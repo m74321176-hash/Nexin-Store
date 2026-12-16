@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {Request, Response} from 'express';
+import {OAuth2Client} from 'google-auth-library';
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_PENDING_STATES = 1000;
@@ -349,6 +350,90 @@ export async function exchangeGoogleCodeForProfile(params: {
     sub: userInfo.sub.trim(),
     email: normalizedEmail,
     name: typeof userInfo.name === 'string' ? userInfo.name.trim() : '',
+  };
+}
+
+const nativeOAuthClientCache = new Map<string, OAuth2Client>();
+
+function getNativeOAuthClient(clientId: string): OAuth2Client {
+  let client = nativeOAuthClientCache.get(clientId);
+  if (!client) {
+    client = new OAuth2Client(clientId);
+    nativeOAuthClientCache.set(clientId, client);
+  }
+  return client;
+}
+
+export async function verifyGoogleNativeIdToken(params: {
+  idToken: string;
+  clientId: string;
+  expectedNonce?: string;
+}): Promise<VerifiedGoogleProfile> {
+  const client = getNativeOAuthClient(params.clientId);
+
+  let ticket;
+  try {
+    ticket = await client.verifyIdToken({
+      idToken: params.idToken,
+      audience: params.clientId,
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message.toLowerCase() : '';
+    if (rawMsg.includes('expired') || rawMsg.includes('too late')) {
+      throw new Error('انتهت صلاحية رمز التحقق من Google، يرجى المحاولة مجدداً.');
+    }
+    if (rawMsg.includes('audience') || rawMsg.includes('recipient')) {
+      throw new Error('معرّف تطبيق Google غير مطابق لإعدادات الخادم.');
+    }
+    throw new Error('تعذر التحقق من صحة هوية Google، يرجى المحاولة مجدداً.');
+  }
+
+  const payload = ticket.getPayload();
+  if (!payload) {
+    throw new Error('تعذر قراءة بيانات هوية Google.');
+  }
+
+  const audMatches = Array.isArray(payload.aud)
+    ? payload.aud.includes(params.clientId)
+    : payload.aud === params.clientId;
+  if (!audMatches) {
+    throw new Error('معرّف تطبيق Google غير مطابق لإعدادات الخادم.');
+  }
+
+  if (
+    payload.iss !== 'https://accounts.google.com' &&
+    payload.iss !== 'accounts.google.com'
+  ) {
+    throw new Error('مصدر رمز Google غير موثوق.');
+  }
+
+  if (
+    typeof payload.exp !== 'number' ||
+    !Number.isFinite(payload.exp) ||
+    payload.exp * 1000 <= Date.now()
+  ) {
+    throw new Error('انتهت صلاحية رمز التحقق من Google، يرجى المحاولة مجدداً.');
+  }
+
+  if (
+    params.expectedNonce &&
+    payload.nonce !== params.expectedNonce
+  ) {
+    throw new Error('فشل التحقق من أمان الجلسة (nonce).');
+  }
+
+  if (!payload.sub || !payload.email) {
+    throw new Error('بيانات حساب Google غير مكتملة.');
+  }
+
+  if (payload.email_verified !== true) {
+    throw new Error('يجب أن يكون البريد الإلكتروني في حساب Google موثّقاً.');
+  }
+
+  return {
+    sub: payload.sub.trim(),
+    email: payload.email.trim().toLowerCase(),
+    name: typeof payload.name === 'string' ? payload.name.trim() : '',
   };
 }
 

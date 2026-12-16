@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Nexin.Store" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:statusBarColor">@color/nexin_bg_light</item>
+        <item name="android:navigationBarColor">@color/nexin_bg_light</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowBackground">@color/nexin_bg_light</item>
+    </style>
+
+    <style name="Theme.Nexin.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/nexin_bg_light</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_splash_emblem</item>
+        <item name="postSplashScreenTheme">@style/Theme.Nexin.Store</item>
+    </style>
+</resources>

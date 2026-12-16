@@ -431,6 +431,18 @@ export default function App() {
     window.localStorage.setItem('nexin-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    try {
+      window.NexinAndroid?.syncAuthState?.(
+        Boolean(user),
+        user?.id ?? 0,
+        Boolean(user?.usernameRequired),
+      );
+    } catch {
+      // Ignore bridge errors in browser environments
+    }
+  }, [user]);
+
   const refreshPublicState = useCallback(() => {
     fetchPublicMaintenance()
       .then((res) => {

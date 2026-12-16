@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nexin_bg_light">#FCFBF8</color>
+    <color name="nexin_bg_dark">#0A0A09</color>
+    <color name="nexin_gold_light">#9A6F1A</color>
+    <color name="nexin_gold_dark">#D4AF37</color>
+    <color name="nexin_surface_light">#FFFFFF</color>
+    <color name="nexin_surface_dark">#151310</color>
+    <color name="nexin_icon_bg">#0E0D0B</color>
+</resources>

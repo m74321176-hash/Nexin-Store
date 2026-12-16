@@ -6,3 +6,17 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Android & Signing Protection
+*.jks
+*.keystore
+keystore.properties
+local.properties
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/*.iml
+android/app/google-services.json
+

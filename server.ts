@@ -26,6 +26,7 @@ import {
   getGoogleRedirectUri,
   renderGoogleOAuthCallbackHtml,
   setGoogleStateNonceCookie,
+  verifyGoogleNativeIdToken,
   type GoogleOAuthIntent,
 } from './src/server/googleOAuth.ts';
 import {applyProfitMargin} from './src/format.ts';
@@ -7778,6 +7779,561 @@ async function startServer() {
             intent,
           }),
         );
+    }
+  });
+
+  app.get('/api/auth/google/client-config', (_req, res) => {
+    const {clientId} = getGoogleOAuthConfig();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      configured: Boolean(clientId),
+      webClientId: clientId || '',
+    });
+  });
+
+  app.post('/api/auth/google/native', async (req, res, next) => {
+    try {
+      const {clientId} = getGoogleOAuthConfig();
+      if (!clientId) {
+        res.status(500).json({
+          error:
+            'تسجيل الدخول عبر Google غير مفعّل بعد. يرجى ضبط GOOGLE_CLIENT_ID في إعدادات الخادم.',
+        });
+        return;
+      }
+
+      const idToken =
+        typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+      const expectedNonce =
+        typeof req.body?.nonce === 'string' && req.body.nonce.trim().length > 0
+          ? req.body.nonce.trim()
+          : undefined;
+
+      if (!idToken || idToken.length > 8192 || idToken.split('.').length !== 3) {
+        res.status(400).json({error: 'رمز هوية Google غير صالح.'});
+        return;
+      }
+
+      let profile;
+      try {
+        profile = await verifyGoogleNativeIdToken({
+          idToken,
+          clientId,
+          expectedNonce,
+        });
+      } catch (verifyErr) {
+        res.status(401).json({
+          error:
+            verifyErr instanceof Error && verifyErr.message
+              ? verifyErr.message
+              : 'فشل التحقق من هوية Google.',
+        });
+        return;
+      }
+
+      const maintenance = await getMaintenanceSettings();
+
+      const outcome = await withTransaction(async (client) => {
+        await client.query(
+          `DELETE FROM native_auth_exchanges WHERE expires_at <= NOW()`,
+        );
+
+        const existingRes = await client.query(
+          `
+          SELECT id, username, email, phone, password_hash, password_enabled,
+                 google_sub, google_email, username_required,
+                 balance_syp, is_banned, created_at
+          FROM users
+          WHERE google_sub = $1 OR email = $2
+          ORDER BY CASE WHEN google_sub = $1 THEN 0 ELSE 1 END
+          LIMIT 1
+          FOR UPDATE
+          `,
+          [profile.sub, profile.email],
+        );
+
+        let userId: number;
+        let usernameRequired = false;
+
+        if (existingRes.rows.length > 0) {
+          const existing = existingRes.rows[0];
+          if (Boolean(existing.is_banned)) {
+            return {
+              status: 'banned' as const,
+              message:
+                'تم حظر هذا الحساب من قبل الإدارة، لا يمكن تسجيل الدخول.',
+            };
+          }
+
+          if (
+            maintenance.enabled &&
+            !isUserAdminEmail(String(existing.email))
+          ) {
+            return {
+              status: 'maintenance' as const,
+              message: maintenance.message,
+            };
+          }
+
+          userId = Number(existing.id);
+          usernameRequired = Boolean(existing.username_required);
+
+          if (!existing.google_sub) {
+            await client.query(
+              `
+              UPDATE users
+              SET google_sub = $1,
+                  google_email = $2,
+                  google_linked_at = NOW()
+              WHERE id = $3
+              `,
+              [profile.sub, profile.email, userId],
+            );
+          } else if (existing.google_email !== profile.email) {
+            await client.query(
+              `UPDATE users SET google_email = $1 WHERE id = $2`,
+              [profile.email, userId],
+            );
+          }
+        } else {
+          if (maintenance.enabled && !isUserAdminEmail(profile.email)) {
+            return {
+              status: 'maintenance' as const,
+              message: maintenance.message,
+            };
+          }
+
+          let tempUsername = `pending_${crypto.randomBytes(6).toString('hex')}`;
+          const dupCheck = await client.query(
+            `SELECT id FROM users WHERE username_lower = $1 LIMIT 1`,
+            [tempUsername.toLowerCase()],
+          );
+          if (dupCheck.rows.length > 0) {
+            tempUsername = `pending_${crypto.randomBytes(8).toString('hex')}`;
+          }
+
+          const inserted = await client.query(
+            `
+            INSERT INTO users
+              (username, username_lower, email, password_hash, password_enabled,
+               google_sub, google_email, google_linked_at, username_required, balance_syp)
+            VALUES ($1, $2, $3, '', FALSE, $4, $5, NOW(), TRUE, 0)
+            RETURNING id
+            `,
+            [
+              tempUsername,
+              tempUsername.toLowerCase(),
+              profile.email,
+              profile.sub,
+              profile.email,
+            ],
+          );
+          userId = Number(inserted.rows[0].id);
+          usernameRequired = true;
+
+          await client.query(
+            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+            [
+              userId,
+              'مرحباً بك في Nexin-Store',
+              'تم إنشاء حسابك عبر Google بنجاح. يرجى تعيين اسم مستخدم لإكمال تفعيل حسابك.',
+            ],
+          );
+        }
+
+        const exchangeCode = crypto.randomBytes(32).toString('base64url');
+        const codeHash = hashToken(exchangeCode);
+        const expiresAt = new Date(Date.now() + 60 * 1000);
+
+        await client.query(
+          `
+          INSERT INTO native_auth_exchanges (code_hash, user_id, intent, expires_at)
+          VALUES ($1, $2, 'session', $3)
+          `,
+          [codeHash, userId, expiresAt],
+        );
+
+        return {
+          status: 'ok' as const,
+          exchangeCode,
+          usernameRequired,
+        };
+      });
+
+      if (outcome.status === 'banned') {
+        res.status(403).json({error: outcome.message});
+        return;
+      }
+      if (outcome.status === 'maintenance') {
+        res.status(503).json({
+          error: outcome.message,
+          maintenance: true,
+          maintenanceMessage: outcome.message,
+        });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        exchangeCode: outcome.exchangeCode,
+        usernameRequired: outcome.usernameRequired,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/auth/google/native/session', async (req, res, next) => {
+    try {
+      if (!hasValidCookieMutationOrigin(req)) {
+        res.status(403).json({error: 'طلب غير مصرح به'});
+        return;
+      }
+
+      const exchangeCode =
+        typeof req.body?.exchangeCode === 'string'
+          ? req.body.exchangeCode.trim()
+          : '';
+      if (!exchangeCode || exchangeCode.length < 32 || exchangeCode.length > 256) {
+        res.status(400).json({error: 'رمز جلسة الدخول غير صالح.'});
+        return;
+      }
+
+      const codeHash = hashToken(exchangeCode);
+      const maintenance = await getMaintenanceSettings();
+
+      const outcome = await withTransaction(async (client) => {
+        const consumed = await client.query(
+          `
+          UPDATE native_auth_exchanges
+          SET consumed_at = NOW()
+          WHERE code_hash = $1
+            AND intent = 'session'
+            AND consumed_at IS NULL
+            AND expires_at > NOW()
+          RETURNING user_id
+          `,
+          [codeHash],
+        );
+
+        if (consumed.rows.length === 0) {
+          return {status: 'invalid' as const};
+        }
+
+        const userId = Number(consumed.rows[0].user_id);
+        const userRes = await client.query(
+          `
+          SELECT id, username, email, phone, balance_syp, is_banned, created_at,
+                 google_sub, google_email, password_enabled,
+                 (COALESCE(password_hash, '') <> '') AS has_password_hash,
+                 username_required
+          FROM users
+          WHERE id = $1
+          LIMIT 1
+          FOR UPDATE
+          `,
+          [userId],
+        );
+
+        if (userRes.rows.length === 0) {
+          return {status: 'invalid' as const};
+        }
+
+        const userRow = userRes.rows[0];
+        if (Boolean(userRow.is_banned)) {
+          return {
+            status: 'banned' as const,
+            message: 'تم حظر هذا الحساب من قبل الإدارة، لا يمكن تسجيل الدخول.',
+          };
+        }
+
+        if (
+          maintenance.enabled &&
+          !isUserAdminEmail(String(userRow.email))
+        ) {
+          return {
+            status: 'maintenance' as const,
+            message: maintenance.message,
+          };
+        }
+
+        await client.query(
+          `DELETE FROM sessions WHERE user_id = $1 AND expires_at <= NOW()`,
+          [userId],
+        );
+        await client.query(
+          `DELETE FROM refresh_tokens WHERE user_id = $1 AND expires_at <= NOW()`,
+          [userId],
+        );
+        const tokens = await createEncryptedSessionPair(client, userId);
+
+        return {
+          status: 'ok' as const,
+          tokens,
+          user: mapUserRow(userRow as Parameters<typeof mapUserRow>[0]),
+        };
+      });
+
+      if (outcome.status === 'invalid') {
+        res.status(401).json({
+          error: 'انتهت صلاحية رمز تسجيل الدخول أو تم استخدامه مسبقاً.',
+        });
+        return;
+      }
+      if (outcome.status === 'banned') {
+        res.status(403).json({error: outcome.message});
+        return;
+      }
+      if (outcome.status === 'maintenance') {
+        res.status(503).json({
+          error: outcome.message,
+          maintenance: true,
+          maintenanceMessage: outcome.message,
+        });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      setAuthCookies(req, res, outcome.tokens, {partitioned: false});
+      res.json({
+        ok: true,
+        user: outcome.user,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post(
+    '/api/auth/google/native/link-challenge',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const currentUser = req.user!;
+        if (currentUser.hasGoogle) {
+          res.status(400).json({
+            error: 'هذا الحساب مرتبط بالفعل بحساب Google.',
+          });
+          return;
+        }
+
+        const linkTicket = crypto.randomBytes(32).toString('base64url');
+        const codeHash = hashToken(linkTicket);
+        const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+
+        const db = await getDb();
+        await db.query(
+          `DELETE FROM native_auth_exchanges WHERE expires_at <= NOW()`,
+        );
+        await db.query(
+          `
+          INSERT INTO native_auth_exchanges (code_hash, user_id, intent, expires_at)
+          VALUES ($1, $2, 'link', $3)
+          `,
+          [codeHash, currentUser.id, expiresAt],
+        );
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({linkTicket});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post('/api/auth/google/native/link', async (req, res, next) => {
+    try {
+      const {clientId} = getGoogleOAuthConfig();
+      if (!clientId) {
+        res.status(500).json({
+          error:
+            'تسجيل الدخول عبر Google غير مفعّل بعد. يرجى ضبط GOOGLE_CLIENT_ID في إعدادات الخادم.',
+        });
+        return;
+      }
+
+      const idToken =
+        typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+      const linkTicket =
+        typeof req.body?.linkTicket === 'string'
+          ? req.body.linkTicket.trim()
+          : '';
+      const expectedNonce =
+        typeof req.body?.nonce === 'string' && req.body.nonce.trim().length > 0
+          ? req.body.nonce.trim()
+          : undefined;
+
+      if (!idToken || idToken.length > 8192 || idToken.split('.').length !== 3) {
+        res.status(400).json({error: 'رمز هوية Google غير صالح.'});
+        return;
+      }
+      if (!linkTicket || linkTicket.length < 32 || linkTicket.length > 256) {
+        res.status(400).json({error: 'جلسة ربط الحساب غير صالحة.'});
+        return;
+      }
+
+      let profile;
+      try {
+        profile = await verifyGoogleNativeIdToken({
+          idToken,
+          clientId,
+          expectedNonce,
+        });
+      } catch (verifyErr) {
+        res.status(401).json({
+          error:
+            verifyErr instanceof Error && verifyErr.message
+              ? verifyErr.message
+              : 'فشل التحقق من هوية Google.',
+        });
+        return;
+      }
+
+      const codeHash = hashToken(linkTicket);
+      const maintenance = await getMaintenanceSettings();
+
+      const linkOutcome = await withTransaction(async (client) => {
+        const consumed = await client.query(
+          `
+          UPDATE native_auth_exchanges
+          SET consumed_at = NOW()
+          WHERE code_hash = $1
+            AND intent = 'link'
+            AND consumed_at IS NULL
+            AND expires_at > NOW()
+          RETURNING user_id
+          `,
+          [codeHash],
+        );
+
+        if (consumed.rows.length === 0) {
+          return {
+            status: 'unauthorized' as const,
+            message: 'انتهت صلاحية جلسة ربط الحساب، يرجى المحاولة مجدداً.',
+          };
+        }
+
+        const targetUserId = Number(consumed.rows[0].user_id);
+        const userRes = await client.query(
+          `
+          SELECT id, email, is_banned, google_sub, username_required
+          FROM users
+          WHERE id = $1
+          LIMIT 1
+          FOR UPDATE
+          `,
+          [targetUserId],
+        );
+        if (userRes.rows.length === 0) {
+          return {
+            status: 'error' as const,
+            message: 'الحساب المستهدف غير موجود.',
+          };
+        }
+
+        const targetRow = userRes.rows[0];
+        if (Boolean(targetRow.is_banned)) {
+          return {
+            status: 'error' as const,
+            message: 'تم حظر هذا الحساب من قبل الإدارة.',
+          };
+        }
+
+        if (Boolean(targetRow.username_required)) {
+          return {
+            status: 'error' as const,
+            message: 'يرجى تعيين اسم مستخدم لحسابك أولاً.',
+          };
+        }
+
+        if (
+          maintenance.enabled &&
+          !isUserAdminEmail(String(targetRow.email))
+        ) {
+          return {
+            status: 'maintenance' as const,
+            message: maintenance.message,
+          };
+        }
+
+        if (
+          typeof targetRow.google_sub === 'string' &&
+          targetRow.google_sub.trim().length > 0 &&
+          targetRow.google_sub.trim() !== profile.sub
+        ) {
+          return {
+            status: 'error' as const,
+            message: 'هذا الحساب مرتبط بالفعل بحساب Google آخر.',
+          };
+        }
+
+        const subConflict = await client.query(
+          `SELECT id FROM users WHERE google_sub = $1 AND id <> $2 LIMIT 1`,
+          [profile.sub, targetUserId],
+        );
+        if (subConflict.rows.length > 0) {
+          return {
+            status: 'error' as const,
+            message: 'حساب Google هذا مرتبط بحساب مستخدم آخر بالفعل.',
+          };
+        }
+
+        const emailConflict = await client.query(
+          `SELECT id FROM users WHERE email = $1 AND id <> $2 LIMIT 1`,
+          [profile.email, targetUserId],
+        );
+        if (emailConflict.rows.length > 0) {
+          return {
+            status: 'error' as const,
+            message:
+              'البريد الإلكتروني لحساب Google هذا مسجل لحساب مستخدم آخر بالفعل.',
+          };
+        }
+
+        await client.query(
+          `
+          UPDATE users
+          SET google_sub = $1,
+              google_email = $2,
+              google_linked_at = COALESCE(google_linked_at, NOW())
+          WHERE id = $3
+          `,
+          [profile.sub, profile.email, targetUserId],
+        );
+
+        await client.query(
+          `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+          [
+            targetUserId,
+            'تم ربط حساب Google بنجاح',
+            `تم ربط حسابك ببريد Google (${profile.email}) بنجاح.`,
+          ],
+        );
+
+        return {status: 'ok' as const};
+      });
+
+      if (linkOutcome.status === 'unauthorized') {
+        res.status(401).json({error: linkOutcome.message});
+        return;
+      }
+      if (linkOutcome.status === 'maintenance') {
+        res.status(503).json({
+          error: linkOutcome.message,
+          maintenance: true,
+          maintenanceMessage: linkOutcome.message,
+        });
+        return;
+      }
+      if (linkOutcome.status !== 'ok') {
+        res.status(400).json({error: linkOutcome.message});
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true});
+    } catch (err) {
+      next(err);
     }
   });
 

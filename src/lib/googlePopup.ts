@@ -1,8 +1,147 @@
-import {COOKIE_SESSION_TOKEN, fetchCurrentSession, getGoogleAuthUrl} from '../api';
-import type {UserProfile} from '../types';
+import {
+  COOKIE_SESSION_TOKEN,
+  exchangeNativeGoogleSession,
+  fetchCurrentSession,
+  getGoogleAuthUrl,
+  requestGoogleNativeLinkChallenge,
+} from '../api';
+import type {NativeGoogleAuthResultPayload, UserProfile} from '../types';
 
 export function isTrustedOAuthOrigin(origin: string): boolean {
   return origin === window.location.origin;
+}
+
+export function isOfficialAndroidApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return Boolean(window.NexinAndroid?.isOfficialApp?.());
+  } catch {
+    return false;
+  }
+}
+
+async function runNativeAndroidGoogleAuth(options: {
+  intent: 'login' | 'link';
+  token?: string | null;
+  onSuccess: (user: UserProfile | null) => void | Promise<void>;
+  onError: (message: string) => void;
+  onFinish?: () => void;
+}): Promise<() => void> {
+  let active = true;
+
+  const cleanup = () => {
+    if (typeof window !== 'undefined') {
+      delete window.__nexinOnGoogleAuthResult;
+    }
+  };
+
+  const finishWithError = (message: string) => {
+    if (!active) return;
+    active = false;
+    cleanup();
+    options.onError(message);
+    options.onFinish?.();
+  };
+
+  const finishCancelled = () => {
+    if (!active) return;
+    active = false;
+    cleanup();
+    options.onFinish?.();
+  };
+
+  window.__nexinOnGoogleAuthResult = async (
+    payload: NativeGoogleAuthResultPayload,
+  ) => {
+    if (!active) return;
+    if (!payload || payload.intent !== options.intent) return;
+
+    if (!payload.success) {
+      if (payload.cancelled) {
+        finishCancelled();
+      } else {
+        finishWithError(
+          payload.error?.trim() || 'تعذر إتمام المصادقة عبر Google',
+        );
+      }
+      return;
+    }
+
+    try {
+      if (options.intent === 'login') {
+        const exchangeCode = payload.exchangeCode?.trim();
+        if (!exchangeCode) {
+          finishWithError('تعذر استلام رمز الجلسة من التطبيق.');
+          return;
+        }
+        await exchangeNativeGoogleSession(exchangeCode);
+        const sessionRes = await fetchCurrentSession();
+        if (!active) return;
+        if (!sessionRes.user) {
+          finishWithError(
+            'تعذر التحقق من الجلسة داخل الموقع بعد تسجيل الدخول عبر Google.',
+          );
+          return;
+        }
+        active = false;
+        cleanup();
+        await options.onSuccess(sessionRes.user);
+        options.onFinish?.();
+        return;
+      }
+
+      const sessionRes = await fetchCurrentSession();
+      if (!active) return;
+      if (!sessionRes.user?.hasGoogle) {
+        finishWithError('لم يتم تأكيد ربط حساب Google على الخادم.');
+        return;
+      }
+      active = false;
+      cleanup();
+      await options.onSuccess(sessionRes.user);
+      options.onFinish?.();
+    } catch (err) {
+      finishWithError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'تعذر إكمال التحقق من الجلسة داخل الموقع.',
+      );
+    }
+  };
+
+  try {
+    let linkTicket = '';
+    if (options.intent === 'link') {
+      const challenge = await requestGoogleNativeLinkChallenge(
+        options.token ?? COOKIE_SESSION_TOKEN,
+      );
+      linkTicket = challenge.linkTicket;
+    }
+
+    if (!active) {
+      cleanup();
+      return () => {};
+    }
+
+    const bridge = window.NexinAndroid;
+    if (!bridge?.requestGoogleSignIn) {
+      finishWithError('جسر تسجيل الدخول في التطبيق غير متاح.');
+      return () => {};
+    }
+
+    bridge.requestGoogleSignIn(options.intent, linkTicket);
+  } catch (err) {
+    finishWithError(
+      err instanceof Error && err.message
+        ? err.message
+        : 'تعذر بدء المصادقة عبر Google',
+    );
+  }
+
+  return () => {
+    active = false;
+    cleanup();
+  };
 }
 
 export async function runGoogleOAuthPopup(options: {
@@ -12,6 +151,13 @@ export async function runGoogleOAuthPopup(options: {
   onError: (message: string) => void;
   onFinish?: () => void;
 }): Promise<() => void> {
+  if (
+    isOfficialAndroidApp() &&
+    typeof window.NexinAndroid?.requestGoogleSignIn === 'function'
+  ) {
+    return runNativeAndroidGoogleAuth(options);
+  }
+
   let active = true;
   let popup: Window | null = null;
   let pollTimer: number | null = null;
@@ -151,3 +297,4 @@ export async function runGoogleOAuthPopup(options: {
     cleanup();
   };
 }
+
