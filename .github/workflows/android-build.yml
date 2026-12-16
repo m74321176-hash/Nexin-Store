@@ -32,12 +32,9 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: |
-            platform-tools
-            platforms;android-35
-            build-tools;35.0.0
+          packages: ''
 
-      - name: Verify Android SDK 35, Build Tools 35.0.0, and Platform Tools
+      - name: Install and verify Android SDK 35 packages
         shell: bash
         run: |
           set -euo pipefail
@@ -46,6 +43,42 @@ jobs:
             echo "::error::ANDROID_HOME is not configured or does not exist."
             exit 1
           fi
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          elif command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          else
+            CANDIDATE="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$CANDIDATE" ] && [ -x "$CANDIDATE" ]; then
+              SDKMANAGER="$CANDIDATE"
+            fi
+          fi
+
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Could not locate an executable sdkmanager inside $SDK_ROOT or PATH."
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          PACKAGES=(
+            "platform-tools"
+            "platforms;android-35"
+            "build-tools;35.0.0"
+          )
+          "$SDKMANAGER" "${PACKAGES[@]}"
+
+          INSTALLED_LIST="$("$SDKMANAGER" --list_installed)"
+          for pkg in "${PACKAGES[@]}"; do
+            if ! echo "$INSTALLED_LIST" | grep -Fq "$pkg"; then
+              echo "::error::Package '$pkg' was not found in sdkmanager --list_installed output."
+              exit 1
+            fi
+          done
+
           for required_dir in \
             "$SDK_ROOT/platform-tools" \
             "$SDK_ROOT/platforms/android-35" \
@@ -64,6 +97,7 @@ jobs:
               exit 1
             fi
           done
+
           echo "Verified Android SDK at: $SDK_ROOT"
           echo " - platform-tools: OK"
           echo " - platforms;android-35: OK"
