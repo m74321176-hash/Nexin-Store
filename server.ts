@@ -101,12 +101,14 @@ const MAX_CODE_ATTEMPTS = 5;
 const SESSION_DAYS = 30;
 const SESSION_TTL_MS = SESSION_DAYS * 24 * 60 * 60 * 1000;
 const SESSION_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
-const ACCESS_TOKEN_TTL_MS = 15 * 60 * 1000;
-const ACCESS_TOKEN_MAX_AGE_SECONDS = 15 * 60;
-const REFRESH_TOKEN_DAYS = 30;
+const ACCESS_TOKEN_DAYS = 30;
+const ACCESS_TOKEN_TTL_MS = ACCESS_TOKEN_DAYS * 24 * 60 * 60 * 1000;
+const ACCESS_TOKEN_MAX_AGE_SECONDS = ACCESS_TOKEN_DAYS * 24 * 60 * 60;
+const REFRESH_TOKEN_DAYS = 90;
 const REFRESH_TOKEN_TTL_MS = REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000;
 const REFRESH_TOKEN_MAX_AGE_SECONDS = REFRESH_TOKEN_DAYS * 24 * 60 * 60;
-const REFRESH_TOKEN_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
+const REFRESH_TOKEN_RENEW_THRESHOLD_MS = 45 * 24 * 60 * 60 * 1000;
+const REFRESH_GRACE_WINDOW_MS = 15 * 1000;
 const SESSION_COOKIE_NAME = 'nexin_session';
 const REFRESH_COOKIE_NAME = 'nexin_refresh_session';
 const ADMIN_COOKIE_NAME = 'nexin_admin_session';
@@ -306,11 +308,12 @@ function extractBearerToken(req: Request): string | null {
   return token.length > 0 ? token : null;
 }
 
-function extractNamedCookieFromHeader(
+function extractAllNamedCookiesFromHeader(
   cookieHeader: string | undefined,
   cookieName: string,
-): string | null {
-  if (!cookieHeader) return null;
+): string[] {
+  if (!cookieHeader) return [];
+  const results: string[] = [];
   const parts = cookieHeader.split(';');
   for (const part of parts) {
     const idx = part.indexOf('=');
@@ -318,15 +321,41 @@ function extractNamedCookieFromHeader(
     const name = part.slice(0, idx).trim();
     if (name !== cookieName) continue;
     const rawValue = part.slice(idx + 1).trim();
-    if (!rawValue) return null;
+    if (!rawValue) continue;
     try {
       const decoded = decodeURIComponent(rawValue).trim();
-      return decoded.length > 0 ? decoded : null;
+      if (decoded.length > 0) results.push(decoded);
     } catch {
-      return rawValue.length > 0 ? rawValue : null;
+      if (rawValue.length > 0) results.push(rawValue);
     }
   }
-  return null;
+  return results;
+}
+
+function extractNamedCookieFromHeader(
+  cookieHeader: string | undefined,
+  cookieName: string,
+): string | null {
+  const values = extractAllNamedCookiesFromHeader(cookieHeader, cookieName);
+  if (values.length === 0) return null;
+  if (values.length === 1) return values[0];
+
+  if (cookieName === SESSION_COOKIE_NAME || cookieName === REFRESH_COOKIE_NAME) {
+    const expectedType =
+      cookieName === SESSION_COOKIE_NAME ? 'access' : 'refresh';
+    let bestToken: string | null = null;
+    let bestExp = -1;
+    for (const candidate of values) {
+      const decoded = decryptLoginToken(candidate, expectedType);
+      if (decoded && decoded.exp > bestExp) {
+        bestExp = decoded.exp;
+        bestToken = candidate;
+      }
+    }
+    if (bestToken) return bestToken;
+  }
+
+  return values[0];
 }
 
 function extractNamedCookieToken(req: Request, cookieName: string): string | null {
@@ -4738,62 +4767,40 @@ async function startServer() {
     },
   );
 
-  app.get('/api/admin/status', async (req, res, next) => {
-    try {
-      res.setHeader('Cache-Control', 'no-store');
-      const adminConfigured = Boolean(getConfiguredAdminEmail());
-      const resolved = await resolveAuthenticatedUserSession(req, res);
+  app.get(
+    '/api/admin/status',
+    requireAdminUser,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        res.setHeader('Cache-Control', 'no-store');
+        const state = await getAdminPinState();
+        let authenticated = false;
 
-      if (!resolved) {
-        res.json({
-          authorized: false,
-          requiresUserLogin: true,
-          adminConfigured,
-          needsSetup: false,
-          authenticated: false,
-        });
-        return;
-      }
-
-      if (!isUserAdminEmail(resolved.user.email)) {
-        clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
-        res.json({
-          authorized: false,
-          requiresUserLogin: false,
-          adminConfigured,
-          needsSetup: false,
-          authenticated: false,
-        });
-        return;
-      }
-
-      const state = await getAdminPinState();
-      let authenticated = false;
-
-      const extractedAdmin = extractAdminToken(req);
-      if (extractedAdmin) {
-        const db = await getDb();
-        const sessionRes = await db.query(
-          `SELECT 1 FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
-          [hashToken(extractedAdmin.token)],
-        );
-        authenticated = sessionRes.rows.length > 0;
-        if (!authenticated && extractedAdmin.source === 'cookie') {
-          clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+        const extractedAdmin = extractAdminToken(req);
+        if (extractedAdmin) {
+          const db = await getDb();
+          const sessionRes = await db.query(
+            `SELECT 1 FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
+            [hashToken(extractedAdmin.token)],
+          );
+          authenticated = sessionRes.rows.length > 0;
+          if (!authenticated && extractedAdmin.source === 'cookie') {
+            clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
+          }
         }
-      }
 
-      res.json({
-        authorized: true,
-        requiresUserLogin: false,
-        adminConfigured,
-        needsSetup: state.needsSetup,
-        authenticated,
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
+        res.json({
+          authorized: true,
+          requiresUserLogin: false,
+          adminConfigured: true,
+          needsSetup: state.needsSetup,
+          authenticated,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   app.post('/api/admin/claim', requireAdminUser, async (req: AdminAuthedRequest, res, next) => {
     try {
@@ -7365,7 +7372,7 @@ async function startServer() {
         const tokenRes = await client.query(
           `
           SELECT rt.id AS refresh_id, rt.user_id, rt.family_id, rt.encrypted_token,
-                 rt.revoked_at, rt.expires_at,
+                 rt.revoked_at, rt.replaced_by_hash, rt.expires_at,
                  u.id AS u_id, u.username, u.email, u.phone, u.balance_syp, u.is_banned,
                  u.google_sub, u.google_email, u.password_enabled,
                  (COALESCE(u.password_hash, '') <> '') AS has_password_hash,
@@ -7389,6 +7396,77 @@ async function startServer() {
         }
 
         if (row.revoked_at !== null) {
+          const revokedAtMs = new Date(String(row.revoked_at)).getTime();
+          const replacedByHash =
+            typeof row.replaced_by_hash === 'string'
+              ? row.replaced_by_hash.trim()
+              : '';
+          if (
+            replacedByHash &&
+            Number.isFinite(revokedAtMs) &&
+            Date.now() - revokedAtMs <= REFRESH_GRACE_WINDOW_MS &&
+            !Boolean(row.is_banned)
+          ) {
+            const maintenance = await getMaintenanceSettings();
+            if (maintenance.enabled && !isUserAdminEmail(String(row.email))) {
+              return {
+                status: 'maintenance' as const,
+                message: maintenance.message,
+              };
+            }
+            const replacementRes = await client.query(
+              `
+              SELECT rt.encrypted_token AS refresh_encrypted_token,
+                     rt.revoked_at AS refresh_revoked_at,
+                     rt.expires_at AS refresh_expires_at,
+                     s.encrypted_token AS access_encrypted_token,
+                     s.expires_at AS access_expires_at
+              FROM refresh_tokens rt
+              LEFT JOIN sessions s ON s.refresh_token_id = rt.id
+              WHERE rt.token_hash = $1 AND rt.user_id = $2
+              ORDER BY s.created_at DESC
+              LIMIT 1
+              `,
+              [replacedByHash, Number(row.user_id)],
+            );
+            const rep = replacementRes.rows[0];
+            if (
+              rep &&
+              rep.refresh_revoked_at === null &&
+              typeof rep.refresh_encrypted_token === 'string' &&
+              typeof rep.access_encrypted_token === 'string' &&
+              new Date(String(rep.refresh_expires_at)).getTime() > Date.now() &&
+              new Date(String(rep.access_expires_at)).getTime() > Date.now() &&
+              decryptLoginToken(rep.refresh_encrypted_token, 'refresh') &&
+              decryptLoginToken(rep.access_encrypted_token, 'access')
+            ) {
+              return {
+                status: 'ok' as const,
+                tokens: {
+                  accessToken: rep.access_encrypted_token,
+                  refreshToken: rep.refresh_encrypted_token,
+                },
+                user: mapUserRow({
+                  id: Number(row.u_id),
+                  username: String(row.username),
+                  email: String(row.email),
+                  phone: typeof row.phone === 'string' ? row.phone : '',
+                  balance_syp: row.balance_syp as string | number,
+                  google_sub:
+                    typeof row.google_sub === 'string' ? row.google_sub : null,
+                  google_email:
+                    typeof row.google_email === 'string'
+                      ? row.google_email
+                      : null,
+                  password_enabled: Boolean(row.password_enabled),
+                  has_password_hash: Boolean(row.has_password_hash),
+                  username_required: Boolean(row.username_required),
+                  created_at: row.created_at as Date | string,
+                }),
+              };
+            }
+          }
+
           await client.query(
             `UPDATE refresh_tokens SET revoked_at = NOW() WHERE family_id = $1 AND revoked_at IS NULL`,
             [row.family_id],
@@ -9830,7 +9908,21 @@ async function startServer() {
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof DatabaseNotConfiguredError) {
+    const pgErr = err as {code?: string; message?: string} | null;
+    const isDbConnectionError =
+      err instanceof DatabaseNotConfiguredError ||
+      (pgErr != null &&
+        (pgErr.code === 'ECONNREFUSED' ||
+          pgErr.code === 'ETIMEDOUT' ||
+          pgErr.code === 'ENOTFOUND' ||
+          pgErr.code === 'EAI_AGAIN' ||
+          pgErr.code === 'ECONNRESET' ||
+          pgErr.code === '08006' ||
+          pgErr.code === '57P01' ||
+          (typeof pgErr.message === 'string' &&
+            (pgErr.message.includes('timeout exceeded when trying to connect') ||
+              pgErr.message.includes('Connection terminated')))));
+    if (isDbConnectionError) {
       res.status(503).json({
         error: 'قاعدة البيانات غير متصلة بعد. يرجى ضبط DATABASE_URL في متغيرات البيئة.',
       });
@@ -9852,6 +9944,41 @@ async function startServer() {
     res.status(500).json({error: 'حدث خطأ في الخادم، يرجى المحاولة لاحقاً'});
   });
 
+  // Block direct /admin URLs and redirect unknown non-asset page paths back to /
+  app.use((req, res, next) => {
+    const normalizedPath = (req.path || '/').replace(/\/{2,}/g, '/');
+
+    if (/^\/admin(?:\/|\.|$)/i.test(normalizedPath)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        res.redirect(302, '/');
+      } else {
+        res.status(404).end();
+      }
+      return;
+    }
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const isRoot = normalizedPath === '/' || normalizedPath === '/index.html';
+      const isAllowedAssetPrefix =
+        normalizedPath.startsWith('/assets/') ||
+        normalizedPath.startsWith('/src/') ||
+        normalizedPath.startsWith('/@') ||
+        normalizedPath.startsWith('/__') ||
+        normalizedPath.startsWith('/node_modules/');
+      const hasFileExtension = path.extname(normalizedPath).length > 0;
+
+      if (!isRoot && !isAllowedAssetPrefix && !hasFileExtension) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.redirect(302, '/');
+        return;
+      }
+    }
+
+    next();
+  });
+
   const isDev =
     process.env.NODE_ENV !== 'production' &&
     process.env.npm_lifecycle_event !== 'start';
@@ -9859,14 +9986,19 @@ async function startServer() {
   if (isDev) {
     const {createServer} = await import('vite');
     const vite = await createServer({
-      server: {middlewareMode: true},
+      server: {middlewareMode: true, allowedHosts: true},
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     app.use(express.static(distDir));
-    app.use((_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use((req, res) => {
+      if ((req.method === 'GET' || req.method === 'HEAD') && !path.extname(req.path)) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.redirect(302, '/');
+        return;
+      }
+      res.status(404).end();
     });
   }
 

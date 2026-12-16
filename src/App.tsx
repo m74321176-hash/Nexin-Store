@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -36,8 +36,6 @@ import {
   registerFcmToken,
 } from './api';
 import {AccountSecuritySection} from './components/AccountSecuritySection';
-import {CACHED_NEWS_KEY} from './components/AdminNewsTab';
-import {AdminView} from './components/AdminView';
 import {AuthView} from './components/AuthView';
 import {CompleteUsernameView} from './components/CompleteUsernameView';
 import {DeleteAccountModal} from './components/DeleteAccountModal';
@@ -96,9 +94,14 @@ const SECTION_IMAGE_POOL = [
   SECTION_IMAGES.telecom,
 ];
 
+const LazyAdminView = lazy(() =>
+  import('./components/AdminView').then((mod) => ({default: mod.AdminView})),
+);
+
 const ALL_SECTION_ICON_URLS = Object.values(SECTION_IMAGES);
 const CACHED_USER_KEY = 'nexin-cached-user-v1';
 const CACHED_SECTIONS_KEY = 'nexin-cached-sections-v1';
+const CACHED_NEWS_KEY = 'nexin-cached-news-v1';
 
 if (typeof window !== 'undefined') {
   void preloadSectionIcons(ALL_SECTION_ICON_URLS);
@@ -110,7 +113,9 @@ function readCachedUser(): UserProfile | null {
     const raw = window.localStorage.getItem(CACHED_USER_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as UserProfile;
-    return parsed && typeof parsed.id === 'number' ? parsed : null;
+    return parsed && typeof parsed.id === 'number'
+      ? {...parsed, isAdmin: false}
+      : null;
   } catch {
     return null;
   }
@@ -122,7 +127,9 @@ function writeCachedUser(nextUser: UserProfile | null): void {
     if (!nextUser) {
       window.localStorage.removeItem(CACHED_USER_KEY);
     } else {
-      window.localStorage.setItem(CACHED_USER_KEY, JSON.stringify(nextUser));
+      const {isAdmin: _omitAdmin, ...safeUser} = nextUser;
+      void _omitAdmin;
+      window.localStorage.setItem(CACHED_USER_KEY, JSON.stringify(safeUser));
     }
   } catch {
     // Ignore storage quota or private browsing errors
@@ -364,16 +371,12 @@ export default function App() {
     return 'light';
   });
 
-  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => {
-    if (typeof window !== 'undefined') {
-      return window.location.pathname.startsWith('/admin');
-    }
-    return false;
-  });
+  const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
+  const [serverVerifiedAdmin, setServerVerifiedAdmin] = useState(false);
 
   const initialCachedUserRef = useRef<UserProfile | null | undefined>(undefined);
   if (initialCachedUserRef.current === undefined) {
-    initialCachedUserRef.current = isAdminRoute ? null : readCachedUser();
+    initialCachedUserRef.current = readCachedUser();
   }
   const initialCachedUser = initialCachedUserRef.current;
 
@@ -421,11 +424,23 @@ export default function App() {
   const sessionEpochRef = useRef(0);
 
   useEffect(() => {
-    function handlePopState() {
-      setIsAdminRoute(window.location.pathname.startsWith('/admin'));
-    }
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    if (typeof window === 'undefined') return;
+    const normalizeUrlToRoot = () => {
+      if (
+        window.location.pathname !== '/' ||
+        window.location.search !== '' ||
+        window.location.hash !== ''
+      ) {
+        window.history.replaceState(null, '', '/');
+      }
+    };
+    normalizeUrlToRoot();
+    window.addEventListener('popstate', normalizeUrlToRoot);
+    window.addEventListener('hashchange', normalizeUrlToRoot);
+    return () => {
+      window.removeEventListener('popstate', normalizeUrlToRoot);
+      window.removeEventListener('hashchange', normalizeUrlToRoot);
+    };
   }, []);
 
   useEffect(() => {
@@ -510,7 +525,7 @@ export default function App() {
   }, [isOfficialApp]);
 
   useEffect(() => {
-    if (isAdminRoute || !isOfficialApp || !user || user.usernameRequired || !authToken) {
+    if (isAdminPanelOpen || !isOfficialApp || !user || user.usernameRequired || !authToken) {
       if (!user) {
         lastSyncedFcmKeyRef.current = null;
       }
@@ -555,19 +570,43 @@ export default function App() {
     return () => {
       delete window.__nexinOnFcmToken;
     };
-  }, [authToken, isAdminRoute, isOfficialApp, readNativeFcmInfo, user]);
+  }, [authToken, isAdminPanelOpen, isOfficialApp, readNativeFcmInfo, user]);
 
   const refreshPublicState = useCallback(() => {
     fetchPublicMaintenance()
       .then((res) => {
-        setMaintenance(res.settings);
+        if (res?.settings && typeof res.settings.enabled === 'boolean') {
+          setMaintenance((prev) => ({
+            enabled: res.settings.enabled,
+            message:
+              typeof res.settings.message === 'string' && res.settings.message
+                ? res.settings.message
+                : prev.message,
+            updatedAt: res.settings.updatedAt ?? null,
+          }));
+        }
       })
       .catch(() => {});
 
     fetchPublicNews()
       .then((res) => {
-        setNewsSettings(res.settings);
-        writeCachedNews(res.settings);
+        if (
+          res?.settings &&
+          typeof res.settings === 'object' &&
+          Array.isArray(res.settings.items)
+        ) {
+          const nextNews: NewsTickerSettings = {
+            enabled: Boolean(res.settings.enabled),
+            speedPxPerSec:
+              typeof res.settings.speedPxPerSec === 'number'
+                ? res.settings.speedPxPerSec
+                : 75,
+            items: res.settings.items,
+            updatedAt: res.settings.updatedAt ?? null,
+          };
+          setNewsSettings(nextNews);
+          writeCachedNews(nextNews);
+        }
       })
       .catch(() => {
         // Keep cached/default news settings if fetch temporarily fails
@@ -575,7 +614,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (isAdminRoute) return;
+    if (isAdminPanelOpen) return;
     refreshPublicState();
 
     const handleMaintenanceEvent = (ev: Event) => {
@@ -600,7 +639,7 @@ export default function App() {
       window.removeEventListener('nexin:maintenance', handleMaintenanceEvent);
       window.removeEventListener('focus', handleFocus);
     };
-  }, [isAdminRoute, refreshPublicState]);
+  }, [isAdminPanelOpen, refreshPublicState]);
 
   useEffect(() => {
     let active = true;
@@ -630,6 +669,8 @@ export default function App() {
     writeCachedSections([]);
     clearCachedSectionProducts();
     setDeleteAccountOpen(false);
+    setIsAdminPanelOpen(false);
+    setServerVerifiedAdmin(false);
     setAuthToken(null);
     setUser(null);
     setOrders([]);
@@ -651,10 +692,18 @@ export default function App() {
       try {
         const summary = await fetchAccountSummary(token);
         if (epoch !== sessionEpochRef.current) return;
+        if (!summary?.user || typeof summary.user.id !== 'number') return;
+        const verifiedAdmin = Boolean(summary.user.isAdmin);
         setUser(summary.user);
+        setServerVerifiedAdmin(verifiedAdmin);
+        if (!verifiedAdmin) {
+          setIsAdminPanelOpen(false);
+        }
         writeCachedUser(summary.user);
-        setOrders(summary.orders);
-        setNotifications(summary.notifications);
+        setOrders(Array.isArray(summary.orders) ? summary.orders : []);
+        setNotifications(
+          Array.isArray(summary.notifications) ? summary.notifications : [],
+        );
       } catch (err) {
         if (epoch !== sessionEpochRef.current) return;
         if (
@@ -681,6 +730,7 @@ export default function App() {
     try {
       const data = await fetchStoreSections(token);
       if (epoch !== sessionEpochRef.current) return;
+      if (!Array.isArray(data?.sections)) return;
       setSections(data.sections);
       writeCachedSections(data.sections);
     } catch (err) {
@@ -704,7 +754,6 @@ export default function App() {
   const manualAuthRef = useRef(false);
 
   useEffect(() => {
-    if (isAdminRoute) return;
     let active = true;
     const epoch = sessionEpochRef.current;
     const hadOptimisticUser = Boolean(
@@ -724,8 +773,16 @@ export default function App() {
         if (!active || manualAuthRef.current || epoch !== sessionEpochRef.current) {
           return;
         }
+        if (!res?.user || typeof res.user.id !== 'number') {
+          return;
+        }
+        const verifiedAdmin = Boolean(res.user.isAdmin);
         setAuthToken(COOKIE_SESSION_TOKEN);
         setUser(res.user);
+        setServerVerifiedAdmin(verifiedAdmin);
+        if (!verifiedAdmin) {
+          setIsAdminPanelOpen(false);
+        }
         writeCachedUser(res.user);
         setAuthNotice(null);
         if (!hadOptimisticUser && !res.user.usernameRequired) {
@@ -750,15 +807,15 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [clearClientSessionState, isAdminRoute, loadAccountData, loadSections]);
+  }, [clearClientSessionState, loadAccountData, loadSections]);
 
   useEffect(() => {
-    if (isAdminRoute || !authToken || !user || user.usernameRequired) return;
+    if (isAdminPanelOpen || !authToken || !user || user.usernameRequired) return;
     void loadAccountData(authToken);
   }, [
     activeTab,
     authToken,
-    isAdminRoute,
+    isAdminPanelOpen,
     loadAccountData,
     user?.id,
     user?.usernameRequired,
@@ -770,21 +827,49 @@ export default function App() {
     setActiveTab('home');
   }
 
-  async function handleAuthSuccess(token: string, loggedInUser: UserProfile) {
+  const openAdminPanel = useCallback(() => {
+    if (!serverVerifiedAdmin || !user?.isAdmin || !authToken || user.usernameRequired) {
+      return;
+    }
+    setIsAdminPanelOpen(true);
+  }, [authToken, serverVerifiedAdmin, user]);
+
+  const closeAdminPanel = useCallback(() => {
+    setIsAdminPanelOpen(false);
+    refreshPublicState();
+  }, [refreshPublicState]);
+
+  const handleAdminUnauthorized = useCallback(() => {
+    setServerVerifiedAdmin(false);
+    setIsAdminPanelOpen(false);
+  }, []);
+
+  async function handleAuthSuccess(
+    token: string,
+    loggedInUser: UserProfile,
+    options?: {openAdmin?: boolean},
+  ) {
     manualAuthRef.current = true;
     sessionEpochRef.current += 1;
+    const verifiedAdmin = Boolean(loggedInUser.isAdmin);
     setAuthToken(token);
     setUser(loggedInUser);
+    setServerVerifiedAdmin(verifiedAdmin);
     writeCachedUser(loggedInUser);
     setAuthNotice(null);
     setActiveTab('home');
+    if (options?.openAdmin && verifiedAdmin && !loggedInUser.usernameRequired) {
+      setIsAdminPanelOpen(true);
+    } else if (!verifiedAdmin) {
+      setIsAdminPanelOpen(false);
+    }
     if (!loggedInUser.usernameRequired) {
       await Promise.all([loadAccountData(token), loadSections(token)]);
     }
   }
 
   useEffect(() => {
-    if (isAdminRoute || !isOfficialApp) return;
+    if (isAdminPanelOpen || !isOfficialApp) return;
 
     const applyTapPayload = (payload: {
       route?: string;
@@ -854,7 +939,7 @@ export default function App() {
     return () => {
       delete window.__nexinOnNotificationTap;
     };
-  }, [authToken, isAdminRoute, isOfficialApp, loadAccountData, user]);
+  }, [authToken, isAdminPanelOpen, isOfficialApp, loadAccountData, user]);
 
   async function handleLogout() {
     if (loggingOut) return;
@@ -918,34 +1003,46 @@ export default function App() {
       .map((entry) => entry.section);
   }, [sections]);
 
-  if (isAdminRoute) {
+  const isVerifiedAdmin = Boolean(
+    serverVerifiedAdmin && user?.isAdmin && authToken,
+  );
+
+  if (isAdminPanelOpen && isVerifiedAdmin && authToken && !user?.usernameRequired) {
     return (
-      <AdminView
-        theme={theme}
-        authToken={authToken}
-        onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
-        onAdminUserAuthenticated={(token, loggedInUser) => {
-          void handleAuthSuccess(token, loggedInUser);
-        }}
-        onMaintenanceChanged={(nextSettings) => setMaintenance(nextSettings)}
-        onExitAdmin={() => {
-          window.history.pushState(null, '', '/');
-          setIsAdminRoute(false);
-          refreshPublicState();
-        }}
-      />
+      <Suspense
+        fallback={
+          <div
+            dir="rtl"
+            className="min-h-screen flex items-center justify-center bg-[#fcfbf8] dark:bg-[#0a0a09] text-sm text-[#655942] dark:text-[#a89f8d]"
+          >
+            جارٍ تحميل لوحة التحكم...
+          </div>
+        }
+      >
+        <LazyAdminView
+          theme={theme}
+          authToken={authToken}
+          onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
+          onMaintenanceChanged={(nextSettings) => {
+            if (nextSettings && typeof nextSettings.enabled === 'boolean') {
+              setMaintenance(nextSettings);
+            }
+          }}
+          onUnauthorized={handleAdminUnauthorized}
+          onExitAdmin={closeAdminPanel}
+        />
+      </Suspense>
     );
   }
 
-  if (maintenance.enabled && !user?.isAdmin) {
+  if (maintenance?.enabled && !isVerifiedAdmin) {
     return (
       <MaintenanceScreen
         theme={theme}
         message={maintenance.message}
         onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
-        onOpenAdmin={() => {
-          window.history.pushState(null, '', '/admin');
-          setIsAdminRoute(true);
+        onAdminAuthenticated={(token, loggedInUser) => {
+          void handleAuthSuccess(token, loggedInUser, {openAdmin: true});
         }}
       />
     );
@@ -1050,12 +1147,12 @@ export default function App() {
         </div>
 
         <NewsTickerBar
-          enabled={newsSettings.enabled}
-          speedPxPerSec={newsSettings.speedPxPerSec}
-          items={newsSettings.items}
+          enabled={Boolean(newsSettings?.enabled)}
+          speedPxPerSec={newsSettings?.speedPxPerSec ?? 75}
+          items={Array.isArray(newsSettings?.items) ? newsSettings.items : []}
         />
 
-        {maintenance.enabled && user?.isAdmin && (
+        {maintenance?.enabled && isVerifiedAdmin && (
           <div
             dir="rtl"
             className="w-full border-t border-red-300/70 dark:border-red-500/30 bg-red-50/95 dark:bg-red-950/50 text-red-800 dark:text-red-200"
@@ -1066,10 +1163,7 @@ export default function App() {
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  window.history.pushState(null, '', '/admin');
-                  setIsAdminRoute(true);
-                }}
+                onClick={openAdminPanel}
                 className="underline font-semibold hover:opacity-80 cursor-pointer whitespace-nowrap shrink-0"
               >
                 لوحة التحكم
@@ -1092,6 +1186,7 @@ export default function App() {
             loggingOut={loggingOut}
             onCompleted={(updatedUser) => {
               setUser(updatedUser);
+              setServerVerifiedAdmin(Boolean(updatedUser.isAdmin));
               writeCachedUser(updatedUser);
               setActiveTab('home');
               void Promise.all([
@@ -1399,13 +1494,10 @@ export default function App() {
                     </button>
                   )}
 
-                  {user.isAdmin && (
+                  {isVerifiedAdmin && (
                     <button
                       type="button"
-                      onClick={() => {
-                        window.history.pushState(null, '', '/admin');
-                        setIsAdminRoute(true);
-                      }}
+                      onClick={openAdminPanel}
                       className="w-full h-12 px-4 inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
                     >
                       <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />

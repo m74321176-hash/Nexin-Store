@@ -194,7 +194,19 @@ async function requestJson<T>(
     credentials: 'include',
   });
 
-  const data = (await response.json().catch(() => ({}))) as {
+  let parsedData: unknown = null;
+  let parsedOk = response.status === 204;
+  if (response.status !== 204) {
+    try {
+      parsedData = await response.json();
+      parsedOk = parsedData !== null && typeof parsedData === 'object';
+    } catch {
+      parsedData = null;
+      parsedOk = false;
+    }
+  }
+
+  const data = (parsedOk && parsedData ? parsedData : {}) as {
     error?: string;
     code?: string;
     maintenance?: boolean;
@@ -234,6 +246,13 @@ async function requestJson<T>(
       response.status,
       Boolean(data.maintenance),
       typeof data.code === 'string' ? data.code : undefined,
+    );
+  }
+
+  if (!parsedOk) {
+    throw new ApiError(
+      'استجابة غير صالحة من الخادم، يرجى المحاولة لاحقاً',
+      response.status,
     );
   }
 

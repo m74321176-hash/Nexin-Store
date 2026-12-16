@@ -21,14 +21,22 @@ function createPool(): PgPool {
 
   const isLocal =
     connectionString.includes('localhost') ||
-    connectionString.includes('127.0.0.1');
+    connectionString.includes('127.0.0.1') ||
+    connectionString.includes('/cloudsql/');
 
-  return new Pool({
+  const nextPool = new Pool({
     connectionString,
     ssl: isLocal ? false : {rejectUnauthorized: false},
     max: 10,
     idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5_000,
   });
+
+  nextPool.on('error', (err) => {
+    console.warn('PostgreSQL pool error:', err);
+  });
+
+  return nextPool;
 }
 
 async function runSchemaMigrations(targetPool: PgPool): Promise<void> {

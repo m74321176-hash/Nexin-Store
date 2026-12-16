@@ -12,10 +12,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  ApiError,
   claimAdminPin,
   fetchAdminDeposits,
   fetchAdminStatus,
-  loginAccount,
   loginAdmin,
   logoutAdmin,
   verifyAdminDeposit,
@@ -36,7 +36,6 @@ import type {
   DepositStatus,
   MaintenanceSettings,
   Theme,
-  UserProfile,
 } from '../types';
 
 interface AdminViewProps {
@@ -44,7 +43,7 @@ interface AdminViewProps {
   authToken: string | null;
   onToggleTheme: () => void;
   onExitAdmin: () => void;
-  onAdminUserAuthenticated?: (token: string, user: UserProfile) => void;
+  onUnauthorized?: () => void;
   onMaintenanceChanged?: (settings: MaintenanceSettings) => void;
 }
 
@@ -107,19 +106,14 @@ export function AdminView({
   authToken,
   onToggleTheme,
   onExitAdmin,
-  onAdminUserAuthenticated,
+  onUnauthorized,
   onMaintenanceChanged,
 }: AdminViewProps) {
   const [statusLoading, setStatusLoading] = useState(true);
   const [authorized, setAuthorized] = useState(false);
-  const [requiresUserLogin, setRequiresUserLogin] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [adminToken, setAdminToken] = useState<string | null>(null);
-
-  const [adminLoginIdentifier, setAdminLoginIdentifier] = useState('');
-  const [adminLoginPassword, setAdminLoginPassword] = useState('');
-  const [adminLoginBusy, setAdminLoginBusy] = useState(false);
 
   const [pin, setPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
@@ -182,21 +176,30 @@ export function AdminView({
     setAuthError(null);
     try {
       const res = await fetchAdminStatus(authToken, adminToken);
-      setAuthorized(res.authorized);
-      setRequiresUserLogin(Boolean(res.requiresUserLogin));
+      if (!res.authorized) {
+        onUnauthorized?.();
+        onExitAdmin();
+        return;
+      }
+      setAuthorized(true);
       setNeedsSetup(res.needsSetup);
       setAuthenticated(res.authenticated);
-      if (res.authorized && res.authenticated) {
+      if (res.authenticated) {
         await loadDeposits(adminToken);
       }
     } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        onUnauthorized?.();
+        onExitAdmin();
+        return;
+      }
       setAuthError(
         err instanceof Error ? err.message : 'تعذر التحقق من حالة لوحة التحكم',
       );
     } finally {
       setStatusLoading(false);
     }
-  }, [authToken, adminToken, loadDeposits]);
+  }, [authToken, adminToken, loadDeposits, onExitAdmin, onUnauthorized]);
 
   useEffect(() => {
     void checkStatus();
@@ -264,31 +267,6 @@ export function AdminView({
     setAuthenticated(false);
     setDeposits([]);
     setVerifyNotice(null);
-  }
-
-  async function handleAdminAccountLogin(event: FormEvent) {
-    event.preventDefault();
-    if (adminLoginBusy) return;
-    const identifier = adminLoginIdentifier.trim();
-    if (!identifier || !adminLoginPassword) {
-      setAuthError('يرجى إدخال البريد الإلكتروني وكلمة المرور');
-      return;
-    }
-
-    setAdminLoginBusy(true);
-    setAuthError(null);
-    try {
-      const res = await loginAccount({identifier, password: adminLoginPassword});
-      setAdminLoginPassword('');
-      onAdminUserAuthenticated?.(res.accessToken ?? res.token, res.user);
-      await checkStatus();
-    } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'تعذر تسجيل الدخول حالياً',
-      );
-    } finally {
-      setAdminLoginBusy(false);
-    }
   }
 
   async function handleVerifyDeposit(depositId: number) {
@@ -359,18 +337,15 @@ export function AdminView({
       <header className="sticky top-0 z-30 w-full bg-white/90 dark:bg-[#0f0e0c]/90 backdrop-blur-md border-b border-[#e8dfc8] dark:border-[#d4af37]/20">
         <div className="mx-auto max-w-[1280px] px-4 sm:px-10 h-[58px] sm:h-[64px] flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
-            <a
-              href="/"
-              onClick={(e) => {
-                e.preventDefault();
-                onExitAdmin();
-              }}
+            <button
+              type="button"
+              onClick={onExitAdmin}
               aria-label="العودة للمتجر"
-              className="inline-flex items-center gap-2 min-h-[40px] px-2.5 rounded-lg text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 min-h-[40px] px-2.5 rounded-lg text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ArrowRight className="w-4 h-4" aria-hidden="true" />
               <span>المتجر</span>
-            </a>
+            </button>
             <span className="text-[#d6c293] dark:text-[#655942]" aria-hidden="true">
               /
             </span>
@@ -432,14 +407,10 @@ export function AdminView({
                 <span>صلاحية الوصول</span>
               </div>
               <h2 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                {requiresUserLogin
-                  ? 'تسجيل دخول الإدارة'
-                  : 'الوصول إلى لوحة التحكم مقيّد'}
+                تعذر التحقق من صلاحية الوصول
               </h2>
               <p className="mt-2 text-xs leading-relaxed text-[#655942] dark:text-[#a89f8d]">
-                {requiresUserLogin
-                  ? 'سجّل الدخول بحساب الإدارة المعيّن (ADMIN_EMAIL) للمتابعة إلى لوحة التحكم.'
-                  : 'هذه اللوحة متاحة فقط للحساب الإداري المعيّن في إعدادات البيئة.'}
+                تحقق من الاتصال ثم أعد المحاولة أو عد إلى المتجر.
               </p>
             </div>
 
@@ -453,72 +424,22 @@ export function AdminView({
               </div>
             )}
 
-            {requiresUserLogin ? (
-              <form
-                onSubmit={handleAdminAccountLogin}
-                className="mt-6 flex flex-col gap-4"
+            <div className="mt-6 flex flex-col gap-3">
+              <button
+                type="button"
+                onClick={() => void checkStatus()}
+                className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 cursor-pointer transition-all"
               >
-                <div>
-                  <label
-                    htmlFor="admin-account-email"
-                    className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5"
-                  >
-                    البريد الإلكتروني للإدارة
-                  </label>
-                  <input
-                    id="admin-account-email"
-                    type="text"
-                    required
-                    dir="ltr"
-                    value={adminLoginIdentifier}
-                    onChange={(e) => setAdminLoginIdentifier(e.target.value)}
-                    placeholder="admin@example.com"
-                    className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="admin-account-password"
-                    className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5"
-                  >
-                    كلمة المرور
-                  </label>
-                  <input
-                    id="admin-account-password"
-                    type="password"
-                    required
-                    dir="ltr"
-                    value={adminLoginPassword}
-                    onChange={(e) => setAdminLoginPassword(e.target.value)}
-                    className="w-full h-12 px-3.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={adminLoginBusy}
-                  className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-45 cursor-pointer transition-all"
-                >
-                  {adminLoginBusy ? 'جارٍ الدخول...' : 'دخول الإدارة'}
-                </button>
-                <button
-                  type="button"
-                  onClick={onExitAdmin}
-                  className="w-full h-10 px-4 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer transition-colors"
-                >
-                  العودة إلى المتجر
-                </button>
-              </form>
-            ) : (
-              <div className="mt-6">
-                <button
-                  type="button"
-                  onClick={onExitAdmin}
-                  className="w-full h-12 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 cursor-pointer transition-all"
-                >
-                  العودة إلى المتجر
-                </button>
-              </div>
-            )}
+                إعادة المحاولة
+              </button>
+              <button
+                type="button"
+                onClick={onExitAdmin}
+                className="w-full h-10 px-4 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer transition-colors"
+              >
+                العودة إلى المتجر
+              </button>
+            </div>
           </div>
         ) : !authenticated ? (
           <div className="w-full max-w-md mx-auto flex-1 flex flex-col justify-center">
