@@ -12,6 +12,7 @@ import {
   History,
   Home,
   Layers,
+  Lock,
   LogOut,
   MessageSquare,
   Moon,
@@ -26,6 +27,7 @@ import {
   ApiError,
   COOKIE_SESSION_TOKEN,
   clearClientAuthTokens,
+  deleteAllNotifications,
   fetchAccountSummary,
   fetchCurrentSession,
   fetchPublicMaintenance,
@@ -386,6 +388,12 @@ export default function App() {
   const [user, setUser] = useState<UserProfile | null>(() => initialCachedUser);
   const [orders, setOrders] = useState<OrderItem[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [deletingNotifications, setDeletingNotifications] = useState(false);
+  const [confirmDeleteNotifications, setConfirmDeleteNotifications] =
+    useState(false);
+  const [notificationsError, setNotificationsError] = useState<string | null>(
+    null,
+  );
   const [sections, setSections] = useState<StoreSection[]>(() =>
     initialCachedUser ? readCachedSections() : [],
   );
@@ -675,6 +683,9 @@ export default function App() {
     setUser(null);
     setOrders([]);
     setNotifications([]);
+    setDeletingNotifications(false);
+    setConfirmDeleteNotifications(false);
+    setNotificationsError(null);
     setSections([]);
     setSelectedSection(null);
     setSectionsLoading(false);
@@ -977,12 +988,43 @@ export default function App() {
     setActiveTab('deposit');
   }
 
+  useEffect(() => {
+    if (activeTab !== 'notifications') {
+      setConfirmDeleteNotifications(false);
+      setNotificationsError(null);
+    }
+  }, [activeTab]);
+
   async function handleMarkRead(id: number) {
-    if (!authToken) return;
+    if (!authToken || deletingNotifications) return;
     setNotifications((prev) =>
       prev.map((item) => (item.id === id ? {...item, isRead: true} : item)),
     );
     await markNotificationRead(authToken, id).catch(() => {});
+  }
+
+  async function handleDeleteAllNotifications() {
+    if (!authToken || deletingNotifications) return;
+    const epoch = sessionEpochRef.current;
+    setDeletingNotifications(true);
+    setNotificationsError(null);
+    try {
+      await deleteAllNotifications(authToken);
+      if (epoch !== sessionEpochRef.current) return;
+      setNotifications([]);
+      setConfirmDeleteNotifications(false);
+    } catch (err) {
+      if (epoch !== sessionEpochRef.current) return;
+      if (err instanceof ApiError && err.status === 401) {
+        clearClientSessionState('انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً');
+        return;
+      }
+      setNotificationsError('تعذر حذف الإشعارات، يرجى المحاولة لاحقاً');
+    } finally {
+      if (epoch === sessionEpochRef.current) {
+        setDeletingNotifications(false);
+      }
+    }
   }
 
   const balanceAmount = user?.balanceSyp ?? 0;
@@ -1029,6 +1071,7 @@ export default function App() {
             }
           }}
           onUnauthorized={handleAdminUnauthorized}
+          onAllNotificationsCleared={() => setNotifications([])}
           onExitAdmin={closeAdminPanel}
         />
       </Suspense>
@@ -1051,10 +1094,15 @@ export default function App() {
   const hasUnreadNotifications = notifications.some((item) => !item.isRead);
 
   const needsUsernameSetup = Boolean(user && user.usernameRequired);
+  const isSupportChatLayout =
+    activeTab === 'support-chat' &&
+    Boolean(user && authToken && !needsUsernameSetup);
 
   return (
     <div
-      className={`min-h-screen flex flex-col bg-[#fcfbf8] dark:bg-[#0a0a09] text-[#161410] dark:text-[#f6f2e9] transition-colors duration-200 selection:bg-[#9c6f19] selection:text-white dark:selection:bg-[#d4af37] dark:selection:text-[#0a0a09] ${
+      className={`${
+        isSupportChatLayout ? 'h-[100dvh] overflow-hidden' : 'min-h-screen'
+      } flex flex-col bg-[#fcfbf8] dark:bg-[#0a0a09] text-[#161410] dark:text-[#f6f2e9] transition-colors duration-200 selection:bg-[#9c6f19] selection:text-white dark:selection:bg-[#d4af37] dark:selection:text-[#0a0a09] ${
         user && !needsUsernameSetup ? 'pb-[62px] sm:pb-16' : ''
       }`}
     >
@@ -1173,7 +1221,11 @@ export default function App() {
         )}
       </header>
 
-      <main className="relative flex-1 flex flex-col w-full overflow-x-clip">
+      <main
+        className={`relative flex-1 flex flex-col w-full overflow-x-clip ${
+          isSupportChatLayout ? 'min-h-0 overflow-hidden' : ''
+        }`}
+      >
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_55%_45%_at_50%_50%,rgba(200,155,60,0.09),transparent_70%)] dark:bg-[radial-gradient(ellipse_55%_45%_at_50%_50%,rgba(212,175,55,0.11),transparent_70%)]"
@@ -1420,19 +1472,26 @@ export default function App() {
                   </div>
                 </div>
 
-                {authToken && (
-                  <AccountSecuritySection
-                    user={user}
-                    authToken={authToken}
-                    onUserUpdated={(nextUser) => {
-                      setUser(nextUser);
-                      writeCachedUser(nextUser);
-                    }}
-                    onRefreshAccount={() => loadAccountData(authToken)}
-                  />
-                )}
-
                 <div className="pt-6 flex flex-col gap-3">
+                  {authToken && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('account-security')}
+                      className="w-full h-12 px-4 inline-flex items-center justify-between gap-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#13110e] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                    >
+                      <span className="inline-flex items-center gap-2.5 min-w-0">
+                        <Lock
+                          className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">طرق تسجيل الدخول والأمان</span>
+                      </span>
+                      <ArrowLeft
+                        className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1642,6 +1701,27 @@ export default function App() {
             />
           ))}
 
+        {activeTab === 'account-security' &&
+          (user && authToken ? (
+            <AccountSecuritySection
+              user={user}
+              authToken={authToken}
+              onBack={() => setActiveTab('account')}
+              onUserUpdated={(nextUser) => {
+                setUser(nextUser);
+                writeCachedUser(nextUser);
+              }}
+              onRefreshAccount={() => loadAccountData(authToken)}
+            />
+          ) : (
+            <AuthView
+              mode={authMode}
+              onModeChange={setAuthMode}
+              onAuthSuccess={handleAuthSuccess}
+              notice="سجّل الدخول لإدارة طرق تسجيل الدخول والأمان"
+            />
+          ))}
+
         {activeTab === 'notifications' &&
           (user ? (
             <section
@@ -1650,9 +1730,59 @@ export default function App() {
               className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12"
             >
               <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
-                <h1 className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                  إشعارات
-                </h1>
+                <div className="pb-5 border-b border-[#efe7d4] dark:border-[#d4af37]/15 flex items-center justify-between gap-3 flex-wrap">
+                  <h1 className="text-xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                    إشعارات
+                  </h1>
+                  {notifications.length > 0 &&
+                    (confirmDeleteNotifications ? (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleDeleteAllNotifications}
+                          disabled={deletingNotifications}
+                          className="min-h-[36px] px-3 inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-500 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {deletingNotifications ? 'جارٍ الحذف...' : 'تأكيد الحذف'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteNotifications(false);
+                            setNotificationsError(null);
+                          }}
+                          disabled={deletingNotifications}
+                          className="min-h-[36px] px-3 inline-flex items-center justify-center rounded-lg border border-[#e8dfc8] dark:border-[#d4af37]/20 bg-white dark:bg-[#13110e] text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:bg-[#f7f2e6] dark:hover:bg-[#1c1914] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#c89b3c]"
+                        >
+                          إلغاء
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNotificationsError(null);
+                          setConfirmDeleteNotifications(true);
+                        }}
+                        className="min-h-[36px] px-3 inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-300 dark:border-red-500/35 bg-white dark:bg-[#13110e] text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 active:scale-[0.99] transition-all duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>حذف جميع الإشعارات</span>
+                      </button>
+                    ))}
+                </div>
+                {notificationsError && (
+                  <div
+                    role="alert"
+                    className="mt-4 flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span>{notificationsError}</span>
+                  </div>
+                )}
                 {notifications.length === 0 ? (
                   <div className="flex-1 flex items-center justify-center py-12">
                     <p className="text-sm text-[#655942] dark:text-[#a89f8d] text-center">
@@ -1710,7 +1840,8 @@ export default function App() {
                 activeTab === id ||
                 (activeTab === 'deposit-history' && id === depositHistoryReturnTab) ||
                 ((activeTab === 'support-chat' ||
-                  activeTab === 'notification-preferences') &&
+                  activeTab === 'notification-preferences' ||
+                  activeTab === 'account-security') &&
                   id === 'account');
               const isCenterHome = id === 'home';
 

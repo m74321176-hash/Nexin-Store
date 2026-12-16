@@ -1,10 +1,14 @@
-import {FormEvent, useCallback, useEffect, useRef, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  MessageSquare,
-  PlusCircle,
+  CheckCircle2,
+  ChevronDown,
+  Headset,
+  Loader2,
+  RotateCcw,
   Send,
+  X,
 } from 'lucide-react';
 import {
   ackEndedSupportConversation,
@@ -27,6 +31,36 @@ interface SupportChatViewProps {
   onAuthExpired: (message?: string) => void;
 }
 
+const MAX_MESSAGE_LENGTH = 2000;
+const GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+const QUICK_TOPICS: ReadonlyArray<{
+  title: string;
+  subtitle: string;
+  prompt: string;
+}> = [
+  {
+    title: 'مشكلة في طلب',
+    subtitle: 'تأخر التنفيذ، حالة الطلب، أو كود رقمي',
+    prompt: 'مرحباً، أحتاج مساعدة بخصوص الطلب رقم: ',
+  },
+  {
+    title: 'استفسار عن إيداع',
+    subtitle: 'متابعة حوالة أو تأكيد إضافة الرصيد',
+    prompt: 'مرحباً، أود الاستفسار عن طلب الإيداع رقم: ',
+  },
+  {
+    title: 'الحساب والأمان',
+    subtitle: 'تسجيل الدخول، البريد، أو كلمة المرور',
+    prompt: 'مرحباً، أواجه مشكلة في حسابي: ',
+  },
+  {
+    title: 'استفسار عام',
+    subtitle: 'سؤال عن المنتجات أو الأسعار أو الخدمات',
+    prompt: 'مرحباً، لدي استفسار بخصوص: ',
+  },
+];
+
 function mergeMessages(
   existing: SupportMessage[],
   incoming: SupportMessage,
@@ -46,6 +80,50 @@ function formatMessageTime(iso: string): string {
   }).format(date);
 }
 
+function getDayKey(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+}
+
+function formatDateDivider(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const yesterdayKey = `${yesterday.getFullYear()}-${yesterday.getMonth()}-${yesterday.getDate()}`;
+  const targetKey = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+
+  if (targetKey === todayKey) return 'اليوم';
+  if (targetKey === yesterdayKey) return 'أمس';
+
+  return new Intl.DateTimeFormat('ar', {
+    day: 'numeric',
+    month: 'long',
+    year: date.getFullYear() === now.getFullYear() ? undefined : 'numeric',
+  }).format(date);
+}
+
+function shouldGroupMessages(
+  prev: SupportMessage | undefined,
+  next: SupportMessage | undefined,
+): boolean {
+  if (!prev || !next) return false;
+  if (prev.senderRole !== next.senderRole) return false;
+  if (getDayKey(prev.createdAt) !== getDayKey(next.createdAt)) return false;
+  const prevMs = new Date(prev.createdAt).getTime();
+  const nextMs = new Date(next.createdAt).getTime();
+  if (Number.isNaN(prevMs) || Number.isNaN(nextMs)) return false;
+  return Math.abs(nextMs - prevMs) <= GROUP_WINDOW_MS;
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export function SupportChatView({
   authToken,
   user,
@@ -60,14 +138,18 @@ export function SupportChatView({
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [startingNew, setStartingNew] = useState(false);
+  const [showScrollDown, setShowScrollDown] = useState(false);
 
   const conversationRef = useRef<SupportConversation | null>(null);
   conversationRef.current = conversation;
 
   const cleanedUpIdsRef = useRef<Set<number>>(new Set());
   const wsRef = useRef<WebSocket | null>(null);
+  const scrollAreaRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevMessageCountRef = useRef(0);
+  const isNearBottomRef = useRef(true);
 
   const triggerEndedCleanupIfNeeded = useCallback(
     (targetConversation: SupportConversation | null) => {
@@ -78,6 +160,23 @@ export function SupportChatView({
     },
     [authToken],
   );
+
+  const scrollToBottom = useCallback((instant = false) => {
+    const behavior: ScrollBehavior =
+      instant || prefersReducedMotion() ? 'auto' : 'smooth';
+    messagesEndRef.current?.scrollIntoView({behavior});
+    setShowScrollDown(false);
+    isNearBottomRef.current = true;
+  }, []);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= 120;
+    isNearBottomRef.current = nearBottom;
+    setShowScrollDown(distanceFromBottom > 180);
+  }, []);
 
   const loadConversation = useCallback(
     async (silent = false) => {
@@ -119,6 +218,9 @@ export function SupportChatView({
   );
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
     void loadConversation(false);
   }, [loadConversation]);
 
@@ -307,9 +409,52 @@ export function SupportChatView({
     };
   }, [triggerEndedCleanupIfNeeded]);
 
+  // Auto-size the message textarea as the user types multi-line replies
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({behavior: 'smooth'});
-  }, [conversation?.messages.length, conversation?.status]);
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
+  }, [draft]);
+
+  const isEnded = conversation?.status === 'ended';
+  const messages = useMemo(
+    () => conversation?.messages ?? [],
+    [conversation?.messages],
+  );
+
+  useEffect(() => {
+    const prevCount = prevMessageCountRef.current;
+    const nextCount = messages.length;
+    prevMessageCountRef.current = nextCount;
+
+    if (nextCount === 0) {
+      setShowScrollDown(false);
+      isNearBottomRef.current = true;
+      return;
+    }
+
+    const lastMessage = messages[nextCount - 1];
+    if (prevCount === 0) {
+      scrollToBottom(true);
+    } else if (
+      isNearBottomRef.current ||
+      lastMessage?.senderRole === 'user' ||
+      isEnded
+    ) {
+      scrollToBottom(false);
+    }
+  }, [isEnded, messages, scrollToBottom]);
+
+  function handleSelectQuickTopic(prompt: string) {
+    setDraft(prompt);
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(prompt.length, prompt.length);
+    });
+  }
 
   async function handleSend(event?: FormEvent) {
     event?.preventDefault();
@@ -386,143 +531,328 @@ export function SupportChatView({
     onBack();
   }
 
-  const isEnded = conversation?.status === 'ended';
-  const messages = conversation?.messages ?? [];
+  const showCharCounter = draft.length >= MAX_MESSAGE_LENGTH - 400;
 
   return (
     <section
       dir="rtl"
-      aria-label="دردشة مباشرة مع الدعم"
-      className="relative w-full max-w-[1280px] mx-auto flex-1 flex flex-col px-4 sm:px-10 py-6 sm:py-10"
+      aria-label="الدعم المباشر"
+      className="relative w-full max-w-[1280px] mx-auto flex-1 min-h-0 flex flex-col sm:px-6 lg:px-10 sm:py-5"
     >
-      <div className="w-full max-w-2xl mx-auto flex-1 flex flex-col">
-        <div className="pb-4 border-b border-[#efe7d4] dark:border-[#d4af37]/15 flex items-center justify-between gap-3">
+      <div className="w-full max-w-4xl mx-auto flex-1 min-h-0 flex flex-col bg-white dark:bg-[#13110e] sm:rounded-2xl sm:border border-[#e3d7b8] dark:border-[#d4af37]/25 overflow-hidden">
+        {/* Unified conversation header */}
+        <header className="shrink-0 px-3.5 sm:px-5 py-3 border-b border-[#efe7d4] dark:border-[#d4af37]/15 bg-white dark:bg-[#13110e] flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={handleBackClick}
               aria-label="العودة إلى حسابي"
-              className="inline-flex items-center justify-center w-10 h-10 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] text-[#655942] dark:text-[#c7bc9f] hover:text-[#161410] dark:hover:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] transition-colors cursor-pointer shrink-0"
+              className="inline-flex items-center justify-center w-10 h-10 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#fcfbf8] dark:bg-[#171410] text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
             >
               <ArrowRight className="w-4 h-4" aria-hidden="true" />
             </button>
+
+            <span
+              aria-hidden="true"
+              className="w-10 h-10 rounded-xl bg-[#f4eedf] dark:bg-[#1b1812] text-[#9a6f1a] dark:text-[#d4af37] inline-flex items-center justify-center shrink-0"
+            >
+              <Headset className="w-5 h-5" strokeWidth={1.9} />
+            </span>
+
             <div className="min-w-0">
-              <h1 className="text-lg sm:text-xl font-semibold text-[#161410] dark:text-[#f6f2e9] truncate">
-                دردشة مباشرة مع الدعم
+              <h1 className="text-sm sm:text-base font-semibold text-[#161410] dark:text-[#f6f2e9] leading-tight truncate">
+                الدعم المباشر
               </h1>
-              <p className="text-xs text-[#655942] dark:text-[#a89f8d] truncate">
-                تواصل مباشر وفوري مع فريق الدعم لحساب @{user.username}
+              <p className="mt-0.5 flex items-center gap-1.5 text-xs text-[#655942] dark:text-[#a89f8d] truncate">
+                <span className="truncate">فريق خدمة العملاء</span>
+                <span aria-hidden="true" className="text-[#c5b99e] dark:text-[#5c5340]">
+                  ·
+                </span>
+                <span dir="ltr" className="truncate font-medium">
+                  @{user.username}
+                </span>
+                {isEnded && (
+                  <>
+                    <span aria-hidden="true" className="text-[#c5b99e] dark:text-[#5c5340]">
+                      ·
+                    </span>
+                    <span className="text-[#9a6f1a] dark:text-[#d4af37] font-medium whitespace-nowrap shrink-0">
+                      منتهية
+                    </span>
+                  </>
+                )}
               </p>
             </div>
           </div>
-        </div>
 
+          {messages.length > 0 && (
+            <span className="hidden sm:inline-block text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums whitespace-nowrap shrink-0">
+              {messages.length === 1
+                ? 'رسالة واحدة'
+                : messages.length === 2
+                  ? 'رسالتان'
+                  : messages.length % 100 >= 3 && messages.length % 100 <= 10
+                    ? `${messages.length.toLocaleString('en-US')} رسائل`
+                    : `${messages.length.toLocaleString('en-US')} رسالة`}
+            </span>
+          )}
+        </header>
+
+        {/* Inline error alert */}
         {error && (
           <div
             role="alert"
-            className="mt-4 flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200"
+            className="shrink-0 mx-3.5 sm:mx-5 mt-3 flex items-center justify-between gap-3 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/95 dark:bg-red-950/35 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
           >
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-            <span>{error}</span>
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="leading-relaxed">{error}</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!conversation && !loading && (
+                <button
+                  type="button"
+                  onClick={() => void loadConversation(false)}
+                  className="px-2.5 h-8 rounded-lg bg-red-600 text-white text-[11px] font-semibold hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  إعادة المحاولة
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                aria-label="إغلاق التنبيه"
+                className="w-7 h-7 inline-flex items-center justify-center rounded-lg text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
           </div>
         )}
 
-        <div className="mt-4 flex-1 flex flex-col rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] overflow-hidden min-h-[200px] max-h-[calc(100vh-260px)]">
-          <div className="flex-1 overflow-y-auto px-4 py-5 space-y-3">
+        {/* Conversation stream */}
+        <div className="relative flex-1 min-h-0 flex flex-col bg-[#f7f3e8]/65 dark:bg-[#0d0c0a]">
+          <div
+            ref={scrollAreaRef}
+            onScroll={handleScroll}
+            role="log"
+            aria-live="polite"
+            aria-relevant="additions text"
+            className="flex-1 min-h-0 overflow-y-auto px-3.5 sm:px-6 py-5"
+          >
             {loading ? (
-              <div className="h-full flex items-center justify-center py-12">
-                <p className="text-xs text-[#655942] dark:text-[#a89f8d]">
-                  جارٍ تحميل المحادثة...
-                </p>
+              <div
+                aria-label="جارٍ تحميل المحادثة"
+                className="max-w-xl mx-auto py-8 space-y-5 animate-pulse motion-reduce:animate-none"
+              >
+                <div className="flex justify-end gap-2.5">
+                  <div className="h-16 w-56 sm:w-64 rounded-2xl rounded-tl-md bg-[#e9e0ca]/80 dark:bg-[#1c1914]" />
+                  <div className="w-7 h-7 rounded-full bg-[#e9e0ca]/80 dark:bg-[#1c1914] shrink-0" />
+                </div>
+                <div className="flex justify-start">
+                  <div className="h-12 w-44 sm:w-52 rounded-2xl rounded-tr-md bg-[#dfd2b2]/80 dark:bg-[#262118]" />
+                </div>
+                <div className="flex justify-end gap-2.5">
+                  <div className="h-20 w-60 sm:w-72 rounded-2xl rounded-tl-md bg-[#e9e0ca]/80 dark:bg-[#1c1914]" />
+                  <div className="w-7 h-7 rounded-full bg-[#e9e0ca]/80 dark:bg-[#1c1914] shrink-0" />
+                </div>
               </div>
             ) : messages.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center py-12 px-4 gap-3">
-                <div className="w-12 h-12 rounded-2xl bg-[#f4eedf] dark:bg-[#1b1813] border border-[#e3d7b8] dark:border-[#d4af37]/25 inline-flex items-center justify-center text-[#9a6f1a] dark:text-[#d4af37]">
-                  <MessageSquare className="w-5 h-5" aria-hidden="true" />
-                </div>
-                <div className="space-y-1 max-w-sm">
-                  <p className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                    ابدأ محادثة جديدة مع الدعم
-                  </p>
-                  <p className="text-xs leading-relaxed text-[#655942] dark:text-[#a89f8d]">
-                    اكتب استفسارك أو تفاصيل طلبك في الأسفل وسيرد عليك فريق الدعم مباشرة في نفس الصفحة.
-                  </p>
+              <div className="min-h-full flex flex-col items-center justify-center py-8 px-1">
+                <div className="w-full max-w-lg text-center space-y-6">
+                  <div className="space-y-3">
+                    <span
+                      aria-hidden="true"
+                      className="w-14 h-14 mx-auto rounded-2xl bg-[#f1e8d3] dark:bg-[#1b1812] text-[#9a6f1a] dark:text-[#d4af37] inline-flex items-center justify-center"
+                    >
+                      <Headset className="w-7 h-7" strokeWidth={1.7} />
+                    </span>
+                    <div className="space-y-1.5">
+                      <h2 className="text-lg sm:text-xl font-semibold text-[#161410] dark:text-[#f6f2e9] text-balance">
+                        كيف يمكننا مساعدتك اليوم؟
+                      </h2>
+                      <p className="text-xs sm:text-sm leading-relaxed text-[#655942] dark:text-[#a89f8d] max-w-md mx-auto">
+                        اختر موضوعاً سريعاً أو اكتب رسالتك مباشرة في الأسفل،
+                        وسيصل رد فريق الدعم هنا فورياً.
+                      </p>
+                    </div>
+                  </div>
+
+                  {!isEnded && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-right">
+                      {QUICK_TOPICS.map((topic) => (
+                        <button
+                          key={topic.title}
+                          type="button"
+                          onClick={() => handleSelectQuickTopic(topic.prompt)}
+                          className="group min-h-[56px] px-4 py-3 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/20 bg-white dark:bg-[#14120f] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] hover:bg-[#fcfaf4] dark:hover:bg-[#1a1712] active:scale-[0.99] transition-all duration-150 cursor-pointer text-right focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                        >
+                          <p className="text-xs sm:text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] group-hover:text-[#9a6f1a] dark:group-hover:text-[#d4af37] transition-colors">
+                            {topic.title}
+                          </p>
+                          <p className="mt-0.5 text-[11px] sm:text-xs text-[#655942] dark:text-[#a89f8d] leading-snug">
+                            {topic.subtitle}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             ) : (
-              messages.map((msg) => {
-                const isUser = msg.senderRole === 'user';
-                return (
-                  <div
-                    key={msg.id}
-                    className={`flex flex-col ${
-                      isUser ? 'items-start' : 'items-end'
-                    }`}
-                  >
-                    <div
-                      className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-2.5 text-xs sm:text-sm leading-relaxed break-words whitespace-pre-wrap ${
-                        isUser
-                          ? 'bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] rounded-tr-sm'
-                          : 'bg-[#f4eedf] dark:bg-[#1b1813] border border-[#e3d7b8] dark:border-[#d4af37]/25 text-[#161410] dark:text-[#f6f2e9] rounded-tl-sm'
-                      }`}
-                    >
-                      {!isUser && (
-                        <div className="text-[10.5px] font-semibold text-[#9a6f1a] dark:text-[#d4af37] mb-1">
-                          فريق الدعم
+              <div className="flex flex-col">
+                {messages.map((msg, index) => {
+                  const prevMsg = messages[index - 1];
+                  const nextMsg = messages[index + 1];
+                  const isUser = msg.senderRole === 'user';
+                  const groupedWithPrev = shouldGroupMessages(prevMsg, msg);
+                  const groupedWithNext = shouldGroupMessages(msg, nextMsg);
+                  const currentDayKey = getDayKey(msg.createdAt);
+                  const prevDayKey = prevMsg ? getDayKey(prevMsg.createdAt) : '';
+                  const showDateDivider =
+                    Boolean(currentDayKey) && currentDayKey !== prevDayKey;
+
+                  const bubbleRadius = isUser
+                    ? groupedWithPrev && groupedWithNext
+                      ? 'rounded-2xl rounded-r-md'
+                      : groupedWithPrev
+                        ? 'rounded-2xl rounded-tr-md'
+                        : groupedWithNext
+                          ? 'rounded-2xl rounded-br-md'
+                          : 'rounded-2xl rounded-br-sm'
+                    : groupedWithPrev && groupedWithNext
+                      ? 'rounded-2xl rounded-l-md'
+                      : groupedWithPrev
+                        ? 'rounded-2xl rounded-tl-md'
+                        : groupedWithNext
+                          ? 'rounded-2xl rounded-bl-md'
+                          : 'rounded-2xl rounded-bl-sm';
+
+                  return (
+                    <div key={msg.id}>
+                      {showDateDivider && (
+                        <div
+                          className={`flex items-center gap-3 ${
+                            index === 0 ? 'mb-4' : 'my-5'
+                          }`}
+                        >
+                          <span className="h-px flex-1 bg-[#e5dcc4] dark:bg-[#d4af37]/15" />
+                          <span className="text-[11px] font-medium text-[#655942] dark:text-[#a89f8d] whitespace-nowrap tabular-nums">
+                            {formatDateDivider(msg.createdAt)}
+                          </span>
+                          <span className="h-px flex-1 bg-[#e5dcc4] dark:bg-[#d4af37]/15" />
                         </div>
                       )}
-                      <div>{msg.body}</div>
+
                       <div
-                        dir="ltr"
-                        className={`mt-1 text-[10px] tabular-nums ${
-                          isUser
-                            ? 'text-white/80 dark:text-[#0a0a09]/70 text-left'
-                            : 'text-[#655942] dark:text-[#a89f8d] text-right'
-                        }`}
+                        className={`nexin-card-enter flex items-end gap-2 ${
+                          isUser ? 'justify-start' : 'justify-end'
+                        } ${groupedWithPrev ? 'mt-1' : showDateDivider || index === 0 ? '' : 'mt-3.5'}`}
                       >
-                        {formatMessageTime(msg.createdAt)}
+                        <div
+                          className={`max-w-[84%] sm:max-w-[70%] px-3.5 sm:px-4 py-2.5 text-[13.5px] sm:text-sm leading-relaxed break-words whitespace-pre-wrap ${bubbleRadius} ${
+                            isUser
+                              ? 'bg-gradient-to-br from-[#9f7219] to-[#7c5710] dark:from-[#e4c15a] dark:to-[#c4962c] text-white dark:text-[#0a0a09]'
+                              : 'bg-white dark:bg-[#181511] border border-[#e7dec6] dark:border-[#d4af37]/20 text-[#161410] dark:text-[#f6f2e9]'
+                          }`}
+                        >
+                          {!isUser && !groupedWithPrev && (
+                            <div className="text-[11px] font-semibold text-[#9a6f1a] dark:text-[#d4af37] mb-1">
+                              فريق الدعم
+                            </div>
+                          )}
+                          <div>{msg.body}</div>
+                          {(!groupedWithNext || index === messages.length - 1) && (
+                            <div
+                              dir="ltr"
+                              className={`mt-1 text-[10.5px] tabular-nums ${
+                                isUser
+                                  ? 'text-white/85 dark:text-[#0a0a09]/75 text-left'
+                                  : 'text-[#655942] dark:text-[#a89f8d] text-right'
+                              }`}
+                            >
+                              {formatMessageTime(msg.createdAt)}
+                            </div>
+                          )}
+                        </div>
+
+                        {!isUser &&
+                          (!groupedWithNext ? (
+                            <span
+                              aria-hidden="true"
+                              className="w-7 h-7 rounded-full bg-[#efe5cd] dark:bg-[#1e1a13] text-[#9a6f1a] dark:text-[#d4af37] inline-flex items-center justify-center shrink-0 mb-0.5"
+                            >
+                              <Headset className="w-3.5 h-3.5" strokeWidth={2} />
+                            </span>
+                          ) : (
+                            <span aria-hidden="true" className="w-7 shrink-0" />
+                          ))}
                       </div>
                     </div>
-                  </div>
-                );
-              })
+                  );
+                })}
+              </div>
             )}
             <div ref={messagesEndRef} />
           </div>
 
-          {isEnded ? (
-            <div
-              role="status"
-              className="border-t border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#faf7ef] dark:bg-[#171410] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          {showScrollDown && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom(false)}
+              aria-label="الانتقال إلى أحدث رسالة"
+              className="absolute bottom-3 left-4 w-9 h-9 rounded-full border border-[#dfd2b2] dark:border-[#d4af37]/30 bg-white/95 dark:bg-[#191611]/95 text-[#655942] dark:text-[#d4af37] hover:text-[#161410] dark:hover:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] shadow-sm inline-flex items-center justify-center transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
             >
-              <div className="space-y-0.5">
+              <ChevronDown className="w-4 h-4" aria-hidden="true" />
+            </button>
+          )}
+        </div>
+
+        {/* Bottom composer or ended conversation banner */}
+        {isEnded ? (
+          <div
+            role="status"
+            className="shrink-0 border-t border-[#e3d7b8] dark:border-[#d4af37]/20 bg-[#faf7ef] dark:bg-[#15120e] px-4 sm:px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="flex items-start gap-2.5 min-w-0">
+              <CheckCircle2
+                className="w-4 h-4 shrink-0 mt-0.5 text-[#9a6f1a] dark:text-[#d4af37]"
+                aria-hidden="true"
+              />
+              <div className="space-y-0.5 min-w-0">
                 <p className="text-xs sm:text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                  هذه المحادثة منتهية، انتقل إلى محادثة جديدة
+                  تم إنهاء هذه المحادثة
                 </p>
-                <p className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
-                  سيتم حذف هذه المحادثة نهائياً عند فتح محادثة جديدة أو مغادرة الصفحة.
+                <p className="text-xs text-[#655942] dark:text-[#a89f8d] leading-relaxed">
+                  ستُحذف تلقائياً عند فتح محادثة جديدة أو مغادرة الصفحة.
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={startingNew}
-                onClick={handleStartNewConversation}
-                className="min-h-[42px] px-4 py-2 inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0 transition-all"
-              >
-                <PlusCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>{startingNew ? 'جارٍ الفتح...' : 'فتح محادثة جديدة'}</span>
-              </button>
             </div>
-          ) : (
-            <form
-              onSubmit={handleSend}
-              className="border-t border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#fcfbf8] dark:bg-[#0f0e0c] p-3 flex items-end gap-2.5"
+            <button
+              type="button"
+              disabled={startingNew}
+              onClick={handleStartNewConversation}
+              className="h-11 px-4 inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs sm:text-sm font-semibold hover:brightness-105 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
             >
+              {startingNew ? (
+                <Loader2 className="w-4 h-4 shrink-0 animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcw className="w-4 h-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{startingNew ? 'جارٍ الفتح...' : 'بدء محادثة جديدة'}</span>
+            </button>
+          </div>
+        ) : (
+          <form
+            onSubmit={handleSend}
+            className="shrink-0 border-t border-[#efe7d4] dark:border-[#d4af37]/15 bg-white dark:bg-[#13110e] px-3 sm:px-5 py-2.5 sm:py-3"
+          >
+            <div className="flex items-end gap-2 rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#faf7ef]/75 dark:bg-[#171410] p-1.5 focus-within:border-[#9a6f1a] dark:focus-within:border-[#d4af37] focus-within:bg-white dark:focus-within:bg-[#1a1712] focus-within:ring-2 focus-within:ring-[#9c6f19]/20 dark:focus-within:ring-[#d4af37]/20 transition-all duration-150">
               <textarea
                 ref={inputRef}
                 rows={1}
                 value={draft}
-                maxLength={2000}
+                maxLength={MAX_MESSAGE_LENGTH}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
@@ -532,20 +862,48 @@ export function SupportChatView({
                 }}
                 placeholder="اكتب رسالتك لفريق الدعم..."
                 aria-label="نص الرسالة"
-                className="flex-1 min-h-[44px] max-h-28 resize-none px-3.5 py-2.5 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] text-xs sm:text-sm text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                className="flex-1 min-h-[40px] max-h-[132px] resize-none bg-transparent px-3 py-2 text-sm leading-relaxed text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#867960] dark:placeholder:text-[#8f8572] focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={sending || !draft.trim()}
-                aria-label="إرسال"
-                className="h-[44px] px-4 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shrink-0 transition-all"
+                aria-label="إرسال الرسالة"
+                className="h-10 w-10 sm:w-auto sm:px-4 inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs sm:text-sm font-semibold hover:brightness-105 active:scale-[0.97] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0 transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
               >
-                <Send className="w-4 h-4 shrink-0" aria-hidden="true" />
-                <span>{sending ? 'جارٍ...' : 'إرسال'}</span>
+                {sending ? (
+                  <Loader2 className="w-4 h-4 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Send
+                    className="w-4 h-4 shrink-0 -scale-x-100"
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="hidden sm:inline">
+                  {sending ? 'جارٍ الإرسال...' : 'إرسال'}
+                </span>
               </button>
-            </form>
-          )}
-        </div>
+            </div>
+
+            <div className="mt-1.5 px-1 hidden sm:flex items-center justify-between text-[11px] text-[#7a6e57] dark:text-[#8e8471]">
+              <span>اضغط Enter للإرسال أو Shift+Enter لسطر جديد</span>
+              {showCharCounter && (
+                <span dir="ltr" className="tabular-nums">
+                  {draft.length.toLocaleString('en-US')} /{' '}
+                  {MAX_MESSAGE_LENGTH.toLocaleString('en-US')}
+                </span>
+              )}
+            </div>
+            {showCharCounter && (
+              <div
+                dir="ltr"
+                className="mt-1 px-1 sm:hidden text-left text-[11px] text-[#7a6e57] dark:text-[#8e8471] tabular-nums"
+              >
+                {draft.length.toLocaleString('en-US')} /{' '}
+                {MAX_MESSAGE_LENGTH.toLocaleString('en-US')}
+              </div>
+            )}
+          </form>
+        )}
       </div>
     </section>
   );

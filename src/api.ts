@@ -463,6 +463,14 @@ export function markNotificationRead(token: string, id: number) {
   );
 }
 
+export function deleteAllNotifications(token: string) {
+  return requestJson<{ok: boolean; deletedCount: number}>(
+    '/api/notifications',
+    {method: 'DELETE'},
+    token,
+  );
+}
+
 export function registerFcmToken(
   payload: {token: string; deviceId?: string; appVersion?: string},
   authToken?: string | null,
@@ -902,6 +910,27 @@ export function sendAdminBroadcast(
       method: 'POST',
       headers: adminHeaders(adminToken),
       body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function deleteAllAdminNotifications(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{
+    ok: boolean;
+    deletedCount: number;
+    affectedUsers: number;
+    clearedBroadcasts: number;
+    history: AdminBroadcastItem[];
+    message: string;
+  }>(
+    '/api/admin/notifications',
+    {
+      method: 'DELETE',
+      headers: adminHeaders(adminToken),
     },
     authToken,
   );

@@ -45,6 +45,7 @@ interface AdminViewProps {
   onExitAdmin: () => void;
   onUnauthorized?: () => void;
   onMaintenanceChanged?: (settings: MaintenanceSettings) => void;
+  onAllNotificationsCleared?: () => void;
 }
 
 type AdminSectionTab =
@@ -108,6 +109,7 @@ export function AdminView({
   onExitAdmin,
   onUnauthorized,
   onMaintenanceChanged,
+  onAllNotificationsCleared,
 }: AdminViewProps) {
   const [statusLoading, setStatusLoading] = useState(true);
   const [authorized, setAuthorized] = useState(false);
@@ -642,7 +644,7 @@ export function AdminView({
                     : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
                 }`}
               >
-                الإذاعة العامة
+                الإذاعة والإشعارات
               </button>
               <button
                 type="button"
@@ -689,6 +691,7 @@ export function AdminView({
                 authToken={authToken}
                 adminToken={adminToken}
                 onSessionExpired={handleAdminSessionExpired}
+                onAllNotificationsCleared={onAllNotificationsCleared}
               />
             ) : activeSectionTab === 'maintenance' ? (
               <AdminMaintenanceTab

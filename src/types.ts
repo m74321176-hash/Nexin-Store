@@ -7,7 +7,8 @@ export type BottomTab =
   | 'deposit-history'
   | 'support-chat'
   | 'notifications'
-  | 'notification-preferences';
+  | 'notification-preferences'
+  | 'account-security';
 export type AuthMode = 'login' | 'signup' | 'forgot-password';
 
 export interface UserProfile {

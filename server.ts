@@ -6083,6 +6083,85 @@ async function startServer() {
     },
   );
 
+  app.delete(
+    '/api/admin/notifications',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const outcome = await withTransaction(async (client) => {
+          const result = await client.query(
+            `
+            WITH deleted AS (
+              DELETE FROM notifications
+              RETURNING user_id
+            )
+            SELECT
+              COUNT(*)::int AS deleted_count,
+              COUNT(DISTINCT user_id)::int AS affected_users
+            FROM deleted
+            `,
+          );
+
+          const existingHistoryRes = await client.query(
+            `SELECT value FROM app_settings WHERE key = $1 LIMIT 1 FOR UPDATE`,
+            [BROADCAST_HISTORY_SETTING_KEY],
+          );
+
+          let clearedBroadcasts = 0;
+          if (existingHistoryRes.rows.length > 0) {
+            try {
+              const parsed = JSON.parse(
+                String(existingHistoryRes.rows[0].value),
+              );
+              clearedBroadcasts = normalizeBroadcastHistory(parsed).length;
+            } catch {
+              clearedBroadcasts = 0;
+            }
+            await client.query(`DELETE FROM app_settings WHERE key = $1`, [
+              BROADCAST_HISTORY_SETTING_KEY,
+            ]);
+          }
+
+          return {
+            deletedCount: Number(result.rows[0]?.deleted_count ?? 0),
+            affectedUsers: Number(result.rows[0]?.affected_users ?? 0),
+            clearedBroadcasts,
+          };
+        });
+
+        const {deletedCount, affectedUsers, clearedBroadcasts} = outcome;
+
+        console.info(
+          `[admin] notifications_cleared adminUserId=${req.user!.id} deletedCount=${deletedCount} affectedUsers=${affectedUsers} clearedBroadcasts=${clearedBroadcasts}`,
+        );
+
+        let message: string;
+        if (deletedCount > 0 && clearedBroadcasts > 0) {
+          message = `تم حذف ${deletedCount.toLocaleString('en-US')} إشعار من حسابات ${affectedUsers.toLocaleString('en-US')} مستخدم، ومسح ${clearedBroadcasts.toLocaleString('en-US')} إذاعة من سجل لوحة التحكم نهائياً.`;
+        } else if (deletedCount > 0) {
+          message = `تم حذف ${deletedCount.toLocaleString('en-US')} إشعار من حسابات ${affectedUsers.toLocaleString('en-US')} مستخدم بشكل نهائي.`;
+        } else if (clearedBroadcasts > 0) {
+          message = `تم مسح ${clearedBroadcasts.toLocaleString('en-US')} إذاعة من سجل لوحة التحكم بشكل نهائي (لا توجد إشعارات حالية لدى المستخدمين).`;
+        } else {
+          message =
+            'لا توجد إشعارات لدى المستخدمين أو في سجل لوحة التحكم لحذفها حالياً.';
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          deletedCount,
+          affectedUsers,
+          clearedBroadcasts,
+          history: [],
+          message,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
   app.get(
     '/api/admin/users',
     requireAdminAuth,
@@ -9654,6 +9733,25 @@ async function startServer() {
         );
 
         res.json({ok: true});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.delete(
+    '/api/notifications',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const db = await getDb();
+        const result = await db.query(
+          `DELETE FROM notifications WHERE user_id = $1`,
+          [req.user!.id],
+        );
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ok: true, deletedCount: result.rowCount ?? 0});
       } catch (err) {
         next(err);
       }

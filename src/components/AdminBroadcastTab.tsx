@@ -5,15 +5,22 @@ import {
   History,
   Radio,
   Send,
+  Trash2,
   Users,
 } from 'lucide-react';
-import {fetchAdminBroadcasts, sendAdminBroadcast} from '../api';
+import {
+  ApiError,
+  deleteAllAdminNotifications,
+  fetchAdminBroadcasts,
+  sendAdminBroadcast,
+} from '../api';
 import type {AdminBroadcastAudience, AdminBroadcastItem} from '../types';
 
 interface AdminBroadcastTabProps {
   authToken: string | null;
   adminToken: string | null;
   onSessionExpired: () => void;
+  onAllNotificationsCleared?: () => void;
 }
 
 function formatDateTime(iso: string): string {
@@ -32,6 +39,7 @@ export function AdminBroadcastTab({
   authToken,
   adminToken,
   onSessionExpired,
+  onAllNotificationsCleared,
 }: AdminBroadcastTabProps) {
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
@@ -39,6 +47,12 @@ export function AdminBroadcastTab({
   const [history, setHistory] = useState<AdminBroadcastItem[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
   const [sending, setSending] = useState(false);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
+  const [deleteNotice, setDeleteNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [notice, setNotice] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -110,6 +124,34 @@ export function AdminBroadcastTab({
       }
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleConfirmDeleteAll() {
+    if (deletingAll) return;
+    setDeletingAll(true);
+    setDeleteNotice(null);
+    try {
+      const res = await deleteAllAdminNotifications(authToken, adminToken);
+      setHistory(Array.isArray(res.history) ? res.history : []);
+      setConfirmDeleteAll(false);
+      setDeleteNotice({type: 'success', text: res.message});
+      onAllNotificationsCleared?.();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onSessionExpired();
+        return;
+      }
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'تعذر حذف إشعارات المستخدمين حالياً';
+      setDeleteNotice({type: 'error', text: msg});
+      if (msg.includes('PIN') || msg.includes('جلسة')) {
+        onSessionExpired();
+      }
+    } finally {
+      setDeletingAll(false);
     }
   }
 
@@ -300,6 +342,91 @@ export function AdminBroadcastTab({
           </div>
         </div>
       </div>
+
+      <section
+        aria-label="إدارة إشعارات المستخدمين"
+        className="rounded-xl border border-red-300/80 dark:border-red-500/30 bg-white dark:bg-[#13110e] p-5 space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+          <div className="flex items-start gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-500/30 inline-flex items-center justify-center text-red-700 dark:text-red-400 shrink-0">
+              <Trash2 className="w-4 h-4" aria-hidden="true" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                حذف جميع الإشعارات لدى جميع المستخدمين
+              </h2>
+              <p className="mt-0.5 text-xs text-[#655942] dark:text-[#a89f8d] leading-relaxed">
+                يمسح هذا الإجراء كافة الإشعارات المقروءة وغير المقروءة من حسابات
+                جميع المستخدمين، بالإضافة إلى مسح سجل الإذاعات المرسلة من لوحة
+                التحكم بشكل نهائي.
+              </p>
+            </div>
+          </div>
+
+          {!confirmDeleteAll && (
+            <button
+              type="button"
+              disabled={sending || deletingAll}
+              onClick={() => {
+                setDeleteNotice(null);
+                setConfirmDeleteAll(true);
+              }}
+              className="h-10 px-4 inline-flex items-center justify-center gap-2 rounded-lg border border-red-300 dark:border-red-500/35 bg-white dark:bg-[#151310] text-xs font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>حذف جميع الإشعارات للجميع</span>
+            </button>
+          )}
+        </div>
+
+        {confirmDeleteAll && (
+          <div className="p-4 rounded-xl border border-red-300 dark:border-red-500/40 bg-red-50/80 dark:bg-red-950/30 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <p className="text-xs font-medium text-red-800 dark:text-red-200 leading-relaxed">
+              سيتم حذف جميع الإشعارات لدى كافة المستخدمين ومسح سجل الإذاعات
+              المرسلة من لوحة التحكم نهائياً ولا يمكن التراجع عن هذا الإجراء. هل
+              أنت متأكد؟
+            </p>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={deletingAll}
+                onClick={() => void handleConfirmDeleteAll()}
+                className="h-9 px-3.5 inline-flex items-center justify-center gap-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>{deletingAll ? 'جارٍ الحذف...' : 'تأكيد الحذف النهائي'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={deletingAll}
+                onClick={() => setConfirmDeleteAll(false)}
+                className="h-9 px-3.5 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-xs font-medium text-[#161410] dark:text-[#f6f2e9] hover:bg-[#faf7ef] dark:hover:bg-[#1d1a14] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap transition-colors"
+              >
+                إلغاء
+              </button>
+            </div>
+          </div>
+        )}
+
+        {deleteNotice && (
+          <div
+            role={deleteNotice.type === 'error' ? 'alert' : 'status'}
+            className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs ${
+              deleteNotice.type === 'success'
+                ? 'border-emerald-300 dark:border-emerald-500/35 bg-emerald-50/90 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                : 'border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 text-red-800 dark:text-red-200'
+            }`}
+          >
+            {deleteNotice.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            )}
+            <span>{deleteNotice.text}</span>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
