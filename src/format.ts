@@ -1,4 +1,4 @@
-import type {ProfitMarginSettings, ProfitMarginTier} from './types';
+import type {ProfitMarginSettings, ProfitMarginTier} from './types.ts';
 
 export function roundSypAmount(value: number, decimals = 10): number {
   if (!Number.isFinite(value)) return 0;

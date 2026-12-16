@@ -1,7 +1,7 @@
 import {cert, getApps, initializeApp, type ServiceAccount} from 'firebase-admin/app';
 import {getMessaging, type Messaging} from 'firebase-admin/messaging';
 import type {Pool, PoolClient} from 'pg';
-import {getDb} from './db';
+import {getDb} from './db.ts';
 
 export type DbQueryable = Pool | PoolClient;
 
