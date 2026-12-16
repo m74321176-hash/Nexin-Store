@@ -29,6 +29,17 @@ import {
   verifyGoogleNativeIdToken,
   type GoogleOAuthIntent,
 } from './src/server/googleOAuth.ts';
+import {
+  checkAndRecordLowBalanceAlert,
+  dispatchBroadcastFcmNotifications,
+  dispatchPendingFcmNotifications,
+  dispatchUserFcmNotification,
+  getUserNotificationPreferences,
+  recordTypedNotification,
+  resetLowBalanceFlagIfAboveThreshold,
+  upsertUserNotificationPreferences,
+  type PendingFcmDispatch,
+} from './src/server/fcm.ts';
 import {applyProfitMargin} from './src/format.ts';
 import type {
   AdminBroadcastAudience,
@@ -3935,11 +3946,13 @@ async function startServer() {
         order: ReturnType<typeof mapOrderRow>;
         balanceSyp: number;
         isImmediatelyRejected: boolean;
+        pendingDispatches: PendingFcmDispatch[];
       };
       try {
         finalized = await withTransaction(async (client) => {
           const isImmediatelyRejected = initialStatus === 'rejected';
           let finalBalance = reserveResult.balanceAfterReserve;
+          const pendingDispatches: PendingFcmDispatch[] = [];
 
           if (isImmediatelyRejected) {
             await client.query(
@@ -3994,6 +4007,9 @@ async function startServer() {
             ],
           );
 
+          const mappedOrder = mapOrderRow(insertedOrder.rows[0]);
+          const orderId = Number(insertedOrder.rows[0].id);
+
           await client.query(
             `
             INSERT INTO transactions (user_id, amount_syp, type, note)
@@ -4010,17 +4026,82 @@ async function startServer() {
               `,
               [userId, totalCostSyp, `استرجاع رصيد طلب مرفوض (${nsOrderNumber})`],
             );
+            const notifTitle = 'تم رفض الطلب وإرجاع الرصيد';
+            const notifBody = `تم رفض طلب ${title} (${nsOrderNumber}) وإرجاع مبلغ ${formatSypAmount(totalCostSyp)} SYP إلى رصيدك.`;
+            const recorded = await recordTypedNotification(client, {
+              userId,
+              type: 'order_rejected',
+              title: notifTitle,
+              body: notifBody,
+              eventKey: `order_rejected:${orderId}`,
+            });
+            if (recorded.inserted) {
+              pendingDispatches.push({
+                userId,
+                type: 'order_rejected',
+                title: notifTitle,
+                body: notifBody,
+                notificationId: recorded.notificationId ?? undefined,
+                route: 'orders',
+                data: {orderId: String(orderId), orderNumber: nsOrderNumber},
+              });
+            }
+            await resetLowBalanceFlagIfAboveThreshold(client, userId, finalBalance);
+          } else {
+            if (initialStatus === 'completed') {
+              const notifTitle = 'اكتمل تنفيذ الطلب';
+              const notifBody = digitalCode
+                ? `اكتمل طلب ${title} (${nsOrderNumber}) وتم تسليم الكود الرقمي.`
+                : `تم تنفيذ طلب ${title} (${nsOrderNumber}) بنجاح.`;
+              const recorded = await recordTypedNotification(client, {
+                userId,
+                type: 'order_completed',
+                title: notifTitle,
+                body: notifBody,
+                eventKey: `order_completed:${orderId}`,
+              });
+              if (recorded.inserted) {
+                pendingDispatches.push({
+                  userId,
+                  type: 'order_completed',
+                  title: notifTitle,
+                  body: notifBody,
+                  notificationId: recorded.notificationId ?? undefined,
+                  route: 'orders',
+                  data: {orderId: String(orderId), orderNumber: nsOrderNumber},
+                });
+              }
+            }
+
+            const previousBalanceSyp = roundSypAmount(
+              finalBalance + totalCostSyp,
+              10,
+            );
+            const lowBalanceAlert = await checkAndRecordLowBalanceAlert(client, {
+              userId,
+              previousBalanceSyp,
+              newBalanceSyp: finalBalance,
+              dedupeContext: `order:${orderId}`,
+            });
+            if (lowBalanceAlert) {
+              pendingDispatches.push(lowBalanceAlert);
+            }
           }
 
           return {
-            order: mapOrderRow(insertedOrder.rows[0]),
+            order: mappedOrder,
             balanceSyp: finalBalance,
             isImmediatelyRejected,
+            pendingDispatches,
           };
         });
       } catch (persistErr) {
         await refundReservedBalance();
         throw persistErr;
+      }
+
+      if (finalized.pendingDispatches.length > 0) {
+        void dispatchPendingFcmNotifications(finalized.pendingDispatches);
       }
 
       res.status(201).json({
@@ -4138,6 +4219,7 @@ async function startServer() {
           }
         }
 
+        const pendingOrderDispatches: PendingFcmDispatch[] = [];
         await withTransaction(async (client) => {
           if (upstreamMap.size > 0) {
             for (const [scOrderLower, info] of upstreamMap.entries()) {
@@ -4196,9 +4278,17 @@ async function startServer() {
                     `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
                     [userId],
                   );
-                  await client.query(
-                    `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
+                  const refundedUserRes = await client.query(
+                    `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
                     [amountSyp, userId],
+                  );
+                  await resetLowBalanceFlagIfAboveThreshold(
+                    client,
+                    userId,
+                    roundSypAmount(
+                      Number(refundedUserRes.rows[0]?.balance_syp ?? 0),
+                      10,
+                    ),
                   );
                   await client.query(
                     `
@@ -4211,32 +4301,56 @@ async function startServer() {
                       `استرجاع رصيد طلب مرفوض (${displayOrderNumber})`,
                     ],
                   );
-                  await client.query(
-                    `
-                    INSERT INTO notifications (user_id, title, body)
-                    VALUES ($1, $2, $3)
-                    `,
-                    [
+                  const notifTitle = 'تم رفض الطلب وإرجاع الرصيد';
+                  const notifBody = `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${formatSypAmount(amountSyp)} SYP إلى رصيدك.`;
+                  const recorded = await recordTypedNotification(client, {
+                    userId,
+                    type: 'order_rejected',
+                    title: notifTitle,
+                    body: notifBody,
+                    eventKey: `order_rejected:${row.id}`,
+                  });
+                  if (recorded.inserted) {
+                    pendingOrderDispatches.push({
                       userId,
-                      'تم رفض الطلب وإرجاع الرصيد',
-                      `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${formatSypAmount(amountSyp)} SYP إلى رصيدك.`,
-                    ],
-                  );
+                      type: 'order_rejected',
+                      title: notifTitle,
+                      body: notifBody,
+                      notificationId: recorded.notificationId ?? undefined,
+                      route: 'orders',
+                      data: {
+                        orderId: String(row.id),
+                        orderNumber: displayOrderNumber,
+                      },
+                    });
+                  }
                   refundedCount += 1;
                 } else if (info.status === 'completed') {
-                  await client.query(
-                    `
-                    INSERT INTO notifications (user_id, title, body)
-                    VALUES ($1, $2, $3)
-                    `,
-                    [
+                  const notifTitle = 'اكتمل تنفيذ الطلب';
+                  const notifBody = info.code
+                    ? `اكتمل طلب ${row.title} (${displayOrderNumber}) وتم تسليم الكود الرقمي.`
+                    : `تم تنفيذ طلب ${row.title} (${displayOrderNumber}) بنجاح.`;
+                  const recorded = await recordTypedNotification(client, {
+                    userId,
+                    type: 'order_completed',
+                    title: notifTitle,
+                    body: notifBody,
+                    eventKey: `order_completed:${row.id}`,
+                  });
+                  if (recorded.inserted) {
+                    pendingOrderDispatches.push({
                       userId,
-                      'اكتمل تنفيذ الطلب',
-                      info.code
-                        ? `اكتمل طلب ${row.title} (${displayOrderNumber}) وتم تسليم الكود الرقمي.`
-                        : `تم تنفيذ طلب ${row.title} (${displayOrderNumber}) بنجاح.`,
-                    ],
-                  );
+                      type: 'order_completed',
+                      title: notifTitle,
+                      body: notifBody,
+                      notificationId: recorded.notificationId ?? undefined,
+                      route: 'orders',
+                      data: {
+                        orderId: String(row.id),
+                        orderNumber: displayOrderNumber,
+                      },
+                    });
+                  }
                 }
 
                 updatedCount += 1;
@@ -4269,9 +4383,17 @@ async function startServer() {
               `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
               [userId],
             );
-            await client.query(
-              `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
+            const refundedUserRes = await client.query(
+              `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
               [amountSyp, userId],
+            );
+            await resetLowBalanceFlagIfAboveThreshold(
+              client,
+              userId,
+              roundSypAmount(
+                Number(refundedUserRes.rows[0]?.balance_syp ?? 0),
+                10,
+              ),
             );
             await client.query(
               `
@@ -4284,21 +4406,37 @@ async function startServer() {
                 `استرجاع رصيد طلب مرفوض (${displayOrderNumber})`,
               ],
             );
-            await client.query(
-              `
-              INSERT INTO notifications (user_id, title, body)
-              VALUES ($1, $2, $3)
-              `,
-              [
+            const notifTitle = 'تم رفض الطلب وإرجاع الرصيد';
+            const notifBody = `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${formatSypAmount(amountSyp)} SYP إلى رصيدك.`;
+            const recorded = await recordTypedNotification(client, {
+              userId,
+              type: 'order_rejected',
+              title: notifTitle,
+              body: notifBody,
+              eventKey: `order_rejected:${row.id}`,
+            });
+            if (recorded.inserted) {
+              pendingOrderDispatches.push({
                 userId,
-                'تم رفض الطلب وإرجاع الرصيد',
-                `تم رفض طلب ${row.title} (${displayOrderNumber}) وإرجاع مبلغ ${formatSypAmount(amountSyp)} SYP إلى رصيدك.`,
-              ],
-            );
+                type: 'order_rejected',
+                title: notifTitle,
+                body: notifBody,
+                notificationId: recorded.notificationId ?? undefined,
+                route: 'orders',
+                data: {
+                  orderId: String(row.id),
+                  orderNumber: displayOrderNumber,
+                },
+              });
+            }
             refundedCount += 1;
             updatedCount += 1;
           }
         });
+
+        if (pendingOrderDispatches.length > 0) {
+          void dispatchPendingFcmNotifications(pendingOrderDispatches);
+        }
 
         const [ordersRes, userRes] = await Promise.all([
           db.query(
@@ -5024,11 +5162,20 @@ async function startServer() {
             );
 
             let creditedNow = false;
+            let pendingDispatch: PendingFcmDispatch | null = null;
             if (claimUpdate.rows.length === 1 && creditSyp > 0) {
               creditedNow = true;
-              await client.query(
-                `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
+              const creditedUserRes = await client.query(
+                `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
                 [creditSyp, current.user_id],
+              );
+              await resetLowBalanceFlagIfAboveThreshold(
+                client,
+                Number(current.user_id),
+                roundSypAmount(
+                  Number(creditedUserRes.rows[0]?.balance_syp ?? 0),
+                  10,
+                ),
               );
 
               await client.query(
@@ -5036,14 +5183,29 @@ async function startServer() {
                 [current.user_id, creditSyp, `إيداع مقبول ${current.deposit_number}`],
               );
 
-              await client.query(
-                `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
-                [
-                  current.user_id,
-                  `تم قبول الإيداع ${current.deposit_number}`,
-                  `تمت إضافة ${creditSyp.toLocaleString('en-US')} SYP إلى رصيدك بنجاح.`,
-                ],
-              );
+              const notifTitle = `تم قبول الإيداع ${current.deposit_number}`;
+              const notifBody = `تمت إضافة ${creditSyp.toLocaleString('en-US')} SYP إلى رصيدك بنجاح.`;
+              const recorded = await recordTypedNotification(client, {
+                userId: Number(current.user_id),
+                type: 'deposit_success',
+                title: notifTitle,
+                body: notifBody,
+                eventKey: `deposit_success:${depositId}`,
+              });
+              if (recorded.inserted) {
+                pendingDispatch = {
+                  userId: Number(current.user_id),
+                  type: 'deposit_success',
+                  title: notifTitle,
+                  body: notifBody,
+                  notificationId: recorded.notificationId ?? undefined,
+                  route: 'deposit-history',
+                  data: {
+                    depositId: String(depositId),
+                    depositNumber: String(current.deposit_number),
+                  },
+                };
+              }
             }
 
             const refreshed = await client.query(
@@ -5062,6 +5224,7 @@ async function startServer() {
               upstreamStatus,
               creditedNow,
               alreadyCredited: !creditedNow,
+              pendingDispatch,
               message: creditedNow
                 ? `تم التحقق: الطلب ${current.deposit_number} مقبول، وتمت إضافة ${creditSyp.toLocaleString('en-US')} SYP إلى رصيد المستخدم.`
                 : `تمت إضافة الطلب ${current.deposit_number} مسبقاً.`,
@@ -5090,15 +5253,30 @@ async function startServer() {
               [upstreamStatus, rejectionMessage, depositId],
             );
 
+            let pendingDispatch: PendingFcmDispatch | null = null;
             if (wasPending) {
-              await client.query(
-                `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
-                [
-                  current.user_id,
-                  `تم رفض طلب الإيداع ${current.deposit_number}`,
-                  rejectionMessage,
-                ],
-              );
+              const notifTitle = `تم رفض طلب الإيداع ${current.deposit_number}`;
+              const recorded = await recordTypedNotification(client, {
+                userId: Number(current.user_id),
+                type: 'deposit_failed',
+                title: notifTitle,
+                body: rejectionMessage,
+                eventKey: `deposit_failed:${depositId}`,
+              });
+              if (recorded.inserted) {
+                pendingDispatch = {
+                  userId: Number(current.user_id),
+                  type: 'deposit_failed',
+                  title: notifTitle,
+                  body: rejectionMessage,
+                  notificationId: recorded.notificationId ?? undefined,
+                  route: 'deposit-history',
+                  data: {
+                    depositId: String(depositId),
+                    depositNumber: String(current.deposit_number),
+                  },
+                };
+              }
             }
 
             const refreshed = await client.query(
@@ -5117,6 +5295,7 @@ async function startServer() {
               upstreamStatus,
               creditedNow: false,
               alreadyCredited: false,
+              pendingDispatch,
               message: `تم التحقق: الطلب ${current.deposit_number} مرفوض ولم تتم إضافة أي رصيد.`,
             };
           }
@@ -5152,6 +5331,7 @@ async function startServer() {
             upstreamStatus: 'pending',
             creditedNow: false,
             alreadyCredited: false,
+            pendingDispatch: null as PendingFcmDispatch | null,
             message: `الطلب ${current.deposit_number} ما زال قيد المراجعة.`,
           };
         });
@@ -5161,8 +5341,13 @@ async function startServer() {
           return;
         }
 
+        if (outcome.pendingDispatch) {
+          void dispatchUserFcmNotification(outcome.pendingDispatch);
+        }
+
+        const {pendingDispatch: _ignoredDispatch, ...responseOutcome} = outcome;
         res.setHeader('Cache-Control', 'no-store');
-        res.json(outcome);
+        res.json(responseOutcome);
       } catch (err) {
         console.error('Admin deposit verify failed:', err);
         next(err);
@@ -5815,19 +6000,22 @@ async function startServer() {
           return;
         }
 
+        const broadcastId = `bc-${crypto.randomUUID().slice(0, 8)}`;
         const outcome = await withTransaction(async (client) => {
           const inserted = await client.query(
             `
-            INSERT INTO notifications (user_id, title, body)
-            SELECT id, $1, $2
+            INSERT INTO notifications (user_id, type, title, body, event_key)
+            SELECT id, 'public_broadcast', $1, $2, $3
             FROM users
-            WHERE ($3::boolean OR NOT is_banned)
-            RETURNING id
+            WHERE ($4::boolean OR NOT is_banned)
+            ON CONFLICT (user_id, event_key) WHERE event_key IS NOT NULL DO NOTHING
+            RETURNING user_id
             `,
-            [title, body, audience === 'all'],
+            [title, body, `broadcast:${broadcastId}`, audience === 'all'],
           );
 
-          const recipientsCount = inserted.rows.length;
+          const recipientUserIds = inserted.rows.map((r) => Number(r.user_id));
+          const recipientsCount = recipientUserIds.length;
           const existingRes = await client.query(
             `SELECT value FROM app_settings WHERE key = $1 LIMIT 1 FOR UPDATE`,
             [BROADCAST_HISTORY_SETTING_KEY],
@@ -5840,7 +6028,7 @@ async function startServer() {
               : [];
 
           const item: AdminBroadcastItem = {
-            id: `bc-${crypto.randomUUID().slice(0, 8)}`,
+            id: broadcastId,
             title,
             body,
             audience,
@@ -5860,8 +6048,17 @@ async function startServer() {
             [BROADCAST_HISTORY_SETTING_KEY, JSON.stringify(nextHistory)],
           );
 
-          return {item, history: nextHistory};
+          return {item, history: nextHistory, recipientUserIds};
         });
+
+        if (outcome.recipientUserIds.length > 0) {
+          void dispatchBroadcastFcmNotifications({
+            userIds: outcome.recipientUserIds,
+            title,
+            body,
+            broadcastId: outcome.item.id,
+          });
+        }
 
         res.setHeader('Cache-Control', 'no-store');
         res.status(201).json({
@@ -6016,22 +6213,53 @@ async function startServer() {
             ],
           );
 
-          await client.query(
-            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
-            [
-              targetId,
-              operation === 'add'
-                ? 'تمت إضافة رصيد إلى حسابك'
-                : 'تم خصم رصيد من حسابك',
-              operation === 'add'
-                ? `تمت إضافة ${formatSypAmount(amount)} SYP إلى رصيدك (${note}).`
-                : `تم خصم ${formatSypAmount(amount)} SYP من رصيدك (${note}).`,
-            ],
-          );
+          const pendingDispatches: PendingFcmDispatch[] = [];
+          const notifTitle =
+            operation === 'add'
+              ? 'تمت إضافة رصيد إلى حسابك'
+              : 'تم خصم رصيد من حسابك';
+          const notifBody =
+            operation === 'add'
+              ? `تمت إضافة ${formatSypAmount(amount)} SYP إلى رصيدك (${note}).`
+              : `تم خصم ${formatSypAmount(amount)} SYP من رصيدك (${note}).`;
+
+          const recordedAlert = await recordTypedNotification(client, {
+            userId: targetId,
+            type: 'private_alert',
+            title: notifTitle,
+            body: notifBody,
+            eventKey: `private_alert:${crypto.randomUUID()}`,
+          });
+          if (recordedAlert.inserted) {
+            pendingDispatches.push({
+              userId: targetId,
+              type: 'private_alert',
+              title: notifTitle,
+              body: notifBody,
+              notificationId: recordedAlert.notificationId ?? undefined,
+              route: 'notifications',
+            });
+          }
+
+          const newBalance = roundSypAmount(Number(updated.rows[0].balance_syp), 10);
+          if (operation === 'add') {
+            await resetLowBalanceFlagIfAboveThreshold(client, targetId, newBalance);
+          } else {
+            const lowBalanceAlert = await checkAndRecordLowBalanceAlert(client, {
+              userId: targetId,
+              previousBalanceSyp: currentBalance,
+              newBalanceSyp: newBalance,
+              dedupeContext: `admin_deduct:${targetId}:${crypto.randomUUID()}`,
+            });
+            if (lowBalanceAlert) {
+              pendingDispatches.push(lowBalanceAlert);
+            }
+          }
 
           return {
             status: 'ok' as const,
-            balanceSyp: roundSypAmount(Number(updated.rows[0].balance_syp), 10),
+            balanceSyp: newBalance,
+            pendingDispatches,
           };
         });
 
@@ -6044,6 +6272,10 @@ async function startServer() {
             error: 'رصيد المستخدم الحالي أقل من المبلغ المطلوب خصمه',
           });
           return;
+        }
+
+        if (outcome.pendingDispatches.length > 0) {
+          void dispatchPendingFcmNotifications(outcome.pendingDispatches);
         }
 
         res.setHeader('Cache-Control', 'no-store');
@@ -6101,10 +6333,24 @@ async function startServer() {
           return;
         }
 
-        await db.query(
-          `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
-          [targetId, title, body],
-        );
+        const recorded = await recordTypedNotification(db, {
+          userId: targetId,
+          type: 'private_alert',
+          title,
+          body,
+          eventKey: `private_alert:${crypto.randomUUID()}`,
+        });
+
+        if (recorded.inserted) {
+          void dispatchUserFcmNotification({
+            userId: targetId,
+            type: 'private_alert',
+            title,
+            body,
+            notificationId: recorded.notificationId ?? undefined,
+            route: 'notifications',
+          });
+        }
 
         res.setHeader('Cache-Control', 'no-store');
         res.status(201).json({
@@ -7368,6 +7614,15 @@ async function startServer() {
         }
       }
 
+      const fcmToken =
+        typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+      if (fcmToken.length >= 20 && fcmToken.length <= 512) {
+        const db = await getDb();
+        await db
+          .query(`DELETE FROM user_fcm_tokens WHERE token = $1`, [fcmToken])
+          .catch(() => {});
+      }
+
       res.setHeader('Cache-Control', 'no-store');
       clearSessionCookie(req, res);
       clearNamedCookie(req, res, ADMIN_COOKIE_NAME);
@@ -8553,7 +8808,7 @@ async function startServer() {
           [userId],
         ),
         db.query(
-          `SELECT id, title, body, is_read, created_at FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`,
+          `SELECT id, type, title, body, is_read, created_at FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`,
           [userId],
         ),
       ]);
@@ -8570,6 +8825,7 @@ async function startServer() {
         orders: ordersRes.rows.map((r) => mapOrderRow(r)),
         notifications: notifRes.rows.map((r) => ({
           id: Number(r.id),
+          type: String(r.type ?? 'general'),
           title: r.title,
           body: r.body,
           isRead: Boolean(r.is_read),
@@ -9291,6 +9547,227 @@ async function startServer() {
         );
 
         res.json({ok: true});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/notifications/fcm/register',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const token =
+          typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+        const deviceId =
+          typeof req.body?.deviceId === 'string'
+            ? req.body.deviceId.trim().slice(0, 128)
+            : '';
+        const platform = 'android';
+        const appVersion =
+          typeof req.body?.appVersion === 'string'
+            ? req.body.appVersion.trim().slice(0, 32)
+            : '';
+
+        if (token.length < 20 || token.length > 512) {
+          res.status(400).json({error: 'رمز الإشعارات غير صالح.'});
+          return;
+        }
+
+        const userId = req.user!.id;
+        await withTransaction(async (client) => {
+          if (deviceId.length > 0) {
+            await client.query(
+              `
+              DELETE FROM user_fcm_tokens
+              WHERE user_id = $1 AND device_id = $2 AND token <> $3
+              `,
+              [userId, deviceId, token],
+            );
+          }
+
+          await client.query(
+            `
+            INSERT INTO user_fcm_tokens (
+              user_id, token, device_id, platform, app_version, is_active, updated_at, last_seen_at
+            )
+            VALUES ($1, $2, $3, $4, $5, TRUE, NOW(), NOW())
+            ON CONFLICT (token) DO UPDATE SET
+              user_id = EXCLUDED.user_id,
+              device_id = EXCLUDED.device_id,
+              platform = EXCLUDED.platform,
+              app_version = EXCLUDED.app_version,
+              is_active = TRUE,
+              updated_at = NOW(),
+              last_seen_at = NOW()
+            `,
+            [userId, token, deviceId, platform, appVersion],
+          );
+
+          await client.query(
+            `
+            INSERT INTO user_notification_preferences (user_id)
+            VALUES ($1)
+            ON CONFLICT (user_id) DO NOTHING
+            `,
+            [userId],
+          );
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ok: true});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post('/api/notifications/fcm/unregister', async (req, res, next) => {
+    try {
+      const token =
+        typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+      const deviceId =
+        typeof req.body?.deviceId === 'string'
+          ? req.body.deviceId.trim().slice(0, 128)
+          : '';
+
+      const bearerToken = extractBearerToken(req);
+      const cookieToken = extractCookieToken(req);
+      if (!bearerToken && cookieToken && !hasValidCookieMutationOrigin(req)) {
+        res.status(403).json({error: 'طلب غير مصرح به'});
+        return;
+      }
+
+      const resolved = await resolveAuthenticatedUserSession(req, res).catch(
+        () => null,
+      );
+      const db = await getDb();
+
+      if (resolved?.user) {
+        if (token.length >= 20 && token.length <= 512) {
+          await db.query(
+            `DELETE FROM user_fcm_tokens WHERE token = $1`,
+            [token],
+          );
+        } else if (deviceId.length > 0) {
+          await db.query(
+            `DELETE FROM user_fcm_tokens WHERE user_id = $1 AND device_id = $2`,
+            [resolved.user.id, deviceId],
+          );
+        }
+      } else if (token.length >= 32 && token.length <= 512) {
+        await db.query(
+          `DELETE FROM user_fcm_tokens WHERE token = $1`,
+          [token],
+        );
+      } else {
+        res.status(400).json({error: 'رمز الجهاز غير صالح.'});
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true});
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get(
+    '/api/notifications/preferences',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const db = await getDb();
+        const preferences = await getUserNotificationPreferences(
+          db,
+          req.user!.id,
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({preferences});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.put(
+    '/api/notifications/preferences',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const body =
+          req.body && typeof req.body === 'object'
+            ? (req.body as Record<string, unknown>)
+            : {};
+
+        const booleanKeys = [
+          'depositSuccess',
+          'depositFailed',
+          'orderCompleted',
+          'orderRejected',
+          'publicBroadcast',
+          'privateAlert',
+          'lowBalance',
+        ] as const;
+
+        for (const key of booleanKeys) {
+          if (typeof body[key] !== 'boolean') {
+            res.status(400).json({error: 'قيمة تفضيلات الإشعارات غير صالحة.'});
+            return;
+          }
+        }
+
+        const rawThreshold =
+          body.lowBalanceThresholdSyp === undefined
+            ? 0
+            : Number(body.lowBalanceThresholdSyp);
+        if (
+          !Number.isFinite(rawThreshold) ||
+          rawThreshold < 0 ||
+          rawThreshold > 1_000_000_000
+        ) {
+          res.status(400).json({
+            error: 'قيمة الحد الأدنى للرصيد غير صالحة.',
+          });
+          return;
+        }
+
+        const lowBalance = Boolean(body.lowBalance);
+        const lowBalanceThresholdSyp =
+          Math.round(rawThreshold * 100) / 100;
+
+        if (lowBalance && lowBalanceThresholdSyp <= 0) {
+          res.status(400).json({
+            error:
+              'يرجى إدخال حد أدنى للرصيد أكبر من الصفر لتفعيل تنبيه انخفاض الرصيد.',
+          });
+          return;
+        }
+
+        const db = await getDb();
+        const preferences = await upsertUserNotificationPreferences(
+          db,
+          req.user!.id,
+          {
+            depositSuccess: Boolean(body.depositSuccess),
+            depositFailed: Boolean(body.depositFailed),
+            orderCompleted: Boolean(body.orderCompleted),
+            orderRejected: Boolean(body.orderRejected),
+            publicBroadcast: Boolean(body.publicBroadcast),
+            privateAlert: Boolean(body.privateAlert),
+            lowBalance,
+            lowBalanceThresholdSyp,
+          },
+          req.user!.balanceSyp,
+        );
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          preferences,
+          message: 'تم حفظ تفضيلات الإشعارات بنجاح.',
+        });
       } catch (err) {
         next(err);
       }

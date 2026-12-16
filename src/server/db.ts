@@ -322,11 +322,19 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE TABLE IF NOT EXISTS notifications (
       id SERIAL PRIMARY KEY,
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      type TEXT NOT NULL DEFAULT 'general',
       title TEXT NOT NULL,
       body TEXT NOT NULL,
+      event_key TEXT,
       is_read BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE notifications
+      ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'general';
+
+    ALTER TABLE notifications
+      ADD COLUMN IF NOT EXISTS event_key TEXT;
 
     ALTER TABLE notifications
       ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE;
@@ -336,6 +344,10 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
 
     CREATE INDEX IF NOT EXISTS idx_notifications_user_created
       ON notifications(user_id, created_at DESC);
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_user_event_key_unique
+      ON notifications(user_id, event_key)
+      WHERE event_key IS NOT NULL;
 
     CREATE TABLE IF NOT EXISTS deposits (
       id SERIAL PRIMARY KEY,
@@ -565,6 +577,92 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_native_auth_exchanges_user
       ON native_auth_exchanges(user_id, expires_at DESC);
 
+    CREATE TABLE IF NOT EXISTS user_fcm_tokens (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token TEXT NOT NULL UNIQUE,
+      device_id TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT 'android',
+      app_version TEXT NOT NULL DEFAULT '',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    ALTER TABLE user_fcm_tokens
+      ADD COLUMN IF NOT EXISTS device_id TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE user_fcm_tokens
+      ADD COLUMN IF NOT EXISTS platform TEXT NOT NULL DEFAULT 'android';
+
+    ALTER TABLE user_fcm_tokens
+      ADD COLUMN IF NOT EXISTS app_version TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE user_fcm_tokens
+      ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+
+    ALTER TABLE user_fcm_tokens
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    ALTER TABLE user_fcm_tokens
+      ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    CREATE INDEX IF NOT EXISTS idx_user_fcm_tokens_user_active
+      ON user_fcm_tokens(user_id, is_active);
+
+    CREATE INDEX IF NOT EXISTS idx_user_fcm_tokens_device
+      ON user_fcm_tokens(user_id, device_id)
+      WHERE device_id <> '';
+
+    CREATE TABLE IF NOT EXISTS user_notification_preferences (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      deposit_success BOOLEAN NOT NULL DEFAULT TRUE,
+      deposit_failed BOOLEAN NOT NULL DEFAULT TRUE,
+      order_completed BOOLEAN NOT NULL DEFAULT FALSE,
+      order_rejected BOOLEAN NOT NULL DEFAULT FALSE,
+      public_broadcast BOOLEAN NOT NULL DEFAULT FALSE,
+      private_alert BOOLEAN NOT NULL DEFAULT FALSE,
+      low_balance BOOLEAN NOT NULL DEFAULT FALSE,
+      low_balance_threshold_syp NUMERIC(24, 10) NOT NULL DEFAULT 0,
+      low_balance_notified BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS deposit_success BOOLEAN NOT NULL DEFAULT TRUE;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS deposit_failed BOOLEAN NOT NULL DEFAULT TRUE;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS order_completed BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS order_rejected BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS public_broadcast BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS private_alert BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS low_balance BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS low_balance_threshold_syp NUMERIC(24, 10) NOT NULL DEFAULT 0;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS low_balance_notified BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    ALTER TABLE user_notification_preferences
+      ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
     DO $$
     BEGIN
       IF EXISTS (
@@ -621,6 +719,8 @@ const EXPECTED_TABLES = [
   'support_conversations',
   'support_messages',
   'native_auth_exchanges',
+  'user_fcm_tokens',
+  'user_notification_preferences',
 ] as const;
 
 export async function ensureDatabaseSchema(): Promise<SchemaVerificationResult> {

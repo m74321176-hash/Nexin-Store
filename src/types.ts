@@ -6,7 +6,8 @@ export type BottomTab =
   | 'deposit'
   | 'deposit-history'
   | 'support-chat'
-  | 'notifications';
+  | 'notifications'
+  | 'notification-preferences';
 export type AuthMode = 'login' | 'signup' | 'forgot-password';
 
 export interface UserProfile {
@@ -65,10 +66,23 @@ export interface SyncOrdersResponse {
 
 export interface NotificationItem {
   id: number;
+  type?: string;
   title: string;
   body: string;
   isRead: boolean;
   createdAt: string;
+}
+
+export interface NotificationPreferences {
+  depositSuccess: boolean;
+  depositFailed: boolean;
+  orderCompleted: boolean;
+  orderRejected: boolean;
+  publicBroadcast: boolean;
+  privateAlert: boolean;
+  lowBalance: boolean;
+  lowBalanceThresholdSyp: number;
+  updatedAt?: string | null;
 }
 
 export interface AccountSummaryResponse {
@@ -471,6 +485,18 @@ export interface NativeGoogleAuthResultPayload {
   cancelled?: boolean;
 }
 
+export interface NativeFcmTokenPayload {
+  token: string;
+  deviceId: string;
+  appVersion?: string;
+}
+
+export interface NativeNotificationTapPayload {
+  route?: string;
+  type?: string;
+  notificationId?: number;
+}
+
 export interface NexinAndroidBridge {
   isOfficialApp?: () => boolean;
   requestGoogleSignIn?: (intent: 'login' | 'link', linkTicket: string) => void;
@@ -479,12 +505,19 @@ export interface NexinAndroidBridge {
     userId: number,
     usernameRequired: boolean,
   ) => void;
+  getFcmTokenInfo?: () => string;
+  hasNotificationPermission?: () => boolean;
+  requestNotificationPermission?: () => void;
+  consumePendingNotificationTap?: () => string;
 }
 
 declare global {
   interface Window {
     NexinAndroid?: NexinAndroidBridge;
     __nexinOnGoogleAuthResult?: (payload: NativeGoogleAuthResultPayload) => void;
+    __nexinOnFcmToken?: (payload: NativeFcmTokenPayload) => void;
+    __nexinOnNotificationTap?: (payload: NativeNotificationTapPayload) => void;
+    __nexinOnNotificationPermissionResult?: (granted: boolean) => void;
   }
 }
 

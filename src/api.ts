@@ -19,6 +19,7 @@ import type {
   DepositItem,
   MaintenanceSettings,
   NewsTickerSettings,
+  NotificationPreferences,
   PaymentMethodsResponse,
   ProfitMarginSettings,
   SectionProductsResponse,
@@ -75,6 +76,7 @@ function shouldAttemptTokenRefresh(url: string, errorMessage?: string): boolean 
     url.startsWith('/api/auth/login') ||
     url.startsWith('/api/auth/refresh') ||
     url.startsWith('/api/auth/logout') ||
+    url.startsWith('/api/notifications/fcm/unregister') ||
     url.startsWith('/api/auth/register/') ||
     url.startsWith('/api/auth/forgot-password') ||
     url.startsWith('/api/auth/reset-password') ||
@@ -264,14 +266,23 @@ export async function loginAccount(payload: {
   return data;
 }
 
-export async function logoutAccount(token?: string | null) {
+export async function logoutAccount(
+  token?: string | null,
+  fcmToken?: string | null,
+) {
   const refreshToken = inMemoryRefreshToken;
+  const bodyObj: Record<string, string> = {};
+  if (refreshToken) bodyObj.refreshToken = refreshToken;
+  if (typeof fcmToken === 'string' && fcmToken.trim()) {
+    bodyObj.fcmToken = fcmToken.trim();
+  }
+  const hasBody = Object.keys(bodyObj).length > 0;
   try {
     return await requestJson<{ok: boolean}>(
       '/api/auth/logout',
       {
         method: 'POST',
-        body: refreshToken ? JSON.stringify({refreshToken}) : undefined,
+        body: hasBody ? JSON.stringify(bodyObj) : undefined,
       },
       token,
     );
@@ -421,6 +432,60 @@ export function markNotificationRead(token: string, id: number) {
     `/api/notifications/${id}/read`,
     {method: 'PATCH'},
     token,
+  );
+}
+
+export function registerFcmToken(
+  payload: {token: string; deviceId?: string; appVersion?: string},
+  authToken?: string | null,
+) {
+  return requestJson<{ok: boolean}>(
+    '/api/notifications/fcm/register',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    authToken ?? COOKIE_SESSION_TOKEN,
+  );
+}
+
+export function unregisterFcmToken(
+  payload: {token?: string; deviceId?: string},
+  authToken?: string | null,
+) {
+  return requestJson<{ok: boolean}>(
+    '/api/notifications/fcm/unregister',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function fetchNotificationPreferences(authToken: string) {
+  return requestJson<{preferences: NotificationPreferences}>(
+    '/api/notifications/preferences',
+    {method: 'GET'},
+    authToken,
+  );
+}
+
+export function updateNotificationPreferences(
+  payload: Omit<NotificationPreferences, 'updatedAt'>,
+  authToken: string,
+) {
+  return requestJson<{
+    ok: boolean;
+    preferences: NotificationPreferences;
+    message: string;
+  }>(
+    '/api/notifications/preferences',
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+    authToken,
   );
 }
 

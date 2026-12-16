@@ -6,4 +6,14 @@
     <string name="offline_retry">إعادة المحاولة</string>
     <string name="download_started">بدأ تنزيل الملف…</string>
     <string name="download_failed">تعذر تنزيل الملف، يرجى المحاولة لاحقاً.</string>
+    <string name="channel_deposits_name">إشعارات الإيداع</string>
+    <string name="channel_deposits_desc">إشعارات قبول أو رفض طلبات الإيداع وإضافة الرصيد.</string>
+    <string name="channel_orders_name">إشعارات الطلبات</string>
+    <string name="channel_orders_desc">إشعارات اكتمال تنفيذ الطلبات أو رفضها وإرجاع الرصيد.</string>
+    <string name="channel_broadcasts_name">الإعلانات والإذاعات العامة</string>
+    <string name="channel_broadcasts_desc">العروض والإعلانات العامة من إدارة متجر NEXIN STORE.</string>
+    <string name="channel_alerts_name">التنبيهات الخاصة والرصيد</string>
+    <string name="channel_alerts_desc">التنبيهات الخاصة بحسابك وتنبيهات انخفاض الرصيد.</string>
+    <string name="channel_general_name">إشعارات المتجر</string>
+    <string name="channel_general_desc">الإشعارات العامة للمتجر.</string>
 </resources>

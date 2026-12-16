@@ -10,11 +10,16 @@ import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class NexinAndroidBridge(
     private val webView: WebView,
     private val onRequestGoogleSignIn: (intent: String, linkTicket: String) -> Unit,
     private val onSyncAuthState: (isAuthenticated: Boolean, userId: Long, usernameRequired: Boolean) -> Unit,
+    private val onGetFcmTokenInfo: () -> String,
+    private val onHasNotificationPermission: () -> Boolean,
+    private val onRequestNotificationPermission: () -> Unit,
+    private val onConsumePendingNotificationTap: () -> String,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -41,6 +46,59 @@ class NexinAndroidBridge(
                 onSyncAuthState(isAuthenticated, userId, usernameRequired)
             }
         }
+    }
+
+    @JavascriptInterface
+    fun getFcmTokenInfo(): String {
+        if (!isCurrentOriginTrusted()) {
+            return ""
+        }
+        return onGetFcmTokenInfo()
+    }
+
+    @JavascriptInterface
+    fun hasNotificationPermission(): Boolean {
+        if (!isCurrentOriginTrusted()) {
+            return false
+        }
+        return onHasNotificationPermission()
+    }
+
+    @JavascriptInterface
+    fun requestNotificationPermission() {
+        mainHandler.post {
+            if (StoreUrlPolicy.isAllowedStoreUrl(webView.url)) {
+                onRequestNotificationPermission()
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun consumePendingNotificationTap(): String {
+        if (!isCurrentOriginTrusted()) {
+            return ""
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return onConsumePendingNotificationTap()
+        }
+        val ref = AtomicReference("")
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                if (StoreUrlPolicy.isAllowedStoreUrl(webView.url)) {
+                    ref.set(onConsumePendingNotificationTap())
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(500, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return ""
+        }
+        return ref.get()
     }
 
     fun dispatchGoogleAuthResult(
@@ -75,6 +133,50 @@ class NexinAndroidBridge(
 
             val script =
                 "window.__nexinOnGoogleAuthResult && window.__nexinOnGoogleAuthResult(${payload});"
+            webView.evaluateJavascript(script, null)
+        }
+    }
+
+    fun dispatchFcmToken(token: String, deviceId: String, appVersion: String) {
+        mainHandler.post {
+            if (!StoreUrlPolicy.isAllowedStoreUrl(webView.url)) {
+                return@post
+            }
+            val payload = JSONObject().apply {
+                put("token", token)
+                put("deviceId", deviceId)
+                put("appVersion", appVersion)
+            }
+            val script = "window.__nexinOnFcmToken && window.__nexinOnFcmToken(${payload});"
+            webView.evaluateJavascript(script, null)
+        }
+    }
+
+    fun dispatchNotificationTap(route: String, type: String, notificationId: Int) {
+        mainHandler.post {
+            if (!StoreUrlPolicy.isAllowedStoreUrl(webView.url)) {
+                return@post
+            }
+            val payload = JSONObject().apply {
+                put("route", route)
+                put("type", type)
+                if (notificationId > 0) {
+                    put("notificationId", notificationId)
+                }
+            }
+            val script =
+                "window.__nexinOnNotificationTap && window.__nexinOnNotificationTap(${payload});"
+            webView.evaluateJavascript(script, null)
+        }
+    }
+
+    fun dispatchNotificationPermissionResult(granted: Boolean) {
+        mainHandler.post {
+            if (!StoreUrlPolicy.isAllowedStoreUrl(webView.url)) {
+                return@post
+            }
+            val script =
+                "window.__nexinOnNotificationPermissionResult && window.__nexinOnNotificationPermissionResult(${granted});"
             webView.evaluateJavascript(script, null)
         }
     }

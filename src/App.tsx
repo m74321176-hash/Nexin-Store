@@ -33,6 +33,7 @@ import {
   fetchStoreSections,
   logoutAccount,
   markNotificationRead,
+  registerFcmToken,
 } from './api';
 import {AccountSecuritySection} from './components/AccountSecuritySection';
 import {CACHED_NEWS_KEY} from './components/AdminNewsTab';
@@ -44,12 +45,14 @@ import {DepositHistoryView} from './components/DepositHistoryView';
 import {DepositView} from './components/DepositView';
 import {MaintenanceScreen} from './components/MaintenanceScreen';
 import {NewsTickerBar} from './components/NewsTickerBar';
+import {NotificationPreferencesView} from './components/NotificationPreferencesView';
 import {OrdersView} from './components/OrdersView';
 import {
   clearCachedSectionProducts,
   SectionProductsView,
 } from './components/SectionProductsView';
 import {SupportChatView} from './components/SupportChatView';
+import {isOfficialAndroidApp} from './lib/googlePopup';
 import {formatSypAmount} from './format';
 import iconApps from './assets/images/icon_section_apps_1797357094315.jpg';
 import iconCards from './assets/images/icon_section_cards_1797357092520.jpg';
@@ -431,6 +434,37 @@ export default function App() {
     window.localStorage.setItem('nexin-theme', theme);
   }, [theme]);
 
+  const lastSyncedFcmKeyRef = useRef<string | null>(null);
+  const isOfficialApp = isOfficialAndroidApp();
+
+  const readNativeFcmInfo = useCallback((): {
+    token: string;
+    deviceId: string;
+    appVersion?: string;
+  } | null => {
+    if (typeof window === 'undefined' || !isOfficialAndroidApp()) return null;
+    try {
+      const raw = window.NexinAndroid?.getFcmTokenInfo?.();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        token?: unknown;
+        deviceId?: unknown;
+        appVersion?: unknown;
+      };
+      const token = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+      const deviceId =
+        typeof parsed.deviceId === 'string' ? parsed.deviceId.trim() : '';
+      const appVersion =
+        typeof parsed.appVersion === 'string'
+          ? parsed.appVersion.trim()
+          : undefined;
+      if (!token) return null;
+      return {token, deviceId, appVersion};
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     try {
       window.NexinAndroid?.syncAuthState?.(
@@ -442,6 +476,54 @@ export default function App() {
       // Ignore bridge errors in browser environments
     }
   }, [user]);
+
+  useEffect(() => {
+    if (isAdminRoute || !isOfficialApp || !user || user.usernameRequired || !authToken) {
+      if (!user) {
+        lastSyncedFcmKeyRef.current = null;
+      }
+      return;
+    }
+
+    const syncTokenPayload = (payload: {
+      token: string;
+      deviceId?: string;
+      appVersion?: string;
+    }) => {
+      const cleanToken = payload.token.trim();
+      if (cleanToken.length < 20) return;
+      const syncKey = `${user.id}:${cleanToken}`;
+      if (lastSyncedFcmKeyRef.current === syncKey) return;
+      lastSyncedFcmKeyRef.current = syncKey;
+      void registerFcmToken(
+        {
+          token: cleanToken,
+          deviceId: payload.deviceId ?? '',
+          appVersion: payload.appVersion ?? '',
+        },
+        authToken,
+      ).catch(() => {
+        if (lastSyncedFcmKeyRef.current === syncKey) {
+          lastSyncedFcmKeyRef.current = null;
+        }
+      });
+    };
+
+    const existingInfo = readNativeFcmInfo();
+    if (existingInfo) {
+      syncTokenPayload(existingInfo);
+    }
+
+    window.__nexinOnFcmToken = (payload) => {
+      if (payload && typeof payload.token === 'string') {
+        syncTokenPayload(payload);
+      }
+    };
+
+    return () => {
+      delete window.__nexinOnFcmToken;
+    };
+  }, [authToken, isAdminRoute, isOfficialApp, readNativeFcmInfo, user]);
 
   const refreshPublicState = useCallback(() => {
     fetchPublicMaintenance()
@@ -663,17 +745,92 @@ export default function App() {
     }
   }
 
+  useEffect(() => {
+    if (isAdminRoute || !isOfficialApp) return;
+
+    const applyTapPayload = (payload: {
+      route?: string;
+      type?: string;
+      notificationId?: number;
+    }) => {
+      if (!user || user.usernameRequired) return;
+      const route = payload?.route;
+      if (route === 'orders') {
+        setSelectedSection(null);
+        setActiveTab('orders');
+      } else if (route === 'deposit') {
+        setSelectedSection(null);
+        setActiveTab('deposit');
+      } else if (route === 'deposit-history') {
+        setDepositHistoryReturnTab('account');
+        setSelectedSection(null);
+        setActiveTab('deposit-history');
+      } else if (route === 'account') {
+        setSelectedSection(null);
+        setActiveTab('account');
+      } else if (route === 'notification-preferences') {
+        setSelectedSection(null);
+        setActiveTab('notification-preferences');
+      } else {
+        setSelectedSection(null);
+        setActiveTab('notifications');
+      }
+
+      if (authToken) {
+        if (
+          typeof payload?.notificationId === 'number' &&
+          Number.isSafeInteger(payload.notificationId) &&
+          payload.notificationId > 0
+        ) {
+          void markNotificationRead(authToken, payload.notificationId).catch(() => {});
+        }
+        void loadAccountData(authToken);
+      }
+    };
+
+    if (user && !user.usernameRequired) {
+      try {
+        const pendingRaw = window.NexinAndroid?.consumePendingNotificationTap?.();
+        if (pendingRaw) {
+          const parsed = JSON.parse(pendingRaw) as {
+            route?: string;
+            type?: string;
+            notificationId?: number;
+          };
+          applyTapPayload(parsed);
+        }
+      } catch {
+        // Ignore malformed pending tap payload
+      }
+    }
+
+    window.__nexinOnNotificationTap = (payload) => {
+      try {
+        window.NexinAndroid?.consumePendingNotificationTap?.();
+      } catch {
+        // Ignore bridge cleanup error
+      }
+      applyTapPayload(payload);
+    };
+
+    return () => {
+      delete window.__nexinOnNotificationTap;
+    };
+  }, [authToken, isAdminRoute, isOfficialApp, loadAccountData, user]);
+
   async function handleLogout() {
     if (loggingOut) return;
     setLoggingOut(true);
     manualAuthRef.current = true;
     sessionEpochRef.current += 1;
+    const fcmToken = readNativeFcmInfo()?.token ?? null;
+    lastSyncedFcmKeyRef.current = null;
     clearClientAuthTokens();
     writeCachedUser(null);
     writeCachedSections([]);
     clearCachedSectionProducts();
     try {
-      await logoutAccount(authToken).catch(() => {});
+      await logoutAccount(authToken, fcmToken).catch(() => {});
     } finally {
       clearClientSessionState(null);
       setAuthMode('login');
@@ -1184,6 +1341,26 @@ export default function App() {
                     </button>
                   )}
 
+                  {authToken && isOfficialApp && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('notification-preferences')}
+                      className="w-full h-12 px-4 inline-flex items-center justify-between gap-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#13110e] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                    >
+                      <span className="inline-flex items-center gap-2.5">
+                        <Bell
+                          className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                          aria-hidden="true"
+                        />
+                        <span>إدارة الإشعارات</span>
+                      </span>
+                      <ArrowLeft
+                        className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                        aria-hidden="true"
+                      />
+                    </button>
+                  )}
+
                   {user.isAdmin && (
                     <button
                       type="button"
@@ -1320,6 +1497,21 @@ export default function App() {
             />
           ))}
 
+        {activeTab === 'notification-preferences' &&
+          (user && authToken && isOfficialApp ? (
+            <NotificationPreferencesView
+              authToken={authToken}
+              onBack={() => setActiveTab('account')}
+            />
+          ) : (
+            <AuthView
+              mode={authMode}
+              onModeChange={setAuthMode}
+              onAuthSuccess={handleAuthSuccess}
+              notice="سجّل الدخول لإدارة تفضيلات الإشعارات"
+            />
+          ))}
+
         {activeTab === 'notifications' &&
           (user ? (
             <section
@@ -1387,7 +1579,9 @@ export default function App() {
               const isActive =
                 activeTab === id ||
                 (activeTab === 'deposit-history' && id === depositHistoryReturnTab) ||
-                (activeTab === 'support-chat' && id === 'account');
+                ((activeTab === 'support-chat' ||
+                  activeTab === 'notification-preferences') &&
+                  id === 'account');
               const isCenterHome = id === 'home';
 
               if (isCenterHome) {

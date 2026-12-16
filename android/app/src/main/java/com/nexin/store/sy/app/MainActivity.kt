@@ -1,10 +1,14 @@
 package com.nexin.store.sy.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.SystemClock
@@ -15,6 +19,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -44,6 +49,9 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.nexin.store.sy.app.auth.GoogleSignInManager
 import com.nexin.store.sy.app.bridge.NexinAndroidBridge
 import com.nexin.store.sy.app.network.NetworkMonitor
+import com.nexin.store.sy.app.push.FcmTokenManager
+import com.nexin.store.sy.app.push.NexinFirebaseMessagingService
+import com.nexin.store.sy.app.push.NotificationChannels
 import com.nexin.store.sy.app.ui.NexinColors
 import com.nexin.store.sy.app.ui.NexinTheme
 import com.nexin.store.sy.app.ui.OfflineScreen
@@ -54,6 +62,7 @@ import com.nexin.store.sy.app.webview.StoreUrlPolicy
 import com.nexin.store.sy.app.webview.configureSecureWebView
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
 
@@ -73,6 +82,7 @@ class MainActivity : ComponentActivity() {
     private var isRetryingOffline by mutableStateOf(false)
     private var splashReady = false
     private var lastIsOnline = true
+    private var pendingNotificationTap: Triple<String, String, Int>? = null
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -86,6 +96,12 @@ class MainActivity : ComponentActivity() {
         callback.onReceiveValue(uris)
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        bridge?.dispatchNotificationPermissionResult(granted)
+    }
+
     @SuppressLint("JavascriptInterface")
     override fun onCreate(savedInstanceState: Bundle?) {
         val splashStartMs = SystemClock.elapsedRealtime()
@@ -96,9 +112,12 @@ class MainActivity : ComponentActivity() {
 
         super.onCreate(savedInstanceState)
 
+        NotificationChannels.ensureCreated(this)
         networkMonitor = NetworkMonitor(this)
         googleSignInManager = GoogleSignInManager(this)
         lastIsOnline = networkMonitor.refreshNow()
+        FcmTokenManager.refreshToken(this)
+        pendingNotificationTap = extractNotificationTap(intent)
 
         val initialUrl = StoreUrlPolicy.sanitizeStoreEntryUrl(intent?.dataString)
 
@@ -121,8 +140,38 @@ class MainActivity : ComponentActivity() {
                     bridge?.dispatchGoogleAuthResult(authIntent, result)
                 }
             },
-            onSyncAuthState = { _, _, _ ->
+            onSyncAuthState = { isAuthenticated, _, usernameRequired ->
                 CookieManager.getInstance().flush()
+                if (isAuthenticated && !usernameRequired) {
+                    FcmTokenManager.refreshToken(this)
+                    requestNotificationPermissionIfFirstLogin()
+                } else if (!isAuthenticated) {
+                    FcmTokenManager.unregisterTokenAsync(this)
+                }
+            },
+            onGetFcmTokenInfo = {
+                FcmTokenManager.buildTokenInfoJson(this)
+            },
+            onHasNotificationPermission = {
+                hasPostNotificationsPermission()
+            },
+            onRequestNotificationPermission = {
+                requestNotificationPermissionExplicitly()
+            },
+            onConsumePendingNotificationTap = {
+                val tap = pendingNotificationTap
+                pendingNotificationTap = null
+                if (tap == null) {
+                    ""
+                } else {
+                    JSONObject().apply {
+                        put("route", tap.first)
+                        put("type", tap.second)
+                        if (tap.third > 0) {
+                            put("notificationId", tap.third)
+                        }
+                    }.toString()
+                }
             },
         )
         createdWebView.addJavascriptInterface(createdBridge, "NexinAndroid")
@@ -273,6 +322,18 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        lifecycleScope.launch {
+            FcmTokenManager.tokenFlow.collectLatest { token ->
+                if (!token.isNullOrBlank()) {
+                    bridge?.dispatchFcmToken(
+                        token = token,
+                        deviceId = FcmTokenManager.getDeviceId(this@MainActivity),
+                        appVersion = BuildConfig.VERSION_NAME,
+                    )
+                }
+            }
+        }
+
         setContent {
             val online by networkMonitor.isOnline.collectAsState()
             val showOfflineScreen = (!online && !hasLoadedAnyPage) || (!online && mainFrameFailed) || (mainFrameFailed && !hasLoadedAnyPage)
@@ -331,12 +392,70 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun hasPostNotificationsPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestNotificationPermissionIfFirstLogin() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (hasPostNotificationsPermission()) return
+        val prefs = getSharedPreferences("nexin_fcm_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("asked_notification_permission", false)) {
+            return
+        }
+        prefs.edit().putBoolean("asked_notification_permission", true).apply()
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun requestNotificationPermissionExplicitly() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            bridge?.dispatchNotificationPermissionResult(true)
+            return
+        }
+        if (hasPostNotificationsPermission()) {
+            bridge?.dispatchNotificationPermissionResult(true)
+            return
+        }
+        val prefs = getSharedPreferences("nexin_fcm_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putBoolean("asked_notification_permission", true).apply()
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun extractNotificationTap(sourceIntent: Intent?): Triple<String, String, Int>? {
+        val route = sourceIntent?.getStringExtra(NexinFirebaseMessagingService.EXTRA_FCM_ROUTE)
+            ?.trim()
+            .orEmpty()
+        val type = sourceIntent?.getStringExtra(NexinFirebaseMessagingService.EXTRA_FCM_TYPE)
+            ?.trim()
+            .orEmpty()
+        val notificationId = sourceIntent?.getIntExtra(
+            NexinFirebaseMessagingService.EXTRA_FCM_NOTIFICATION_ID,
+            0,
+        ) ?: 0
+        if (route.isEmpty() && type.isEmpty() && notificationId <= 0) {
+            return null
+        }
+        val resolvedRoute = route.ifEmpty { NotificationChannels.defaultRouteForType(type) }
+        return Triple(resolvedRoute, type, notificationId)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         val deepLinkUrl = intent.dataString
         if (StoreUrlPolicy.isAllowedStoreUrl(deepLinkUrl)) {
             webView?.loadUrl(deepLinkUrl!!)
+        }
+        val tap = extractNotificationTap(intent)
+        if (tap != null) {
+            pendingNotificationTap = tap
+            if (StoreUrlPolicy.isAllowedStoreUrl(webView?.url)) {
+                bridge?.dispatchNotificationTap(tap.first, tap.second, tap.third)
+            }
         }
     }
 
