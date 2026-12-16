@@ -55,8 +55,10 @@ export function AuthView({
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [googleErrorMessage, setGoogleErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const googleCleanupRef = useRef<(() => void) | null>(null);
+  const errorAlertRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -65,9 +67,16 @@ export function AuthView({
     };
   }, []);
 
+  useEffect(() => {
+    if (errorMessage && errorAlertRef.current) {
+      errorAlertRef.current.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+    }
+  }, [errorMessage]);
+
   async function handleGoogleAuth() {
     if (submitting || googleLoading) return;
     setErrorMessage(null);
+    setGoogleErrorMessage(null);
     setSuccessMessage(null);
     setGoogleLoading(true);
     googleCleanupRef.current?.();
@@ -80,6 +89,7 @@ export function AuthView({
       },
       onError: (msg) => {
         setErrorMessage(msg);
+        setGoogleErrorMessage(msg);
       },
       onFinish: () => {
         setGoogleLoading(false);
@@ -90,6 +100,7 @@ export function AuthView({
 
   function switchMode(nextMode: AuthMode) {
     setErrorMessage(null);
+    setGoogleErrorMessage(null);
     setSuccessMessage(null);
     setShowPassword(false);
     if (nextMode === 'signup') {
@@ -342,6 +353,7 @@ export function AuthView({
 
       {errorMessage && (
         <div
+          ref={errorAlertRef}
           role="alert"
           className="mb-4 flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200"
         >
@@ -449,6 +461,16 @@ export function AuthView({
             </span>
             <div className="flex-1 border-t border-[#efe7d4] dark:border-[#d4af37]/15" />
           </div>
+
+          {googleErrorMessage && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs text-red-800 dark:text-red-200"
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{googleErrorMessage}</span>
+            </div>
+          )}
 
           <button
             type="button"
@@ -593,6 +615,16 @@ export function AuthView({
               </span>
               <div className="flex-1 border-t border-[#efe7d4] dark:border-[#d4af37]/15" />
             </div>
+
+            {googleErrorMessage && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-xs text-red-800 dark:text-red-200"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{googleErrorMessage}</span>
+              </div>
+            )}
 
             <button
               type="button"

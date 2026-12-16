@@ -2,6 +2,7 @@ package com.nexin.store.sy.app.bridge
 
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import com.nexin.store.sy.app.auth.NativeGoogleAuthResult
@@ -26,6 +27,15 @@ class NexinAndroidBridge(
     @JavascriptInterface
     fun isOfficialApp(): Boolean {
         return isCurrentOriginTrusted()
+    }
+
+    @JavascriptInterface
+    fun flushCookies() {
+        mainHandler.post {
+            if (StoreUrlPolicy.isAllowedStoreUrl(webView.url)) {
+                CookieManager.getInstance().flush()
+            }
+        }
     }
 
     @JavascriptInterface
@@ -123,10 +133,14 @@ class NexinAndroidBridge(
                     is NativeGoogleAuthResult.Cancelled -> {
                         put("success", false)
                         put("cancelled", true)
+                        put("stage", "credential_manager")
+                        put("errorCode", "CM_CANCELED")
                     }
                     is NativeGoogleAuthResult.Error -> {
                         put("success", false)
                         put("error", result.message)
+                        put("stage", result.stage)
+                        put("errorCode", result.errorCode)
                     }
                 }
             }

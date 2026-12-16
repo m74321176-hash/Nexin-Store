@@ -18,11 +18,10 @@ import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebView
+import android.widget.FrameLayout
 import android.widget.Toast
-import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
-import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -31,7 +30,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -41,9 +39,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.nexin.store.sy.app.auth.GoogleSignInManager
@@ -69,6 +70,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var networkMonitor: NetworkMonitor
     private lateinit var googleSignInManager: GoogleSignInManager
 
+    private var rootContainer: FrameLayout? = null
     private var webView: NexinWebView? = null
     private var swipeRefreshLayout: SwipeRefreshLayout? = null
     private var bridge: NexinAndroidBridge? = null
@@ -112,6 +114,10 @@ class MainActivity : ComponentActivity() {
 
         super.onCreate(savedInstanceState)
 
+        // Use standard system window insets (adjustResize) so IME opening/closing resizes
+        // the native View hierarchy smoothly without Compose AndroidView surface blackouts.
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+
         NotificationChannels.ensureCreated(this)
         networkMonitor = NetworkMonitor(this)
         googleSignInManager = GoogleSignInManager(this)
@@ -126,6 +132,8 @@ class MainActivity : ComponentActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            isFocusable = true
+            isFocusableInTouchMode = true
             configureSecureWebView(this)
         }
 
@@ -177,17 +185,9 @@ class MainActivity : ComponentActivity() {
         createdWebView.addJavascriptInterface(createdBridge, "NexinAndroid")
 
         val createdSwipeRefresh = SwipeRefreshLayout(this).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
-            setColorSchemeColors(
-                if (isDark) 0xFFD4AF37.toInt() else 0xFF9A6F1A.toInt()
-            )
-            setProgressBackgroundColorSchemeColor(
-                if (isDark) 0xFF151310.toInt() else 0xFFFFFFFF.toInt()
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
             )
             setOnChildScrollUpCallback { _, _ ->
                 !createdWebView.isStrictlyAtTop()
@@ -283,9 +283,68 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        val overlayComposeView = ComposeView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            isFocusable = false
+            isFocusableInTouchMode = false
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                val online by networkMonitor.isOnline.collectAsState()
+                val showOfflineScreen =
+                    (!online && !hasLoadedAnyPage) ||
+                        (!online && mainFrameFailed) ||
+                        (mainFrameFailed && !hasLoadedAnyPage)
+
+                NexinTheme {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        if (isPageLoading && pageProgress in 1..99 && !showOfflineScreen) {
+                            LinearProgressIndicator(
+                                progress = { pageProgress / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(2.dp)
+                                    .align(Alignment.TopCenter),
+                                color = NexinColors.LightGoldBright,
+                                trackColor = Color.Transparent,
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = showOfflineScreen,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                        ) {
+                            OfflineScreen(
+                                onRetry = { retryLoadStore() },
+                                isRetrying = isRetryingOffline,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val container = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            fitsSystemWindows = true
+            addView(createdSwipeRefresh)
+            addView(overlayComposeView)
+        }
+
+        rootContainer = container
         webView = createdWebView
         swipeRefreshLayout = createdSwipeRefresh
         bridge = createdBridge
+
+        applyNativeSurfaceThemeColors()
+        setContentView(container)
 
         if (savedInstanceState != null) {
             createdWebView.restoreState(savedInstanceState)
@@ -333,47 +392,28 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
 
-        setContent {
-            val online by networkMonitor.isOnline.collectAsState()
-            val showOfflineScreen = (!online && !hasLoadedAnyPage) || (!online && mainFrameFailed) || (mainFrameFailed && !hasLoadedAnyPage)
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyNativeSurfaceThemeColors(newConfig)
+    }
 
-            NexinTheme {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .safeDrawingPadding(),
-                ) {
-                    AndroidView(
-                        factory = { createdSwipeRefresh },
-                        modifier = Modifier.fillMaxSize(),
-                    )
+    private fun applyNativeSurfaceThemeColors(config: Configuration = resources.configuration) {
+        val isDark = (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val bgColor = if (isDark) 0xFF0A0A09.toInt() else 0xFFFCFBF8.toInt()
+        val accentColor = if (isDark) 0xFFD4AF37.toInt() else 0xFF9A6F1A.toInt()
+        val spinnerBg = if (isDark) 0xFF151310.toInt() else 0xFFFFFFFF.toInt()
 
-                    if (isPageLoading && pageProgress in 1..99 && !showOfflineScreen) {
-                        LinearProgressIndicator(
-                            progress = { pageProgress / 100f },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.dp)
-                                .align(Alignment.TopCenter),
-                            color = NexinColors.LightGoldBright,
-                            trackColor = Color.Transparent,
-                        )
-                    }
-
-                    AnimatedVisibility(
-                        visible = showOfflineScreen,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
-                    ) {
-                        OfflineScreen(
-                            onRetry = { retryLoadStore() },
-                            isRetrying = isRetryingOffline,
-                        )
-                    }
-                }
-            }
+        window.decorView.setBackgroundColor(bgColor)
+        rootContainer?.setBackgroundColor(bgColor)
+        swipeRefreshLayout?.apply {
+            setBackgroundColor(bgColor)
+            setColorSchemeColors(accentColor)
+            setProgressBackgroundColorSchemeColor(spinnerBg)
         }
+        webView?.setBackgroundColor(bgColor)
     }
 
     private fun retryLoadStore() {
@@ -494,6 +534,7 @@ class MainActivity : ComponentActivity() {
             stopLoading()
             destroy()
         }
+        rootContainer = null
         webView = null
         swipeRefreshLayout = null
         bridge = null

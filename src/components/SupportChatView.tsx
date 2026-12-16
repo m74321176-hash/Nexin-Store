@@ -427,7 +427,7 @@ export function SupportChatView({
           </div>
         )}
 
-        <div className="mt-4 flex-1 flex flex-col rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] overflow-hidden min-h-[380px] max-h-[calc(100vh-260px)]">
+        <div className="mt-4 flex-1 flex flex-col rounded-2xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] overflow-hidden min-h-[200px] max-h-[calc(100vh-260px)]">
           <div className="flex-1 overflow-y-auto px-4 py-5 space-y-3">
             {loading ? (
               <div className="h-full flex items-center justify-center py-12">

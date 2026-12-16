@@ -478,6 +478,38 @@ export default function App() {
   }, [user]);
 
   useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let timerId: number | null = null;
+    const handleFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (
+        !(target instanceof HTMLInputElement) &&
+        !(target instanceof HTMLTextAreaElement) &&
+        !(target instanceof HTMLSelectElement)
+      ) {
+        return;
+      }
+      if (!isOfficialApp && window.innerWidth > 1024) return;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (document.activeElement === target) {
+          target.scrollIntoView({block: 'nearest', behavior: 'smooth'});
+        }
+      }, 280);
+    };
+    document.addEventListener('focusin', handleFocusIn);
+    return () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+      document.removeEventListener('focusin', handleFocusIn);
+    };
+  }, [isOfficialApp]);
+
+  useEffect(() => {
     if (isAdminRoute || !isOfficialApp || !user || user.usernameRequired || !authToken) {
       if (!user) {
         lastSyncedFcmKeyRef.current = null;
@@ -629,7 +661,13 @@ export default function App() {
           err instanceof ApiError &&
           (err.status === 401 || err.status === 403)
         ) {
-          clearClientSessionState(err.status === 403 ? err.message : undefined);
+          clearClientSessionState(
+            err.status === 403
+              ? err.message
+              : manualAuthRef.current
+                ? 'تعذر تثبيت جلسة الحساب، يرجى إعادة المحاولة.'
+                : undefined,
+          );
         }
       }
     },
@@ -1041,7 +1079,7 @@ export default function App() {
         )}
       </header>
 
-      <main className="relative flex-1 flex flex-col w-full overflow-hidden">
+      <main className="relative flex-1 flex flex-col w-full overflow-x-clip">
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_55%_45%_at_50%_50%,rgba(200,155,60,0.09),transparent_70%)] dark:bg-[radial-gradient(ellipse_55%_45%_at_50%_50%,rgba(212,175,55,0.11),transparent_70%)]"

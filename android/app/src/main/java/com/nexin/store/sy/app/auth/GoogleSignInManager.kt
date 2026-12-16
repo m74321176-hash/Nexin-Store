@@ -1,13 +1,16 @@
 package com.nexin.store.sy.app.auth
 
 import android.app.Activity
+import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.GetCredentialResponse
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
 import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -28,8 +31,22 @@ sealed class NativeGoogleAuthResult {
     data class LoginSuccess(val exchangeCode: String) : NativeGoogleAuthResult()
     data object LinkSuccess : NativeGoogleAuthResult()
     data object Cancelled : NativeGoogleAuthResult()
-    data class Error(val message: String) : NativeGoogleAuthResult()
+    data class Error(
+        val message: String,
+        val stage: String = "unknown",
+        val errorCode: String = "UNKNOWN",
+    ) : NativeGoogleAuthResult()
 }
+
+private class BackendAuthException(
+    message: String,
+    val errorCode: String,
+) : IOException(message)
+
+private class ConfigAuthException(
+    message: String,
+    val errorCode: String,
+) : IOException(message)
 
 class GoogleSignInManager(private val activity: Activity) {
 
@@ -38,8 +55,7 @@ class GoogleSignInManager(private val activity: Activity) {
     }
 
     @Volatile
-    private var cachedWebClientId: String? =
-        BuildConfig.GOOGLE_WEB_CLIENT_ID.trim().takeIf { it.isNotEmpty() }
+    private var serverVerifiedWebClientId: String? = null
 
     suspend fun authenticate(
         intent: String,
@@ -47,47 +63,92 @@ class GoogleSignInManager(private val activity: Activity) {
     ): NativeGoogleAuthResult {
         val normalizedIntent = if (intent == "link") "link" else "login"
         if (normalizedIntent == "link" && linkTicket.isBlank()) {
-            return NativeGoogleAuthResult.Error("جلسة ربط حساب Google غير صالحة.")
+            Log.w(TAG, "stage=init code=LINK_TICKET_EMPTY")
+            return NativeGoogleAuthResult.Error(
+                message = "جلسة ربط حساب Google غير صالحة.",
+                stage = "init",
+                errorCode = "LINK_TICKET_EMPTY",
+            )
         }
 
         val webClientId = try {
             resolveWebClientId()
-        } catch (e: Exception) {
+        } catch (e: ConfigAuthException) {
+            Log.w(TAG, "stage=config code=${e.errorCode}")
             return NativeGoogleAuthResult.Error(
-                e.message ?: "تعذر جلب إعدادات تسجيل الدخول عبر Google من الخادم."
+                message = e.message ?: "تعذر جلب إعدادات تسجيل الدخول عبر Google من الخادم.",
+                stage = "config",
+                errorCode = e.errorCode,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "stage=config code=CONFIG_FETCH_ERROR")
+            return NativeGoogleAuthResult.Error(
+                message = e.message ?: "تعذر جلب إعدادات تسجيل الدخول عبر Google من الخادم.",
+                stage = "config",
+                errorCode = "CONFIG_FETCH_ERROR",
             )
         }
 
         if (webClientId.isBlank()) {
+            Log.w(TAG, "stage=config code=WEB_CLIENT_ID_EMPTY")
             return NativeGoogleAuthResult.Error(
-                "تسجيل الدخول عبر Google غير مفعّل بعد على الخادم."
+                message = "تسجيل الدخول عبر Google غير مفعّل بعد على الخادم.",
+                stage = "config",
+                errorCode = "WEB_CLIENT_ID_EMPTY",
             )
         }
 
         val nonce = generateNonce()
+        val lastAttemptStartMs = longArrayOf(SystemClock.elapsedRealtime())
 
         val credentialResponse = try {
-            requestGoogleCredential(webClientId, nonce)
-        } catch (_: GetCredentialCancellationException) {
+            requestGoogleCredential(webClientId, nonce, lastAttemptStartMs)
+        } catch (e: GetCredentialCancellationException) {
+            val elapsedMs = SystemClock.elapsedRealtime() - lastAttemptStartMs[0]
+            val rawDetail = "${e.type} ${e.errorMessage ?: ""} ${e.message ?: ""}".lowercase()
+            Log.w(TAG, "stage=credential_manager code=CM_CANCELED elapsedMs=$elapsedMs")
+            if (elapsedMs < 280L || rawDetail.contains("developer") || rawDetail.contains("10:") || rawDetail.contains("28444")) {
+                return NativeGoogleAuthResult.Error(
+                    message = "تعذر فتح نافذة اختيار حساب Google على الجهاز. تأكد من تفعيل خدمات Google Play وتسجيل بصمة SHA-1 لشهادة التطبيق.",
+                    stage = "credential_manager",
+                    errorCode = "CM_ABORTED_FAST",
+                )
+            }
             return NativeGoogleAuthResult.Cancelled
-        } catch (_: NoCredentialException) {
+        } catch (e: NoCredentialException) {
+            val code = classifyCredentialExceptionCode(e)
+            Log.w(TAG, "stage=credential_manager code=$code")
             return NativeGoogleAuthResult.Error(
-                "لم يتم العثور على حساب Google مؤهل على الجهاز. أضف حساب Google في إعدادات الجهاز ثم أعد المحاولة."
+                message = mapCredentialExceptionMessage(e, code),
+                stage = "credential_manager",
+                errorCode = code,
             )
         } catch (e: GetCredentialException) {
+            val code = classifyCredentialExceptionCode(e)
+            Log.w(TAG, "stage=credential_manager code=$code")
             return NativeGoogleAuthResult.Error(
-                mapCredentialExceptionMessage(e)
+                message = mapCredentialExceptionMessage(e, code),
+                stage = "credential_manager",
+                errorCode = code,
             )
-        } catch (e: Exception) {
+        } catch (_: Exception) {
+            Log.w(TAG, "stage=credential_manager code=CM_UNEXPECTED")
             return NativeGoogleAuthResult.Error(
-                "تعذر إتمام اختيار حساب Google، يرجى المحاولة مجدداً."
+                message = "تعذر إتمام اختيار حساب Google، يرجى المحاولة مجدداً.",
+                stage = "credential_manager",
+                errorCode = "CM_UNEXPECTED",
             )
         }
 
         val idToken = extractIdToken(credentialResponse)
-            ?: return NativeGoogleAuthResult.Error(
-                "تعذر قراءة بيانات المصادقة من حساب Google المختار."
-            )
+            ?: run {
+                Log.w(TAG, "stage=id_token_extract code=TOKEN_PARSE_EMPTY")
+                return NativeGoogleAuthResult.Error(
+                    message = "تعذر قراءة بيانات المصادقة من حساب Google المختار.",
+                    stage = "id_token_extract",
+                    errorCode = "TOKEN_PARSE_EMPTY",
+                )
+            }
 
         return try {
             withContext(Dispatchers.IO) {
@@ -99,9 +160,19 @@ class GoogleSignInManager(private val activity: Activity) {
                     NativeGoogleAuthResult.LoginSuccess(exchangeCode)
                 }
             }
-        } catch (e: Exception) {
+        } catch (e: BackendAuthException) {
+            Log.w(TAG, "stage=backend_verify code=${e.errorCode}")
             NativeGoogleAuthResult.Error(
-                e.message ?: "تعذر التحقق من حساب Google مع الخادم."
+                message = e.message ?: "تعذر التحقق من حساب Google مع الخادم.",
+                stage = "backend_verify",
+                errorCode = e.errorCode,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "stage=backend_verify code=BACKEND_NETWORK_ERROR")
+            NativeGoogleAuthResult.Error(
+                message = e.message ?: "تعذر الاتصال بالخادم للتحقق من حساب Google.",
+                stage = "backend_verify",
+                errorCode = "BACKEND_NETWORK_ERROR",
             )
         }
     }
@@ -109,6 +180,7 @@ class GoogleSignInManager(private val activity: Activity) {
     private suspend fun requestGoogleCredential(
         webClientId: String,
         nonce: String,
+        lastAttemptStartMs: LongArray,
     ): GetCredentialResponse {
         val googleIdOption = GetGoogleIdOption.Builder()
             .setFilterByAuthorizedAccounts(false)
@@ -121,12 +193,34 @@ class GoogleSignInManager(private val activity: Activity) {
             .addCredentialOption(googleIdOption)
             .build()
 
+        lastAttemptStartMs[0] = SystemClock.elapsedRealtime()
         return try {
             credentialManager.getCredential(
                 context = activity,
                 request = primaryRequest,
             )
-        } catch (primaryError: NoCredentialException) {
+        } catch (cancelError: GetCredentialCancellationException) {
+            val primaryElapsedMs = SystemClock.elapsedRealtime() - lastAttemptStartMs[0]
+            val rawDetail = "${cancelError.type} ${cancelError.errorMessage ?: ""} ${cancelError.message ?: ""}".lowercase()
+            val shouldFallback = primaryElapsedMs < 280L ||
+                rawDetail.contains("developer") ||
+                rawDetail.contains("10:") ||
+                rawDetail.contains("28444")
+            if (!shouldFallback) {
+                throw cancelError
+            }
+            val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(webClientId)
+                .setNonce(nonce)
+                .build()
+            val fallbackRequest = GetCredentialRequest.Builder()
+                .addCredentialOption(signInWithGoogleOption)
+                .build()
+            lastAttemptStartMs[0] = SystemClock.elapsedRealtime()
+            credentialManager.getCredential(
+                context = activity,
+                request = fallbackRequest,
+            )
+        } catch (_: GetCredentialException) {
             val signInWithGoogleOption = GetSignInWithGoogleOption.Builder(webClientId)
                 .setNonce(nonce)
                 .build()
@@ -135,6 +229,7 @@ class GoogleSignInManager(private val activity: Activity) {
                 .addCredentialOption(signInWithGoogleOption)
                 .build()
 
+            lastAttemptStartMs[0] = SystemClock.elapsedRealtime()
             credentialManager.getCredential(
                 context = activity,
                 request = fallbackRequest,
@@ -157,7 +252,9 @@ class GoogleSignInManager(private val activity: Activity) {
     }
 
     private suspend fun resolveWebClientId(): String {
-        cachedWebClientId?.let { if (it.isNotBlank()) return it }
+        serverVerifiedWebClientId?.let { if (it.isNotBlank()) return it }
+
+        val buildConfigFallback = BuildConfig.GOOGLE_WEB_CLIENT_ID.trim()
 
         return withContext(Dispatchers.IO) {
             val url = URL("${StoreUrlPolicy.BASE_URL}/api/auth/google/client-config")
@@ -172,16 +269,35 @@ class GoogleSignInManager(private val activity: Activity) {
                 val statusCode = conn.responseCode
                 val bodyText = readResponseBody(conn, statusCode)
                 if (statusCode !in 200..299) {
-                    throw IOException("تعذر تحميل إعدادات Google من الخادم.")
+                    if (buildConfigFallback.isNotEmpty()) {
+                        return@withContext buildConfigFallback
+                    }
+                    throw ConfigAuthException(
+                        message = "تعذر تحميل إعدادات Google من الخادم.",
+                        errorCode = "CONFIG_HTTP_$statusCode",
+                    )
                 }
                 val json = JSONObject(bodyText)
                 val configured = json.optBoolean("configured", false)
                 val clientId = json.optString("webClientId", "").trim()
                 if (!configured || clientId.isEmpty()) {
-                    throw IllegalStateException("تسجيل الدخول عبر Google غير مفعّل على الخادم.")
+                    throw ConfigAuthException(
+                        message = "تسجيل الدخول عبر Google غير مفعّل على الخادم.",
+                        errorCode = "SERVER_GOOGLE_DISABLED",
+                    )
                 }
-                cachedWebClientId = clientId
+                serverVerifiedWebClientId = clientId
                 clientId
+            } catch (e: ConfigAuthException) {
+                throw e
+            } catch (e: Exception) {
+                if (buildConfigFallback.isNotEmpty()) {
+                    return@withContext buildConfigFallback
+                }
+                throw ConfigAuthException(
+                    message = "تعذر الاتصال بالخادم لجلب إعدادات Google.",
+                    errorCode = "CONFIG_NETWORK_ERROR",
+                )
             } finally {
                 conn.disconnect()
             }
@@ -199,7 +315,10 @@ class GoogleSignInManager(private val activity: Activity) {
         )
         val exchangeCode = responseJson.optString("exchangeCode", "").trim()
         if (exchangeCode.isEmpty()) {
-            throw IOException("استجابة الخادم لا تحتوي على رمز جلسة صالح.")
+            throw BackendAuthException(
+                message = "استجابة الخادم لا تحتوي على رمز جلسة صالح.",
+                errorCode = "EXCHANGE_CODE_MISSING",
+            )
         }
         return exchangeCode
     }
@@ -219,7 +338,10 @@ class GoogleSignInManager(private val activity: Activity) {
             body = payload,
         )
         if (!responseJson.optBoolean("ok", false)) {
-            throw IOException("تعذر تأكيد ربط حساب Google على الخادم.")
+            throw BackendAuthException(
+                message = "تعذر تأكيد ربط حساب Google على الخادم.",
+                errorCode = "LINK_CONFIRM_FAILED",
+            )
         }
     }
 
@@ -250,10 +372,17 @@ class GoogleSignInManager(private val activity: Activity) {
 
             if (statusCode !in 200..299) {
                 val serverError = parsed.optString("error", "").trim()
-                throw IOException(
-                    serverError.ifEmpty {
+                val serverCode = parsed.optString("code", "").trim()
+                val code = if (serverCode.isNotEmpty()) {
+                    "BACKEND_${statusCode}_$serverCode"
+                } else {
+                    "BACKEND_HTTP_$statusCode"
+                }
+                throw BackendAuthException(
+                    message = serverError.ifEmpty {
                         "تعذر إتمام المصادقة عبر Google على الخادم."
-                    }
+                    },
+                    errorCode = code,
                 )
             }
 
@@ -277,15 +406,51 @@ class GoogleSignInManager(private val activity: Activity) {
         )
     }
 
-    private fun mapCredentialExceptionMessage(e: GetCredentialException): String {
-        val raw = e.message?.lowercase() ?: ""
+    private fun classifyCredentialExceptionCode(e: GetCredentialException): String {
+        val raw = "${e.type} ${e.errorMessage ?: ""} ${e.message ?: ""}".lowercase()
         return when {
-            raw.contains("developer_error") || raw.contains("10:") ->
-                "إعدادات تسجيل الدخول عبر Google للتطبيق غير مكتملة (تأكد من تسجيل بصمة SHA-1 ومعرّف التطبيق)."
-            raw.contains("network") ->
-                "تعذر الاتصال بخدمات Google، تحقق من اتصال الإنترنت وحاول مجدداً."
+            raw.contains("developer_error") || raw.contains("28444") || raw.contains("10:") || raw.contains("[10]") ->
+                "CM_DEV_ERROR_10"
+            raw.contains("16:") || raw.contains("[16]") || raw.contains("reauth") ->
+                "CM_REAUTH_16"
+            raw.contains("network") || raw.contains("7:") || raw.contains("[7]") ->
+                "CM_NETWORK_7"
+            e is GetCredentialProviderConfigurationException ->
+                "CM_PROVIDER_CONFIG"
+            e is NoCredentialException ->
+                "CM_NO_CREDENTIAL"
             else ->
-                "تعذر إكمال تسجيل الدخول عبر Google، يرجى المحاولة مجدداً."
+                "CM_GET_CREDENTIAL"
         }
+    }
+
+    private fun mapCredentialExceptionMessage(
+        e: GetCredentialException,
+        code: String,
+    ): String {
+        return when (code) {
+            "CM_DEV_ERROR_10" ->
+                "إعدادات تسجيل الدخول عبر Google للتطبيق غير مكتملة (تأكد من تسجيل بصمة SHA-1 لشهادة التوقيع ومعرّف التطبيق com.nexin.store.sy.app في Google Cloud Console)."
+            "CM_REAUTH_16" ->
+                "تعذر توثيق حساب Google من خدمات Google Play على هذا الجهاز (تأكد من مطابقة بصمة SHA-1 للشهادة ومن تحديث خدمات Google Play)."
+            "CM_NETWORK_7" ->
+                "تعذر الاتصال بخدمات Google، تحقق من اتصال الإنترنت وحاول مجدداً."
+            "CM_PROVIDER_CONFIG" ->
+                "مزود تسجيل الدخول عبر Google غير متاح على هذا الجهاز أو خدمات Google Play بحاجة للتحديث."
+            "CM_NO_CREDENTIAL" ->
+                "لم يتم العثور على حساب Google مؤهل على الجهاز، أو أن بصمة SHA-1 للتطبيق غير مسجلة في Google Cloud Console."
+            else -> {
+                val hint = e.errorMessage?.toString()?.trim().orEmpty()
+                if (hint.isNotEmpty() && hint.length <= 120 && !hint.contains("token", ignoreCase = true)) {
+                    "تعذر إكمال تسجيل الدخول عبر Google، يرجى المحاولة مجدداً."
+                } else {
+                    "تعذر إكمال تسجيل الدخول عبر Google، يرجى المحاولة مجدداً."
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "NexinGoogleSignIn"
     }
 }

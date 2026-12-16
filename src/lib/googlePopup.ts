@@ -20,6 +20,19 @@ export function isOfficialAndroidApp(): boolean {
   }
 }
 
+export function formatNativeAuthError(
+  baseMessage: string,
+  stage?: string,
+  errorCode?: string,
+): string {
+  const cleanMsg = baseMessage.trim() || 'تعذر إتمام المصادقة عبر Google';
+  const tags = [stage?.trim(), errorCode?.trim()].filter(
+    (part): part is string => Boolean(part),
+  );
+  if (tags.length === 0) return cleanMsg;
+  return `${cleanMsg} [${tags.join(':')}]`;
+}
+
 async function runNativeAndroidGoogleAuth(options: {
   intent: 'login' | 'link';
   token?: string | null;
@@ -35,11 +48,15 @@ async function runNativeAndroidGoogleAuth(options: {
     }
   };
 
-  const finishWithError = (message: string) => {
+  const finishWithError = (
+    message: string,
+    stage?: string,
+    errorCode?: string,
+  ) => {
     if (!active) return;
     active = false;
     cleanup();
-    options.onError(message);
+    options.onError(formatNativeAuthError(message, stage, errorCode));
     options.onFinish?.();
   };
 
@@ -62,38 +79,108 @@ async function runNativeAndroidGoogleAuth(options: {
       } else {
         finishWithError(
           payload.error?.trim() || 'تعذر إتمام المصادقة عبر Google',
+          payload.stage,
+          payload.errorCode,
         );
       }
       return;
     }
 
-    try {
-      if (options.intent === 'login') {
-        const exchangeCode = payload.exchangeCode?.trim();
-        if (!exchangeCode) {
-          finishWithError('تعذر استلام رمز الجلسة من التطبيق.');
-          return;
-        }
-        await exchangeNativeGoogleSession(exchangeCode);
-        const sessionRes = await fetchCurrentSession();
-        if (!active) return;
-        if (!sessionRes.user) {
-          finishWithError(
-            'تعذر التحقق من الجلسة داخل الموقع بعد تسجيل الدخول عبر Google.',
-          );
-          return;
-        }
-        active = false;
-        cleanup();
-        await options.onSuccess(sessionRes.user);
-        options.onFinish?.();
+    if (options.intent === 'login') {
+      const exchangeCode = payload.exchangeCode?.trim();
+      if (!exchangeCode) {
+        finishWithError(
+          'تعذر استلام رمز الجلسة من التطبيق.',
+          'exchange_code',
+          'EXCHANGE_EMPTY',
+        );
         return;
       }
 
+      let exchangeResult: {ok: boolean; user: UserProfile};
+      try {
+        exchangeResult = await exchangeNativeGoogleSession(exchangeCode);
+      } catch (err) {
+        const apiCode =
+          err && typeof err === 'object' && 'code' in err && (err as {code?: unknown}).code
+            ? String((err as {code?: unknown}).code)
+            : '';
+        const httpCode =
+          err && typeof err === 'object' && 'status' in err
+            ? `HTTP_${String((err as {status?: unknown}).status ?? 'ERR')}`
+            : 'SESSION_EXCHANGE_ERR';
+        finishWithError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'تعذر إنشاء جلسة الدخول عبر Google.',
+          'session_exchange',
+          apiCode || httpCode,
+        );
+        return;
+      }
+
+      try {
+        window.NexinAndroid?.flushCookies?.();
+      } catch {
+        // Ignore bridge flush error
+      }
+
+      let verifiedUser: UserProfile | null = null;
+      try {
+        const sessionRes = await fetchCurrentSession();
+        verifiedUser = sessionRes.user ?? null;
+      } catch {
+        // Give WebView CookieManager a brief moment to commit HttpOnly cookies and retry once
+        await new Promise((resolve) => window.setTimeout(resolve, 150));
+        try {
+          window.NexinAndroid?.flushCookies?.();
+        } catch {
+          // Ignore
+        }
+        try {
+          const retryRes = await fetchCurrentSession();
+          verifiedUser = retryRes.user ?? null;
+        } catch (retryErr) {
+          finishWithError(
+            retryErr instanceof Error && retryErr.message
+              ? retryErr.message
+              : 'تعذر تثبيت ملفات تعريف الارتباط للجلسة داخل التطبيق.',
+            'session_cookie',
+            retryErr && typeof retryErr === 'object' && 'status' in retryErr
+              ? `COOKIE_HTTP_${String((retryErr as {status?: unknown}).status ?? 'ERR')}`
+              : 'COOKIE_CHECK_FAILED',
+          );
+          return;
+        }
+      }
+
+      if (!active) return;
+      const finalUser = verifiedUser ?? exchangeResult.user;
+      if (!finalUser) {
+        finishWithError(
+          'تعذر التحقق من الجلسة داخل الموقع بعد تسجيل الدخول عبر Google.',
+          'session_cookie',
+          'USER_MISSING',
+        );
+        return;
+      }
+
+      active = false;
+      cleanup();
+      await options.onSuccess(finalUser);
+      options.onFinish?.();
+      return;
+    }
+
+    try {
       const sessionRes = await fetchCurrentSession();
       if (!active) return;
       if (!sessionRes.user?.hasGoogle) {
-        finishWithError('لم يتم تأكيد ربط حساب Google على الخادم.');
+        finishWithError(
+          'لم يتم تأكيد ربط حساب Google على الخادم.',
+          'link_verify',
+          'LINK_NOT_CONFIRMED',
+        );
         return;
       }
       active = false;
@@ -105,6 +192,8 @@ async function runNativeAndroidGoogleAuth(options: {
         err instanceof Error && err.message
           ? err.message
           : 'تعذر إكمال التحقق من الجلسة داخل الموقع.',
+        'link_verify',
+        'LINK_SESSION_ERR',
       );
     }
   };

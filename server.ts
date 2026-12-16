@@ -23,6 +23,7 @@ import {
   exchangeGoogleCodeForProfile,
   extractGoogleStateNonceCookie,
   getGoogleOAuthConfig,
+  GoogleNativeVerifyError,
   getGoogleRedirectUri,
   renderGoogleOAuthCallbackHtml,
   setGoogleStateNonceCookie,
@@ -8050,7 +8051,9 @@ async function startServer() {
     try {
       const {clientId} = getGoogleOAuthConfig();
       if (!clientId) {
+        console.warn('[GoogleNativeAuth] stage=native_verify code=GOOGLE_CONFIG_MISSING');
         res.status(500).json({
+          code: 'GOOGLE_CONFIG_MISSING',
           error:
             'تسجيل الدخول عبر Google غير مفعّل بعد. يرجى ضبط GOOGLE_CLIENT_ID في إعدادات الخادم.',
         });
@@ -8065,7 +8068,11 @@ async function startServer() {
           : undefined;
 
       if (!idToken || idToken.length > 8192 || idToken.split('.').length !== 3) {
-        res.status(400).json({error: 'رمز هوية Google غير صالح.'});
+        console.warn('[GoogleNativeAuth] stage=native_verify code=MALFORMED_ID_TOKEN');
+        res.status(400).json({
+          code: 'MALFORMED_ID_TOKEN',
+          error: 'رمز هوية Google غير صالح.',
+        });
         return;
       }
 
@@ -8077,7 +8084,13 @@ async function startServer() {
           expectedNonce,
         });
       } catch (verifyErr) {
+        const errCode =
+          verifyErr instanceof GoogleNativeVerifyError
+            ? verifyErr.code
+            : 'ID_TOKEN_VERIFY_FAILED';
+        console.warn(`[GoogleNativeAuth] stage=native_verify code=${errCode}`);
         res.status(401).json({
+          code: errCode,
           error:
             verifyErr instanceof Error && verifyErr.message
               ? verifyErr.message
@@ -8241,7 +8254,8 @@ async function startServer() {
   app.post('/api/auth/google/native/session', async (req, res, next) => {
     try {
       if (!hasValidCookieMutationOrigin(req)) {
-        res.status(403).json({error: 'طلب غير مصرح به'});
+        console.warn('[GoogleNativeAuth] stage=native_session code=ORIGIN_FORBIDDEN');
+        res.status(403).json({code: 'ORIGIN_FORBIDDEN', error: 'طلب غير مصرح به'});
         return;
       }
 
@@ -8250,7 +8264,11 @@ async function startServer() {
           ? req.body.exchangeCode.trim()
           : '';
       if (!exchangeCode || exchangeCode.length < 32 || exchangeCode.length > 256) {
-        res.status(400).json({error: 'رمز جلسة الدخول غير صالح.'});
+        console.warn('[GoogleNativeAuth] stage=native_session code=EXCHANGE_FORMAT_INVALID');
+        res.status(400).json({
+          code: 'EXCHANGE_FORMAT_INVALID',
+          error: 'رمز جلسة الدخول غير صالح.',
+        });
         return;
       }
 
@@ -8330,17 +8348,22 @@ async function startServer() {
       });
 
       if (outcome.status === 'invalid') {
+        console.warn('[GoogleNativeAuth] stage=native_session code=EXCHANGE_CODE_INVALID');
         res.status(401).json({
+          code: 'EXCHANGE_CODE_INVALID',
           error: 'انتهت صلاحية رمز تسجيل الدخول أو تم استخدامه مسبقاً.',
         });
         return;
       }
       if (outcome.status === 'banned') {
-        res.status(403).json({error: outcome.message});
+        console.warn('[GoogleNativeAuth] stage=native_session code=USER_BANNED');
+        res.status(403).json({code: 'USER_BANNED', error: outcome.message});
         return;
       }
       if (outcome.status === 'maintenance') {
+        console.warn('[GoogleNativeAuth] stage=native_session code=MAINTENANCE_ACTIVE');
         res.status(503).json({
+          code: 'MAINTENANCE_ACTIVE',
           error: outcome.message,
           maintenance: true,
           maintenanceMessage: outcome.message,
@@ -8435,7 +8458,13 @@ async function startServer() {
           expectedNonce,
         });
       } catch (verifyErr) {
+        const errCode =
+          verifyErr instanceof GoogleNativeVerifyError
+            ? verifyErr.code
+            : 'ID_TOKEN_VERIFY_FAILED';
+        console.warn(`[GoogleNativeAuth] stage=native_link code=${errCode}`);
         res.status(401).json({
+          code: errCode,
           error:
             verifyErr instanceof Error && verifyErr.message
               ? verifyErr.message

@@ -482,6 +482,8 @@ export interface NativeGoogleAuthResultPayload {
   intent: 'login' | 'link';
   exchangeCode?: string;
   error?: string;
+  stage?: string;
+  errorCode?: string;
   cancelled?: boolean;
 }
 
@@ -499,6 +501,7 @@ export interface NativeNotificationTapPayload {
 
 export interface NexinAndroidBridge {
   isOfficialApp?: () => boolean;
+  flushCookies?: () => void;
   requestGoogleSignIn?: (intent: 'login' | 'link', linkTicket: string) => void;
   syncAuthState?: (
     isAuthenticated: boolean,

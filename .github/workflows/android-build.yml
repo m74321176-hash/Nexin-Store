@@ -222,7 +222,7 @@ jobs:
           set -euo pipefail
           RELEASE_DIR="android/app/build/outputs/apk/release"
           RAW_APK="$RELEASE_DIR/app-release.apk"
-          FINAL_APK="$RELEASE_DIR/NEXIN-STORE-v1.5.0-release.apk"
+          FINAL_APK="$RELEASE_DIR/NEXIN-STORE-v1.5.1-release.apk"
 
           if [ ! -f "$RAW_APK" ]; then
             echo "::error::Expected signed release APK not found at $RAW_APK"
@@ -247,11 +247,11 @@ jobs:
             echo "::error::Unexpected package name in APK badging."
             exit 1
           }
-          echo "$BADGING_OUTPUT" | grep -q "versionCode='1'" || {
+          echo "$BADGING_OUTPUT" | grep -q "versionCode='2'" || {
             echo "::error::Unexpected versionCode in APK badging."
             exit 1
           }
-          echo "$BADGING_OUTPUT" | grep -q "versionName='1.5.0'" || {
+          echo "$BADGING_OUTPUT" | grep -q "versionName='1.5.1'" || {
             echo "::error::Unexpected versionName in APK badging."
             exit 1
           }
@@ -266,9 +266,9 @@ jobs:
           {
             echo "## NEXIN STORE Release APK"
             echo ""
-            echo "- **File**: \`NEXIN-STORE-v1.5.0-release.apk\`"
+            echo "- **File**: \`NEXIN-STORE-v1.5.1-release.apk\`"
             echo "- **Application ID**: \`com.nexin.store.sy.app\`"
-            echo "- **Version**: \`1.5.0\` (versionCode \`1\`)"
+            echo "- **Version**: \`1.5.1\` (versionCode \`2\`)"
             echo "- **Size**: \`${APK_SIZE} bytes\`"
             echo "- **SHA-256**: \`${APK_SHA256}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -277,7 +277,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: NEXIN-STORE-release-apk
-          path: android/app/build/outputs/apk/release/NEXIN-STORE-v1.5.0-release.apk
+          path: android/app/build/outputs/apk/release/NEXIN-STORE-v1.5.1-release.apk
           if-no-files-found: error
           retention-days: 30
 

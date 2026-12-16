@@ -149,12 +149,19 @@ export function refreshAuthSession(): Promise<boolean> {
 export class ApiError extends Error {
   status: number;
   maintenance?: boolean;
+  code?: string;
 
-  constructor(message: string, status: number, maintenance?: boolean) {
+  constructor(
+    message: string,
+    status: number,
+    maintenance?: boolean,
+    code?: string,
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.maintenance = maintenance;
+    this.code = code;
   }
 }
 
@@ -189,6 +196,7 @@ async function requestJson<T>(
 
   const data = (await response.json().catch(() => ({}))) as {
     error?: string;
+    code?: string;
     maintenance?: boolean;
     maintenanceMessage?: string;
   } & T;
@@ -225,6 +233,7 @@ async function requestJson<T>(
       data.error || 'تعذر إتمام الطلب، يرجى المحاولة لاحقاً',
       response.status,
       Boolean(data.maintenance),
+      typeof data.code === 'string' ? data.code : undefined,
     );
   }
 

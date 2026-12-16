@@ -17,6 +17,8 @@
     -webkit-text-size-adjust: 100%;
     text-size-adjust: 100%;
     touch-action: pan-x pan-y;
+    scroll-padding-top: 72px;
+    scroll-padding-bottom: 88px;
   }
 
   html.dark {

@@ -364,6 +364,16 @@ function getNativeOAuthClient(clientId: string): OAuth2Client {
   return client;
 }
 
+export class GoogleNativeVerifyError extends Error {
+  code: string;
+
+  constructor(message: string, code: string) {
+    super(message);
+    this.name = 'GoogleNativeVerifyError';
+    this.code = code;
+  }
+}
+
 export async function verifyGoogleNativeIdToken(params: {
   idToken: string;
   clientId: string;
@@ -380,31 +390,49 @@ export async function verifyGoogleNativeIdToken(params: {
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message.toLowerCase() : '';
     if (rawMsg.includes('expired') || rawMsg.includes('too late')) {
-      throw new Error('انتهت صلاحية رمز التحقق من Google، يرجى المحاولة مجدداً.');
+      throw new GoogleNativeVerifyError(
+        'انتهت صلاحية رمز التحقق من Google، يرجى المحاولة مجدداً.',
+        'ID_TOKEN_EXPIRED',
+      );
     }
     if (rawMsg.includes('audience') || rawMsg.includes('recipient')) {
-      throw new Error('معرّف تطبيق Google غير مطابق لإعدادات الخادم.');
+      throw new GoogleNativeVerifyError(
+        'معرّف تطبيق Google غير مطابق لإعدادات الخادم.',
+        'AUDIENCE_MISMATCH',
+      );
     }
-    throw new Error('تعذر التحقق من صحة هوية Google، يرجى المحاولة مجدداً.');
+    throw new GoogleNativeVerifyError(
+      'تعذر التحقق من صحة هوية Google، يرجى المحاولة مجدداً.',
+      'ID_TOKEN_INVALID',
+    );
   }
 
   const payload = ticket.getPayload();
   if (!payload) {
-    throw new Error('تعذر قراءة بيانات هوية Google.');
+    throw new GoogleNativeVerifyError(
+      'تعذر قراءة بيانات هوية Google.',
+      'ID_TOKEN_EMPTY_PAYLOAD',
+    );
   }
 
   const audMatches = Array.isArray(payload.aud)
     ? payload.aud.includes(params.clientId)
     : payload.aud === params.clientId;
   if (!audMatches) {
-    throw new Error('معرّف تطبيق Google غير مطابق لإعدادات الخادم.');
+    throw new GoogleNativeVerifyError(
+      'معرّف تطبيق Google غير مطابق لإعدادات الخادم.',
+      'AUDIENCE_MISMATCH',
+    );
   }
 
   if (
     payload.iss !== 'https://accounts.google.com' &&
     payload.iss !== 'accounts.google.com'
   ) {
-    throw new Error('مصدر رمز Google غير موثوق.');
+    throw new GoogleNativeVerifyError(
+      'مصدر رمز Google غير موثوق.',
+      'ISSUER_INVALID',
+    );
   }
 
   if (
@@ -412,22 +440,34 @@ export async function verifyGoogleNativeIdToken(params: {
     !Number.isFinite(payload.exp) ||
     payload.exp * 1000 <= Date.now()
   ) {
-    throw new Error('انتهت صلاحية رمز التحقق من Google، يرجى المحاولة مجدداً.');
+    throw new GoogleNativeVerifyError(
+      'انتهت صلاحية رمز التحقق من Google، يرجى المحاولة مجدداً.',
+      'ID_TOKEN_EXPIRED',
+    );
   }
 
   if (
     params.expectedNonce &&
     payload.nonce !== params.expectedNonce
   ) {
-    throw new Error('فشل التحقق من أمان الجلسة (nonce).');
+    throw new GoogleNativeVerifyError(
+      'فشل التحقق من أمان الجلسة (nonce).',
+      'NONCE_MISMATCH',
+    );
   }
 
   if (!payload.sub || !payload.email) {
-    throw new Error('بيانات حساب Google غير مكتملة.');
+    throw new GoogleNativeVerifyError(
+      'بيانات حساب Google غير مكتملة.',
+      'CLAIMS_INCOMPLETE',
+    );
   }
 
   if (payload.email_verified !== true) {
-    throw new Error('يجب أن يكون البريد الإلكتروني في حساب Google موثّقاً.');
+    throw new GoogleNativeVerifyError(
+      'يجب أن يكون البريد الإلكتروني في حساب Google موثّقاً.',
+      'EMAIL_UNVERIFIED',
+    );
   }
 
   return {
