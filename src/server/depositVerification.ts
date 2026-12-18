@@ -100,7 +100,7 @@ export const DEFAULT_DEPOSIT_ADMIN_PERMISSIONS: DepositAdminPermissions = {
 };
 
 export const DEFAULT_DEPOSIT_VERIFICATION_SETTINGS: DepositVerificationSettings = {
-  approvalPolicy: 'manual',
+  approvalPolicy: 'automatic',
   webhookTimeoutMinutes: 2,
   autoRetryEnabled: true,
   retryDelaysMinutes: [2, 5, 15, 30],
@@ -169,7 +169,7 @@ export function normalizeDepositVerificationSettings(
     obj.approvalPolicy === 'hybrid' ||
     obj.approvalPolicy === 'manual'
       ? obj.approvalPolicy
-      : 'manual';
+      : 'automatic';
 
   const rawTimeout = Number(obj.webhookTimeoutMinutes ?? 2);
   const webhookTimeoutMinutes =
@@ -1815,7 +1815,11 @@ export class DepositVerificationService {
   async verifyDepositViaApi(
     depositId: number,
     options: {
-      trigger: 'admin_manual' | 'scheduled_retry' | 'admin_approve_precheck';
+      trigger:
+        | 'admin_manual'
+        | 'scheduled_retry'
+        | 'admin_approve_precheck'
+        | 'instant_sync';
       actor?: DepositActor;
     },
   ): Promise<{
@@ -1951,7 +1955,9 @@ export class DepositVerificationService {
         const current = lockedRes.rows[0];
         const localId = Number(current.id);
         const now = this.now();
-        const nextAttemptCount = Number(current.verification_attempts ?? 0) + 1;
+        const isInstantSync = options.trigger === 'instant_sync';
+        const prevAttempts = Number(current.verification_attempts ?? 0);
+        const nextAttemptCount = isInstantSync ? prevAttempts : prevAttempts + 1;
         const maxAttempts = settings.retryDelaysMinutes.length;
 
         const currentStatus = normalizeLifecycleStatus(current.status);
@@ -1990,6 +1996,25 @@ export class DepositVerificationService {
           const apiStatus: DepositApiVerificationStatus = isTimeout
             ? 'timeout'
             : 'failed';
+
+          // On background/instant sync, ignore transient network errors without failing deposit or burning attempts
+          if (isInstantSync) {
+            await client.query(
+              `UPDATE deposits SET last_checked_at = $1, updated_at = $1 WHERE deposit_id = $2`,
+              [now, depositId],
+            );
+            const updated = await this.fetchAdminDepositJoined(client, depositId);
+            return {
+              deposit: updated!,
+              upstreamStatus: apiStatus,
+              message: failureReason,
+              creditedNow: false,
+              alreadyCredited: Boolean(current.credited),
+              verificationSucceeded: false,
+              pendingDispatch: null as PendingFcmDispatch | null,
+            };
+          }
+
           const nextRetry =
             isFinalApproved || isFinalRejected ? null : computeNextRetryAt();
           const exhausted =
@@ -2090,6 +2115,23 @@ export class DepositVerificationService {
           const msg =
             upstreamMessage ||
             'لم يتم العثور على طلب الإيداع في SC - STORE (Not Found).';
+          const ageMs = now.getTime() - new Date(String(current.created_at)).getTime();
+          if (isInstantSync && ageMs < 15_000) {
+            await client.query(
+              `UPDATE deposits SET last_checked_at = $1, updated_at = $1 WHERE deposit_id = $2`,
+              [now, depositId],
+            );
+            const updated = await this.fetchAdminDepositJoined(client, depositId);
+            return {
+              deposit: updated!,
+              upstreamStatus: 'pending',
+              message: msg,
+              creditedNow: false,
+              alreadyCredited: Boolean(current.credited),
+              verificationSucceeded: false,
+              pendingDispatch: null as PendingFcmDispatch | null,
+            };
+          }
           const nextRetry =
             isFinalApproved || isFinalRejected ? null : computeNextRetryAt();
 
@@ -2127,7 +2169,9 @@ export class DepositVerificationService {
             depositId,
             eventType: 'api_verify_not_found',
             actorType:
-              options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
+              options.trigger === 'scheduled_retry' || isInstantSync
+                ? 'scheduler'
+                : 'admin',
             actorId: options.actor?.userId ?? null,
             actorEmail: options.actor?.email ?? null,
             summary: msg,
@@ -2375,10 +2419,14 @@ export class DepositVerificationService {
             depositId,
             eventType: 'api_verify_approved',
             actorType:
-              options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
+              options.trigger === 'scheduled_retry' || isInstantSync
+                ? 'scheduler'
+                : 'admin',
             actorId: options.actor?.userId ?? null,
             actorEmail: options.actor?.email ?? null,
-            summary: `تأكيد نجاح الإيداع عبر SC - STORE API (المحاولة ${nextAttemptCount})`,
+            summary: isInstantSync
+              ? `تأكيد نجاح الإيداع فورياً عبر SC - STORE API`
+              : `تأكيد نجاح الإيداع عبر SC - STORE API (المحاولة ${nextAttemptCount})`,
             details: {
               trigger: options.trigger,
               policy: settings.approvalPolicy,
@@ -2399,7 +2447,9 @@ export class DepositVerificationService {
                   upstreamMessage ||
                   'تم تأكيد الإيداع عبر SC - STORE API وإضافة الرصيد تلقائياً',
                 actorType:
-                  options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
+                  options.trigger === 'scheduled_retry' || isInstantSync
+                    ? 'scheduler'
+                    : 'admin',
                 actor: options.actor,
               },
             );
@@ -2485,7 +2535,9 @@ export class DepositVerificationService {
             depositId,
             eventType: 'api_verify_rejected',
             actorType:
-              options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
+              options.trigger === 'scheduled_retry' || isInstantSync
+                ? 'scheduler'
+                : 'admin',
             actorId: options.actor?.userId ?? null,
             actorEmail: options.actor?.email ?? null,
             summary: `رفض طلب الإيداع عبر SC - STORE API: ${rejectMsg}`,
@@ -2537,8 +2589,10 @@ export class DepositVerificationService {
             : currentStatus === 'awaiting_verification'
               ? 'awaiting_verification'
               : 'pending';
-        const nextRetry = computeNextRetryAt();
-        const exhausted = nextRetry === null;
+        const nextRetry = isInstantSync
+          ? (current.next_retry_at ? new Date(String(current.next_retry_at)) : null)
+          : computeNextRetryAt();
+        const exhausted = !isInstantSync && nextRetry === null;
 
         await client.query(
           `
@@ -2574,21 +2628,27 @@ export class DepositVerificationService {
           ],
         );
 
-        await this.appendAuditLog(client, {
-          depositLocalId: localId,
-          depositId,
-          eventType: 'api_verify_non_terminal',
-          actorType:
-            options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
-          actorId: options.actor?.userId ?? null,
-          actorEmail: options.actor?.email ?? null,
-          summary: `نتيجة فحص API: ${normalizedUpstream} (المحاولة ${nextAttemptCount})`,
-          details: {
-            trigger: options.trigger,
-            nextRetryAt: nextRetry ? nextRetry.toISOString() : null,
-            exhausted,
-          },
-        });
+        if (!isInstantSync || nextStatus !== currentStatus) {
+          await this.appendAuditLog(client, {
+            depositLocalId: localId,
+            depositId,
+            eventType: 'api_verify_non_terminal',
+            actorType:
+              options.trigger === 'scheduled_retry' || isInstantSync
+                ? 'scheduler'
+                : 'admin',
+            actorId: options.actor?.userId ?? null,
+            actorEmail: options.actor?.email ?? null,
+            summary: isInstantSync
+              ? `تحديث فوري للحالة من SC - STORE API: ${normalizedUpstream}`
+              : `نتيجة فحص API: ${normalizedUpstream} (المحاولة ${nextAttemptCount})`,
+            details: {
+              trigger: options.trigger,
+              nextRetryAt: nextRetry ? nextRetry.toISOString() : null,
+              exhausted,
+            },
+          });
+        }
 
         const updated = await this.fetchAdminDepositJoined(client, depositId);
         return {
@@ -3181,5 +3241,102 @@ export class DepositVerificationService {
     }
 
     return {markedAwaitingVerification, retriedDepositIds};
+  }
+
+  async syncOpenDepositsNow(options?: {
+    userId?: number;
+    maxDeposits?: number;
+    minCheckAgeMs?: number;
+    maxAgeMinutes?: number;
+  }): Promise<{
+    checkedDepositIds: number[];
+    updatedDepositIds: number[];
+  }> {
+    const {apiKey} = this.deps.getScConfig();
+    if (!apiKey) {
+      return {checkedDepositIds: [], updatedDepositIds: []};
+    }
+
+    const now = this.now();
+    const minCheckAgeMs = Math.max(0, options?.minCheckAgeMs ?? 2_000);
+    const cutoffCheck = new Date(now.getTime() - minCheckAgeMs);
+    const maxDeposits = Math.min(25, Math.max(1, options?.maxDeposits ?? 10));
+
+    const whereClauses: string[] = [
+      `credited = FALSE`,
+      `status IN ('pending', 'processing', 'awaiting_verification')`,
+      `webhook_status = 'not_received'`,
+    ];
+    const params: unknown[] = [];
+
+    if (options?.userId && Number.isSafeInteger(options.userId)) {
+      params.push(options.userId);
+      whereClauses.push(`user_id = $${params.length}`);
+    }
+
+    if (minCheckAgeMs > 0) {
+      params.push(cutoffCheck);
+      whereClauses.push(
+        `(last_checked_at IS NULL OR last_checked_at <= $${params.length})`,
+      );
+    }
+
+    if (options?.maxAgeMinutes && options.maxAgeMinutes > 0) {
+      const minCreatedAt = new Date(
+        now.getTime() - options.maxAgeMinutes * 60_000,
+      );
+      params.push(minCreatedAt);
+      whereClauses.push(`created_at >= $${params.length}`);
+    }
+
+    params.push(maxDeposits);
+    const limitIdx = params.length;
+
+    const openRes = await this.deps.query(
+      `
+      SELECT deposit_id, status
+      FROM deposits
+      WHERE ${whereClauses.join(' AND ')}
+      ORDER BY created_at DESC
+      LIMIT $${limitIdx}
+      `,
+      params,
+    );
+
+    const targets = openRes.rows
+      .map((r) => ({
+        depositId: Number(r.deposit_id),
+        prevStatus: String(r.status ?? ''),
+      }))
+      .filter((t) => Number.isSafeInteger(t.depositId) && t.depositId > 0);
+
+    if (targets.length === 0) {
+      return {checkedDepositIds: [], updatedDepositIds: []};
+    }
+
+    const checkedDepositIds: number[] = [];
+    const updatedDepositIds: number[] = [];
+
+    // Process in bounded concurrent batches of 5 for sub-second updates
+    for (let i = 0; i < targets.length; i += 5) {
+      const batch = targets.slice(i, i + 5);
+      await Promise.all(
+        batch.map(async (item) => {
+          try {
+            const res = await this.verifyDepositViaApi(item.depositId, {
+              trigger: 'instant_sync',
+            });
+            checkedDepositIds.push(item.depositId);
+            if (res.deposit.status !== item.prevStatus || res.creditedNow) {
+              updatedDepositIds.push(item.depositId);
+            }
+          } catch (err) {
+            console.warn(`Instant deposit sync failed for ${item.depositId}:`, err);
+          }
+        }),
+      );
+    }
+
+    return {checkedDepositIds, updatedDepositIds};
   }
 }

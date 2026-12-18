@@ -1659,6 +1659,14 @@ export default function App() {
               authToken={authToken}
               onBack={() => setActiveTab(depositHistoryReturnTab)}
               onGoToDeposit={() => setActiveTab('deposit')}
+              onBalanceSynced={(newBalanceSyp) => {
+                setUser((prev) => {
+                  if (!prev || prev.balanceSyp === newBalanceSyp) return prev;
+                  const nextUser = {...prev, balanceSyp: newBalanceSyp};
+                  writeCachedUser(nextUser);
+                  return nextUser;
+                });
+              }}
             />
           ) : (
             <AuthView

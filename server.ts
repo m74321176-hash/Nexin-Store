@@ -4548,21 +4548,86 @@ async function startServer() {
     requireAuth,
     async (req: AuthedRequest, res, next) => {
       try {
+        await depositVerificationService
+          .syncOpenDepositsNow({
+            userId: req.user!.id,
+            maxDeposits: 10,
+            minCheckAgeMs: 2_000,
+          })
+          .catch(() => {});
+
         const db = await getDb();
-        const result = await db.query(
-          `
-          SELECT *
-          FROM deposits
-          WHERE user_id = $1
-          ORDER BY created_at DESC
-          LIMIT 50
-          `,
-          [req.user!.id],
-        );
+        const [result, userRes] = await Promise.all([
+          db.query(
+            `
+            SELECT *
+            FROM deposits
+            WHERE user_id = $1
+            ORDER BY created_at DESC
+            LIMIT 50
+            `,
+            [req.user!.id],
+          ),
+          db.query(`SELECT balance_syp FROM users WHERE id = $1 LIMIT 1`, [
+            req.user!.id,
+          ]),
+        ]);
+
+        const balanceSyp =
+          userRes.rows.length > 0
+            ? Number(userRes.rows[0].balance_syp ?? 0)
+            : req.user!.balanceSyp;
 
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           deposits: result.rows.map((row) => mapHybridDepositRow(row)),
+          balanceSyp,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/deposits/sync-pending',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const syncOutcome = await depositVerificationService.syncOpenDepositsNow({
+          userId: req.user!.id,
+          maxDeposits: 15,
+          minCheckAgeMs: 0,
+        });
+
+        const db = await getDb();
+        const [result, userRes] = await Promise.all([
+          db.query(
+            `
+            SELECT *
+            FROM deposits
+            WHERE user_id = $1
+            ORDER BY created_at DESC
+            LIMIT 50
+            `,
+            [req.user!.id],
+          ),
+          db.query(`SELECT balance_syp FROM users WHERE id = $1 LIMIT 1`, [
+            req.user!.id,
+          ]),
+        ]);
+
+        const balanceSyp =
+          userRes.rows.length > 0
+            ? Number(userRes.rows[0].balance_syp ?? 0)
+            : req.user!.balanceSyp;
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          deposits: result.rows.map((row) => mapHybridDepositRow(row)),
+          balanceSyp,
+          checkedCount: syncOutcome.checkedDepositIds.length,
+          updatedCount: syncOutcome.updatedDepositIds.length,
         });
       } catch (err) {
         next(err);
@@ -5005,6 +5070,22 @@ async function startServer() {
             : '';
         const dateTo =
           typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
+
+        if (
+          !statusFilter ||
+          statusFilter === 'all' ||
+          statusFilter === 'pending' ||
+          statusFilter === 'processing' ||
+          statusFilter === 'awaiting_verification' ||
+          statusFilter === 'needs_attention'
+        ) {
+          await depositVerificationService
+            .syncOpenDepositsNow({
+              maxDeposits: 10,
+              minCheckAgeMs: 2_500,
+            })
+            .catch(() => {});
+        }
 
         const [allResult, settings] = await Promise.all([
           db.query(
@@ -10305,16 +10386,38 @@ async function startServer() {
       });
   };
 
+  let fastDepositSyncRunning = false;
+  const runFastDepositSyncOnce = () => {
+    if (fastDepositSyncRunning || !process.env.DATABASE_URL?.trim()) return;
+    fastDepositSyncRunning = true;
+    void depositVerificationService
+      .syncOpenDepositsNow({
+        maxDeposits: 10,
+        minCheckAgeMs: 2_500,
+        maxAgeMinutes: 30,
+      })
+      .catch((err) => {
+        console.warn('Fast deposit sync tick failed:', err);
+      })
+      .finally(() => {
+        fastDepositSyncRunning = false;
+      });
+  };
+
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Nexin-Store server listening on http://0.0.0.0:${port}`);
     startCatalogSyncScheduler();
-    const initialTimer = setTimeout(runDepositMonitorOnce, 10_000);
+    const initialTimer = setTimeout(runDepositMonitorOnce, 5_000);
     if (typeof initialTimer.unref === 'function') {
       initialTimer.unref();
     }
-    const monitorInterval = setInterval(runDepositMonitorOnce, 30_000);
+    const monitorInterval = setInterval(runDepositMonitorOnce, 15_000);
     if (typeof monitorInterval.unref === 'function') {
       monitorInterval.unref();
+    }
+    const fastSyncInterval = setInterval(runFastDepositSyncOnce, 3_000);
+    if (typeof fastSyncInterval.unref === 'function') {
+      fastSyncInterval.unref();
     }
   });
 }

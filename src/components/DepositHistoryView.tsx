@@ -14,6 +14,7 @@ interface DepositHistoryViewProps {
   authToken: string;
   onBack: () => void;
   onGoToDeposit?: () => void;
+  onBalanceSynced?: (balanceSyp: number) => void;
 }
 
 function getStatusDisplay(status: DepositStatus) {
@@ -87,29 +88,63 @@ export function DepositHistoryView({
   authToken,
   onBack,
   onGoToDeposit,
+  onBalanceSynced,
 }: DepositHistoryViewProps) {
   const [deposits, setDeposits] = useState<DepositItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadDeposits = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetchUserDeposits(authToken);
-      setDeposits(res.deposits);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'تعذر جلب سجل الإيداعات',
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [authToken]);
+  const loadDeposits = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const res = await fetchUserDeposits(authToken);
+        setDeposits(res.deposits);
+        if (
+          typeof res.balanceSyp === 'number' &&
+          Number.isFinite(res.balanceSyp)
+        ) {
+          onBalanceSynced?.(res.balanceSyp);
+        }
+      } catch (err) {
+        if (!silent) {
+          setError(
+            err instanceof Error ? err.message : 'تعذر جلب سجل الإيداعات',
+          );
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
+      }
+    },
+    [authToken, onBalanceSynced],
+  );
 
   useEffect(() => {
-    void loadDeposits();
+    void loadDeposits(false);
   }, [loadDeposits]);
+
+  const hasOpenDeposits = deposits.some(
+    (d) =>
+      !d.credited &&
+      (d.status === 'pending' ||
+        d.status === 'processing' ||
+        d.status === 'awaiting_verification'),
+  );
+
+  useEffect(() => {
+    if (!hasOpenDeposits) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadDeposits(true);
+      }
+    }, 3_500);
+    return () => window.clearInterval(timer);
+  }, [hasOpenDeposits, loadDeposits]);
 
   return (
     <section
@@ -162,7 +197,7 @@ export function DepositHistoryView({
             </div>
             <button
               type="button"
-              onClick={loadDeposits}
+              onClick={() => void loadDeposits(false)}
               className="min-h-[40px] px-4 py-2 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 transition-all cursor-pointer whitespace-nowrap"
             >
               إعادة المحاولة

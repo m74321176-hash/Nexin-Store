@@ -51,7 +51,7 @@ interface AdminDepositsTabProps {
 }
 
 const DEFAULT_SETTINGS: DepositVerificationSettings = {
-  approvalPolicy: 'manual',
+  approvalPolicy: 'automatic',
   webhookTimeoutMinutes: 2,
   autoRetryEnabled: true,
   retryDelaysMinutes: [2, 5, 15, 30],
@@ -371,51 +371,100 @@ export function AdminDepositsTab({
     );
   }, []);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetchAdminDeposits(authToken, adminToken, {
-        status: statusFilter,
-        currency: currencyFilter,
-        q: searchQuery,
-        dateFrom,
-        dateTo,
-      });
-      setDeposits(res.deposits);
-      setCounts(res.counts);
-      if (res.settings) {
-        syncSettingsToForm(res.settings);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+        setError(null);
       }
-      if (res.integrationStatus) {
-        setIntegrationStatus(res.integrationStatus);
+      try {
+        const res = await fetchAdminDeposits(authToken, adminToken, {
+          status: statusFilter,
+          currency: currencyFilter,
+          q: searchQuery,
+          dateFrom,
+          dateTo,
+        });
+        setDeposits(res.deposits);
+        setCounts(res.counts);
+        if (res.settings && !showSettingsPanel) {
+          syncSettingsToForm(res.settings);
+        }
+        if (res.integrationStatus) {
+          setIntegrationStatus(res.integrationStatus);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          onSessionExpired();
+          return;
+        }
+        if (!silent) {
+          setError(
+            err instanceof Error ? err.message : 'تعذر جلب طلبات الإيداع حالياً',
+          );
+        }
+      } finally {
+        if (!silent) {
+          setLoading(false);
+        }
       }
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        onSessionExpired();
-        return;
-      }
-      setError(
-        err instanceof Error ? err.message : 'تعذر جلب طلبات الإيداع حالياً',
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [
-    authToken,
-    adminToken,
-    statusFilter,
-    currencyFilter,
-    searchQuery,
-    dateFrom,
-    dateTo,
-    onSessionExpired,
-    syncSettingsToForm,
-  ]);
+    },
+    [
+      authToken,
+      adminToken,
+      statusFilter,
+      currencyFilter,
+      searchQuery,
+      dateFrom,
+      dateTo,
+      onSessionExpired,
+      syncSettingsToForm,
+      showSettingsPanel,
+    ],
+  );
 
   useEffect(() => {
-    void loadData();
+    void loadData(false);
   }, [loadData]);
+
+  const hasOpenDeposits = useMemo(
+    () =>
+      deposits.some(
+        (d) =>
+          !d.credited &&
+          (d.status === 'pending' ||
+            d.status === 'processing' ||
+            d.status === 'awaiting_verification'),
+      ),
+    [deposits],
+  );
+
+  useEffect(() => {
+    if (
+      !hasOpenDeposits ||
+      showSettingsPanel ||
+      rejectTarget !== null ||
+      overrideTarget !== null ||
+      auditTarget !== null ||
+      busyDepositId !== null
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadData(true);
+      }
+    }, 5_000);
+    return () => window.clearInterval(timer);
+  }, [
+    hasOpenDeposits,
+    showSettingsPanel,
+    rejectTarget,
+    overrideTarget,
+    auditTarget,
+    busyDepositId,
+    loadData,
+  ]);
 
   const availableCurrencies = useMemo(() => {
     const set = new Set<string>(['SYP', 'USD', 'USDT']);

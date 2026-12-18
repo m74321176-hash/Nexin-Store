@@ -597,9 +597,22 @@ export function fetchPaymentMethods(token: string) {
 }
 
 export function fetchUserDeposits(token: string) {
-  return requestJson<{deposits: DepositItem[]}>(
+  return requestJson<{deposits: DepositItem[]; balanceSyp?: number}>(
     '/api/deposits',
     {method: 'GET'},
+    token,
+  );
+}
+
+export function syncPendingDeposits(token: string) {
+  return requestJson<{
+    deposits: DepositItem[];
+    balanceSyp?: number;
+    checkedCount: number;
+    updatedCount: number;
+  }>(
+    '/api/deposits/sync-pending',
+    {method: 'POST'},
     token,
   );
 }

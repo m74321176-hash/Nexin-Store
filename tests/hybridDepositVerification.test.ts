@@ -704,6 +704,40 @@ class InMemoryDepositDb {
       return {rows: [], rowCount: 0};
     }
 
+    if (sql.startsWith('UPDATE deposits SET last_checked_at = $1, updated_at = $1 WHERE deposit_id = $2')) {
+      const row = this.deposits.get(Number(params[1]));
+      if (row) {
+        row.last_checked_at = new Date(params[0] as Date);
+        row.updated_at = new Date(params[0] as Date);
+      }
+      return {rows: [], rowCount: row ? 1 : 0};
+    }
+
+    if (
+      sql.startsWith('SELECT deposit_id, status FROM deposits WHERE credited = FALSE')
+    ) {
+      let rows = Array.from(this.deposits.values()).filter(
+        (d) =>
+          !d.credited &&
+          ['pending', 'processing', 'awaiting_verification'].includes(
+            String(d.status),
+          ) &&
+          d.webhook_status === 'not_received',
+      );
+      if (sql.includes('user_id = $1')) {
+        const uid = Number(params[0]);
+        rows = rows.filter((d) => Number(d.user_id) === uid);
+      }
+      rows.sort(
+        (a, b) =>
+          new Date(String(b.created_at)).getTime() -
+          new Date(String(a.created_at)).getTime(),
+      );
+      return {
+        rows: rows.map((r) => ({deposit_id: r.deposit_id, status: r.status})),
+      };
+    }
+
     throw new Error(`Unhandled mock SQL query: ${sql}`);
   }
 }
@@ -783,9 +817,10 @@ test('1. Creating deposit sets pending local record without crediting balance', 
 });
 
 test('2 & 3. Valid Webhook Approved in Manual vs Automatic policy', async () => {
-  // Manual mode (default): verifies and waits for admin approval without crediting
+  // Manual mode: verifies and waits for admin approval without crediting
   {
     const {db, service} = createHarness();
+    await service.updateSettings({approvalPolicy: 'manual'});
     await service.createLocalDeposit({
       userId: 1,
       depositId: 1002,
@@ -1026,6 +1061,7 @@ test('7 & 8. Verify via API handles Pending, Processing, Approved, Rejected, Not
   assert.equal(rNotFound.deposit.credited, false);
 
   // Finally Approved in Manual mode -> awaiting_admin_approval, then admin approves
+  await service.updateSettings({approvalPolicy: 'manual'});
   nextResponse = () =>
     jsonResponse(200, {
       deposit: {depositId: 1007, status: 'approved', amount: 10000, currency: 'SYP'},
@@ -1544,4 +1580,79 @@ test('19. Signed webhook.test ping returns 200 without modifying balances; inval
       err instanceof DepositOperationError && err.statusCode === 401,
   );
 });
+
+test('20. Instant sync approves/credits and rejects immediately without waiting for retry schedule or burning attempts', async () => {
+  let upstreamStatus = 'pending';
+  const {db, service} = createHarness({
+    fetchFn: (async (input: RequestInfo | URL) => {
+      const idMatch = String(input).match(/\/deposits\/(\d+)/);
+      const depId = idMatch ? Number(idMatch[1]) : 1020;
+      const amt = depId === 1021 ? 15000 : 30000;
+      return jsonResponse(200, {
+        deposit: {
+          depositId: depId,
+          status: upstreamStatus,
+          amount: amt,
+          currency: 'SYP',
+        },
+      });
+    }) as unknown as typeof fetch,
+  });
+
+  // Default policy is now automatic
+  const settings = await service.getSettings();
+  assert.equal(settings.approvalPolicy, 'automatic');
+
+  await service.createLocalDeposit({
+    userId: 1,
+    depositId: 1020,
+    depositNumber: '#1020',
+    methodId: 'sham-syp',
+    methodName: 'شام كاش',
+    currency: 'SYP',
+    amount: 30000,
+    feesEnabled: false,
+    feePercent: 0,
+    rate: null,
+    netAmount: 30000,
+    txId: 'TX-1020',
+  });
+
+  // While still pending in SC-STORE, instant sync checks immediately without burning attempts
+  const s1 = await service.syncOpenDepositsNow({userId: 1, minCheckAgeMs: 0});
+  assert.deepEqual(s1.checkedDepositIds, [1020]);
+  assert.equal(db.deposits.get(1020)!.verification_attempts, 0);
+  assert.equal(db.deposits.get(1020)!.status, 'pending');
+
+  // As soon as SC-STORE approves, instant sync approves and credits immediately
+  upstreamStatus = 'approved';
+  const s2 = await service.syncOpenDepositsNow({userId: 1, minCheckAgeMs: 0});
+  assert.deepEqual(s2.updatedDepositIds, [1020]);
+  assert.equal(db.deposits.get(1020)!.status, 'approved');
+  assert.equal(db.deposits.get(1020)!.credited, true);
+  assert.equal(db.users.get(1)!.balance_syp, 40_000);
+
+  // Instant rejection as soon as SC-STORE rejects
+  await service.createLocalDeposit({
+    userId: 1,
+    depositId: 1021,
+    depositNumber: '#1021',
+    methodId: 'sham-syp',
+    methodName: 'شام كاش',
+    currency: 'SYP',
+    amount: 15000,
+    feesEnabled: false,
+    feePercent: 0,
+    rate: null,
+    netAmount: 15000,
+    txId: 'TX-1021',
+  });
+  upstreamStatus = 'rejected';
+  const s3 = await service.syncOpenDepositsNow({userId: 1, minCheckAgeMs: 0});
+  assert.deepEqual(s3.updatedDepositIds, [1021]);
+  assert.equal(db.deposits.get(1021)!.status, 'rejected');
+  assert.equal(db.deposits.get(1021)!.credited, false);
+  assert.equal(db.users.get(1)!.balance_syp, 40_000);
+});
+
 
