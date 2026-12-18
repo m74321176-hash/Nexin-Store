@@ -19,15 +19,6 @@ export type DepositLifecycleStatus =
   | 'rejected'
   | 'verification_failed';
 
-export type DepositWebhookStatus =
-  | 'not_received'
-  | 'received_approved'
-  | 'received_rejected'
-  | 'received_pending'
-  | 'invalid_signature'
-  | 'amount_mismatch'
-  | 'conflict';
-
 export type DepositApiVerificationStatus =
   | 'not_checked'
   | 'pending'
@@ -79,9 +70,11 @@ export interface DepositAdminPermissions {
 
 export interface DepositVerificationSettings {
   approvalPolicy: DepositApprovalPolicy;
-  webhookTimeoutMinutes: number;
   autoRetryEnabled: boolean;
-  retryDelaysMinutes: number[];
+  phase1IntervalMinutes: number;
+  phase1DurationMinutes: number;
+  phase2IntervalMinutes: number;
+  maxVerificationMinutes: number;
   usdExchangeRate: number | null;
   apiTimeoutMs: number;
   adminPermissions: DepositAdminPermissions;
@@ -101,9 +94,11 @@ export const DEFAULT_DEPOSIT_ADMIN_PERMISSIONS: DepositAdminPermissions = {
 
 export const DEFAULT_DEPOSIT_VERIFICATION_SETTINGS: DepositVerificationSettings = {
   approvalPolicy: 'automatic',
-  webhookTimeoutMinutes: 2,
   autoRetryEnabled: true,
-  retryDelaysMinutes: [2, 5, 15, 30],
+  phase1IntervalMinutes: 5,
+  phase1DurationMinutes: 30,
+  phase2IntervalMinutes: 15,
+  maxVerificationMinutes: 1440,
   usdExchangeRate: null,
   apiTimeoutMs: 15_000,
   adminPermissions: {...DEFAULT_DEPOSIT_ADMIN_PERMISSIONS},
@@ -124,7 +119,6 @@ export interface DepositServiceDeps {
   ) => Promise<{rows: Record<string, unknown>[]; rowCount?: number | null}>;
   withTransaction: <T>(fn: (client: QueryableClient) => Promise<T>) => Promise<T>;
   getScConfig: () => {baseUrl: string; apiKey: string};
-  getWebhookSecret: () => string;
   fetchFn?: typeof fetch;
   now?: () => Date;
   onFcmDispatch?: (dispatch: PendingFcmDispatch) => void;
@@ -159,7 +153,6 @@ export function normalizeDepositVerificationSettings(
   if (!raw || typeof raw !== 'object') {
     return {
       ...DEFAULT_DEPOSIT_VERIFICATION_SETTINGS,
-      retryDelaysMinutes: [...DEFAULT_DEPOSIT_VERIFICATION_SETTINGS.retryDelaysMinutes],
       adminPermissions: {...DEFAULT_DEPOSIT_ADMIN_PERMISSIONS},
     };
   }
@@ -171,27 +164,40 @@ export function normalizeDepositVerificationSettings(
       ? obj.approvalPolicy
       : 'automatic';
 
-  const rawTimeout = Number(obj.webhookTimeoutMinutes ?? 2);
-  const webhookTimeoutMinutes =
-    Number.isFinite(rawTimeout) && rawTimeout >= 1 && rawTimeout <= 1440
-      ? Math.round(rawTimeout)
-      : 2;
-
   const autoRetryEnabled =
     typeof obj.autoRetryEnabled === 'boolean' ? obj.autoRetryEnabled : true;
 
-  const rawDelays = Array.isArray(obj.retryDelaysMinutes)
-    ? obj.retryDelaysMinutes
-    : DEFAULT_DEPOSIT_VERIFICATION_SETTINGS.retryDelaysMinutes;
-  const retryDelaysMinutes = rawDelays
-    .map((v) => Number(v))
-    .filter((v) => Number.isFinite(v) && v >= 1 && v <= 10080)
-    .map((v) => Math.round(v))
-    .slice(0, 10);
-  const finalDelays =
-    retryDelaysMinutes.length > 0
-      ? retryDelaysMinutes
-      : [...DEFAULT_DEPOSIT_VERIFICATION_SETTINGS.retryDelaysMinutes];
+  const rawPhase1Interval = Number(obj.phase1IntervalMinutes ?? 5);
+  const phase1IntervalMinutes =
+    Number.isFinite(rawPhase1Interval) &&
+    rawPhase1Interval >= 1 &&
+    rawPhase1Interval <= 120
+      ? Math.round(rawPhase1Interval)
+      : 5;
+
+  const rawPhase1Duration = Number(obj.phase1DurationMinutes ?? 30);
+  const phase1DurationMinutes =
+    Number.isFinite(rawPhase1Duration) &&
+    rawPhase1Duration >= 1 &&
+    rawPhase1Duration <= 1440
+      ? Math.round(rawPhase1Duration)
+      : 30;
+
+  const rawPhase2Interval = Number(obj.phase2IntervalMinutes ?? 15);
+  const phase2IntervalMinutes =
+    Number.isFinite(rawPhase2Interval) &&
+    rawPhase2Interval >= 1 &&
+    rawPhase2Interval <= 1440
+      ? Math.round(rawPhase2Interval)
+      : 15;
+
+  const rawMaxVerification = Number(obj.maxVerificationMinutes ?? 1440);
+  const maxVerificationMinutes =
+    Number.isFinite(rawMaxVerification) &&
+    rawMaxVerification >= 0 &&
+    rawMaxVerification <= 43200
+      ? Math.round(rawMaxVerification)
+      : 1440;
 
   const rawUsdRate =
     obj.usdExchangeRate === null ||
@@ -236,14 +242,42 @@ export function normalizeDepositVerificationSettings(
 
   return {
     approvalPolicy: policy,
-    webhookTimeoutMinutes,
     autoRetryEnabled,
-    retryDelaysMinutes: finalDelays,
+    phase1IntervalMinutes,
+    phase1DurationMinutes,
+    phase2IntervalMinutes,
+    maxVerificationMinutes,
     usdExchangeRate,
     apiTimeoutMs,
     adminPermissions,
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : null,
   };
+}
+
+export function computeNextApiCheckAt(params: {
+  createdAt: Date;
+  now: Date;
+  settings: DepositVerificationSettings;
+}): Date | null {
+  if (!params.settings.autoRetryEnabled) {
+    return null;
+  }
+  const elapsedMinutes = Math.max(
+    0,
+    (params.now.getTime() - params.createdAt.getTime()) / 60_000,
+  );
+  if (
+    params.settings.maxVerificationMinutes > 0 &&
+    elapsedMinutes >= params.settings.maxVerificationMinutes
+  ) {
+    return null;
+  }
+  const intervalMinutes =
+    elapsedMinutes < params.settings.phase1DurationMinutes
+      ? params.settings.phase1IntervalMinutes
+      : params.settings.phase2IntervalMinutes;
+  const nextMs = params.now.getTime() + intervalMinutes * 60_000;
+  return new Date(nextMs);
 }
 
 export function hasDepositPermission(
@@ -411,34 +445,6 @@ export function sanitizeAuditDetails(
   return out;
 }
 
-export function verifyWebhookHmacSignature(params: {
-  rawBody: Buffer;
-  signatureHeader: string;
-  secret: string;
-}): boolean {
-  const secret = params.secret.trim();
-  const sig = params.signatureHeader.trim();
-  if (!secret || !sig || !params.rawBody || params.rawBody.length === 0) {
-    return false;
-  }
-
-  const normalizedHex = sig.replace(/^sha256=/i, '').trim().toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(normalizedHex)) {
-    return false;
-  }
-
-  const providedDigest = Buffer.from(normalizedHex, 'hex');
-  const expectedDigest = crypto
-    .createHmac('sha256', secret)
-    .update(params.rawBody)
-    .digest();
-
-  if (providedDigest.length !== expectedDigest.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(providedDigest, expectedDigest);
-}
-
 export function normalizeUpstreamDepositResult(rawStatus: unknown):
   | 'approved'
   | 'rejected'
@@ -535,14 +541,6 @@ export function mapHybridDepositRow(row: Record<string, unknown>) {
     txId: String(row.tx_id ?? ''),
     status: normalizeLifecycleStatus(row.status),
     statusMessage: String(row.status_message ?? ''),
-    webhookStatus: String(
-      row.webhook_status ?? 'not_received',
-    ) as DepositWebhookStatus,
-    webhookReceivedAt: row.webhook_received_at
-      ? new Date(String(row.webhook_received_at)).toISOString()
-      : null,
-    webhookEventId:
-      typeof row.webhook_event_id === 'string' ? row.webhook_event_id : null,
     apiVerificationStatus: String(
       row.api_verification_status ?? 'not_checked',
     ) as DepositApiVerificationStatus,
@@ -562,9 +560,6 @@ export function mapHybridDepositRow(row: Record<string, unknown>) {
     verificationAttempts: Number(row.verification_attempts ?? 0),
     nextRetryAt: row.next_retry_at
       ? new Date(String(row.next_retry_at)).toISOString()
-      : null,
-    webhookDeadlineAt: row.webhook_deadline_at
-      ? new Date(String(row.webhook_deadline_at)).toISOString()
       : null,
     needsAttention: Boolean(row.needs_attention),
     conflictReason: String(row.conflict_reason ?? ''),
@@ -733,6 +728,40 @@ export class DepositVerificationService {
     );
     this.cachedSettings = merged;
 
+    // Reschedule open pending/processing/failed deposits to match updated intervals
+    const now = this.now();
+    const openRes = await this.deps
+      .query(
+        `
+        SELECT deposit_id, created_at, last_checked_at
+        FROM deposits
+        WHERE credited = FALSE
+          AND status IN ('pending', 'processing', 'awaiting_verification', 'verification_failed')
+        `,
+      )
+      .catch(() => ({rows: []}));
+
+    for (const row of openRes.rows) {
+      const depId = Number(row.deposit_id);
+      const createdAt = new Date(String(row.created_at));
+      const baseTime = row.last_checked_at
+        ? new Date(String(row.last_checked_at))
+        : createdAt;
+      const nextRetry = computeNextApiCheckAt({
+        createdAt,
+        now: baseTime,
+        settings: merged,
+      });
+      const clampedNext =
+        nextRetry && nextRetry.getTime() < now.getTime() ? now : nextRetry;
+      await this.deps
+        .query(
+          `UPDATE deposits SET next_retry_at = $1, updated_at = $2 WHERE deposit_id = $3`,
+          [clampedNext, now, depId],
+        )
+        .catch(() => {});
+    }
+
     await this.appendAuditLog(this.deps, {
       depositLocalId: null,
       depositId: null,
@@ -740,12 +769,14 @@ export class DepositVerificationService {
       actorType: 'admin',
       actorId: actor?.userId ?? null,
       actorEmail: actor?.email ?? null,
-      summary: `تحديث سياسة الإيداعات إلى (${merged.approvalPolicy})`,
+      summary: `تحديث إعدادات التحقق من الإيداعات (${merged.approvalPolicy} — كل ${merged.phase1IntervalMinutes}د لمدة ${merged.phase1DurationMinutes}د ثم كل ${merged.phase2IntervalMinutes}د)`,
       details: {
         approvalPolicy: merged.approvalPolicy,
-        webhookTimeoutMinutes: merged.webhookTimeoutMinutes,
         autoRetryEnabled: merged.autoRetryEnabled,
-        retryDelaysMinutes: merged.retryDelaysMinutes,
+        phase1IntervalMinutes: merged.phase1IntervalMinutes,
+        phase1DurationMinutes: merged.phase1DurationMinutes,
+        phase2IntervalMinutes: merged.phase2IntervalMinutes,
+        maxVerificationMinutes: merged.maxVerificationMinutes,
         usdExchangeRate: merged.usdExchangeRate,
       },
     }).catch(() => {});
@@ -759,7 +790,7 @@ export class DepositVerificationService {
       depositLocalId: number | null;
       depositId: number | null;
       eventType: string;
-      actorType: 'user' | 'webhook' | 'scheduler' | 'admin' | 'system';
+      actorType: 'user' | 'scheduler' | 'admin' | 'system';
       actorId?: number | null;
       actorEmail?: string | null;
       summary: string;
@@ -837,13 +868,11 @@ export class DepositVerificationService {
 
     const localOrderNumber = generateLocalDepositOrderNumber();
     const now = this.now();
-    const webhookDeadlineAt = new Date(
-      now.getTime() + settings.webhookTimeoutMinutes * 60_000,
-    );
-    const firstRetryDelayMin = settings.retryDelaysMinutes[0] ?? 2;
-    const nextRetryAt = settings.autoRetryEnabled
-      ? new Date(now.getTime() + firstRetryDelayMin * 60_000)
-      : null;
+    const nextRetryAt = computeNextApiCheckAt({
+      createdAt: now,
+      now,
+      settings,
+    });
     const initialReviewStatus: DepositAdminReviewStatus =
       settings.approvalPolicy === 'automatic'
         ? 'not_required'
@@ -875,14 +904,12 @@ export class DepositVerificationService {
           tx_id_normalized,
           status,
           status_message,
-          webhook_status,
           api_verification_status,
           external_status,
           admin_review_status,
           financial_status,
           verification_attempts,
           next_retry_at,
-          webhook_deadline_at,
           needs_attention,
           credited,
           upstream_created_at,
@@ -892,8 +919,8 @@ export class DepositVerificationService {
         VALUES (
           $1, $2, $3, $4, $5, $6, $7, $8, $9,
           $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-          'pending', $21, 'not_received', 'not_checked', 'pending',
-          $22, 'uncredited', 0, $23, $24, FALSE, FALSE, $25, $26, $26
+          'pending', $21, 'not_checked', 'pending',
+          $22, 'uncredited', 0, $23, FALSE, FALSE, $24, $25, $25
         )
         RETURNING *
         `,
@@ -921,7 +948,6 @@ export class DepositVerificationService {
           params.upstreamMessage ?? '',
           initialReviewStatus,
           nextRetryAt,
-          webhookDeadlineAt,
           params.upstreamCreatedAt ?? now,
           now,
         ],
@@ -948,6 +974,7 @@ export class DepositVerificationService {
           addedCurrency: amounts.addedCurrency,
           appliedExchangeRate: amounts.appliedExchangeRate,
           approvalPolicy: settings.approvalPolicy,
+          nextCheckAt: nextRetryAt ? nextRetryAt.toISOString() : null,
         },
       });
 
@@ -956,7 +983,7 @@ export class DepositVerificationService {
         [
           params.userId,
           `تم استلام طلب الإيداع ${params.depositNumber}`,
-          `طلب الإيداع (${localOrderNumber}) بقيمة ${amounts.addedBalance.toLocaleString('en-US')} ${amounts.addedCurrency} بانتظار التحقق.`,
+          `طلب الإيداع (${localOrderNumber}) بقيمة ${amounts.addedBalance.toLocaleString('en-US')} ${amounts.addedCurrency} بانتظار التحقق عبر API.`,
         ],
       );
 
@@ -972,7 +999,7 @@ export class DepositVerificationService {
     params: {
       adminReviewStatus: DepositAdminReviewStatus;
       statusMessage: string;
-      actorType: 'webhook' | 'scheduler' | 'admin' | 'system';
+      actorType: 'scheduler' | 'admin' | 'system';
       actor?: DepositActor;
       isOverride?: boolean;
       overrideJustification?: string;
@@ -1155,671 +1182,10 @@ export class DepositVerificationService {
     return mapHybridAdminDepositRow(res.rows[0]);
   }
 
-  async handleWebhook(params: {
-    rawBody: Buffer;
-    signatureHeader: string;
-    body: unknown;
-  }): Promise<{
-    ok: boolean;
-    statusCode: number;
-    outcome: string;
-    duplicate?: boolean;
-    deposit?: ReturnType<typeof mapHybridAdminDepositRow> | null;
-    message: string;
-  }> {
-    const secret = this.deps.getWebhookSecret().trim();
-    if (!secret) {
-      throw new DepositOperationError(
-        503,
-        'SC_WEBHOOK_SECRET غير مضبوط في إعدادات الخادم',
-        'WEBHOOK_SECRET_NOT_CONFIGURED',
-      );
-    }
-
-    const sigValid = verifyWebhookHmacSignature({
-      rawBody: params.rawBody,
-      signatureHeader: params.signatureHeader,
-      secret,
-    });
-
-    const payloadObj =
-      params.body && typeof params.body === 'object'
-        ? (params.body as Record<string, unknown>)
-        : {};
-    const dataObj =
-      payloadObj.data && typeof payloadObj.data === 'object'
-        ? (payloadObj.data as Record<string, unknown>)
-        : payloadObj.deposit && typeof payloadObj.deposit === 'object'
-          ? (payloadObj.deposit as Record<string, unknown>)
-          : {};
-
-    const rawDepositId =
-      payloadObj.deposit_id ??
-      payloadObj.depositId ??
-      dataObj.deposit_id ??
-      dataObj.depositId ??
-      dataObj.id;
-    const parsedDepositId = Number(rawDepositId);
-    const hasValidDepositId =
-      Number.isSafeInteger(parsedDepositId) && parsedDepositId > 0;
-
-    if (!sigValid) {
-      if (hasValidDepositId) {
-        await this.deps
-          .query(
-            `
-            UPDATE deposits
-            SET webhook_status = CASE WHEN credited = FALSE AND status NOT IN ('approved', 'rejected') THEN 'invalid_signature' ELSE webhook_status END,
-                needs_attention = CASE WHEN credited = FALSE THEN TRUE ELSE needs_attention END,
-                updated_at = $1
-            WHERE deposit_id = $2
-            `,
-            [this.now(), parsedDepositId],
-          )
-          .catch(() => {});
-        await this.appendAuditLog(this.deps, {
-          depositLocalId: null,
-          depositId: parsedDepositId,
-          eventType: 'webhook_signature_failed',
-          actorType: 'webhook',
-          summary: 'رفض إشعار Webhook بسبب توقيع HMAC-SHA256 غير صالح',
-          details: {signatureValid: false},
-        }).catch(() => {});
-      }
-      throw new DepositOperationError(
-        401,
-        'توقيع Webhook غير صالح',
-        'INVALID_SIGNATURE',
-      );
-    }
-
-    const eventType = String(
-      payloadObj.event ?? payloadObj.type ?? '',
-    ).trim();
-    const normalizedEventLower = eventType.toLowerCase();
-    const isTestWebhook =
-      payloadObj.test === true ||
-      normalizedEventLower === 'test' ||
-      normalizedEventLower === 'ping' ||
-      normalizedEventLower === 'webhook.test' ||
-      normalizedEventLower === 'webhook_test' ||
-      normalizedEventLower === 'deposit.test';
-    if (isTestWebhook) {
-      return {
-        ok: true,
-        statusCode: 200,
-        outcome: 'webhook_test_succeeded',
-        duplicate: false,
-        deposit: null,
-        message:
-          'تم التحقق من توقيع HMAC-SHA256 واستقبال إشعار الاختبار بنجاح.',
-      };
-    }
-
-    const eventId = String(
-      payloadObj.event_id ?? payloadObj.eventId ?? payloadObj.id ?? '',
-    ).trim();
-    if (!eventType || !eventId || !hasValidDepositId) {
-      throw new DepositOperationError(
-        400,
-        'بيانات Webhook ناقصة: event و event_id و deposit_id مطلوبة',
-        'INVALID_WEBHOOK_PAYLOAD',
-      );
-    }
-
-    const rawStatus =
-      payloadObj.status ??
-      dataObj.status ??
-      (eventType.toLowerCase().includes('approved')
-        ? 'approved'
-        : eventType.toLowerCase().includes('rejected')
-          ? 'rejected'
-          : eventType.toLowerCase().includes('processing')
-            ? 'processing'
-            : 'pending');
-    const normalizedOutcome = normalizeUpstreamDepositResult(rawStatus);
-    const webhookMessage = String(
-      payloadObj.message ??
-        payloadObj.reason ??
-        dataObj.message ??
-        dataObj.reason ??
-        '',
-    ).trim();
-
-    const incomingAmountRaw = payloadObj.amount ?? dataObj.amount;
-    const incomingAmount =
-      incomingAmountRaw !== undefined && incomingAmountRaw !== null
-        ? Number(incomingAmountRaw)
-        : null;
-    const incomingCurrencyRaw = payloadObj.currency ?? dataObj.currency;
-    const incomingCurrency =
-      typeof incomingCurrencyRaw === 'string' && incomingCurrencyRaw.trim()
-        ? incomingCurrencyRaw.trim().toUpperCase()
-        : null;
-
-    const rawTimestamp =
-      payloadObj.timestamp ??
-      payloadObj.occurred_at ??
-      payloadObj.created_at ??
-      dataObj.updatedAt ??
-      dataObj.updated_at;
-    const eventTimestamp =
-      typeof rawTimestamp === 'string' || typeof rawTimestamp === 'number'
-        ? new Date(rawTimestamp)
-        : null;
-    const validEventTimestamp =
-      eventTimestamp && !Number.isNaN(eventTimestamp.getTime())
-        ? eventTimestamp
-        : null;
-
-    const payloadHash = crypto
-      .createHash('sha256')
-      .update(params.rawBody)
-      .digest('hex');
-
-    const result = await this.withDepositLock(parsedDepositId, async () => {
-      return await this.deps.withTransaction(async (client) => {
-        const settings = await this.getSettings(client);
-        const now = this.now();
-
-        const eventInsert = await client.query(
-          `
-          INSERT INTO deposit_webhook_events (
-            event_id, deposit_id, event_type, raw_status, payload_hash, signature_valid, outcome, received_at
-          )
-          VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7)
-          ON CONFLICT (event_id) DO NOTHING
-          RETURNING event_id
-          `,
-          [
-            eventId,
-            parsedDepositId,
-            eventType,
-            String(rawStatus ?? ''),
-            payloadHash,
-            normalizedOutcome,
-            now,
-          ],
-        );
-
-        if (eventInsert.rows.length === 0) {
-          return {
-            ok: true,
-            statusCode: 200,
-            outcome: 'duplicate_event_ignored',
-            duplicate: true,
-            deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-            pendingDispatch: null as PendingFcmDispatch | null,
-            message: 'تم استلام هذا الحدث مسبقاً وتجاهله بأمان (Idempotency).',
-          };
-        }
-
-        const lockedRes = await client.query(
-          `SELECT * FROM deposits WHERE deposit_id = $1 FOR UPDATE`,
-          [parsedDepositId],
-        );
-
-        if (lockedRes.rows.length === 0) {
-          return {
-            ok: false,
-            statusCode: 404,
-            outcome: 'deposit_not_found',
-            duplicate: false,
-            deposit: null,
-            pendingDispatch: null as PendingFcmDispatch | null,
-            message: 'طلب الإيداع غير موجود محلياً.',
-          };
-        }
-
-        const current = lockedRes.rows[0];
-        const localId = Number(current.id);
-        const sanitizedPayload = sanitizeAuditDetails(payloadObj);
-
-        await this.appendAuditLog(client, {
-          depositLocalId: localId,
-          depositId: parsedDepositId,
-          eventType: 'webhook_received',
-          actorType: 'webhook',
-          summary: `وصول إشعار Webhook (${eventType}) بحالة ${normalizedOutcome} — التوقيع صالح`,
-          details: {
-            eventId,
-            eventType,
-            rawStatus: String(rawStatus ?? ''),
-            signatureValid: true,
-            payload: sanitizedPayload,
-          },
-        });
-
-        // Finality guard: never mutate already credited/approved or finally rejected deposits
-        const currentStatus = normalizeLifecycleStatus(current.status);
-        const isFinalApproved = Boolean(current.credited) && currentStatus === 'approved';
-        const isFinalRejected = currentStatus === 'rejected';
-
-        if (isFinalApproved || isFinalRejected) {
-          const isConflictingLateEvent =
-            (isFinalApproved && normalizedOutcome === 'rejected') ||
-            (isFinalRejected && normalizedOutcome === 'approved');
-
-          await client.query(
-            `
-            UPDATE deposits
-            SET webhook_status = CASE WHEN webhook_status = 'not_received' THEN $1 ELSE webhook_status END,
-                webhook_received_at = COALESCE(webhook_received_at, $2),
-                webhook_event_id = COALESCE(webhook_event_id, $3),
-                webhook_payload = COALESCE(webhook_payload, $4::jsonb),
-                needs_attention = CASE WHEN $5 THEN TRUE ELSE needs_attention END,
-                conflict_reason = CASE WHEN $5 AND conflict_reason = '' THEN $6 ELSE conflict_reason END,
-                updated_at = $2
-            WHERE deposit_id = $7
-            `,
-            [
-              normalizedOutcome === 'approved'
-                ? 'received_approved'
-                : normalizedOutcome === 'rejected'
-                  ? 'received_rejected'
-                  : 'received_pending',
-              now,
-              eventId,
-              JSON.stringify(sanitizedPayload),
-              isConflictingLateEvent,
-              isConflictingLateEvent
-                ? `وصل إشعار Webhook متأخر (${normalizedOutcome}) بعد حسم الطلب نهائياً (${currentStatus})`
-                : '',
-              parsedDepositId,
-            ],
-          );
-
-          await this.appendAuditLog(client, {
-            depositLocalId: localId,
-            depositId: parsedDepositId,
-            eventType: isConflictingLateEvent
-              ? 'webhook_late_conflict_blocked'
-              : 'webhook_merged_after_final',
-            actorType: 'webhook',
-            summary: isConflictingLateEvent
-              ? `تم حظر تغيير حالة طلب نهائي (${currentStatus}) عبر Webhook (${normalizedOutcome})`
-              : `دمج إشعار Webhook (${normalizedOutcome}) مع طلب محسوم مسبقاً دون تكرار الرصيد`,
-            details: {eventId, currentStatus, incomingOutcome: normalizedOutcome},
-          });
-
-          return {
-            ok: true,
-            statusCode: 200,
-            outcome: isConflictingLateEvent
-              ? 'final_state_conflict_blocked'
-              : 'merged_with_final_state',
-            duplicate: false,
-            deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-            pendingDispatch: null as PendingFcmDispatch | null,
-            message: 'الطلب محسوم نهائياً مسبقاً — لم يتم تعديل الرصيد.',
-          };
-        }
-
-        // Stale timestamp guard: do not let an older terminal event overwrite a newer confirmed state
-        const confirmedAt = current.api_verified_at
-          ? new Date(String(current.api_verified_at))
-          : current.last_upstream_timestamp
-            ? new Date(String(current.last_upstream_timestamp))
-            : null;
-        if (
-          validEventTimestamp &&
-          confirmedAt &&
-          validEventTimestamp.getTime() < confirmedAt.getTime() &&
-          String(current.external_status) !== 'pending'
-        ) {
-          await this.appendAuditLog(client, {
-            depositLocalId: localId,
-            depositId: parsedDepositId,
-            eventType: 'webhook_stale_event_ignored',
-            actorType: 'webhook',
-            summary: `تجاهل حدث Webhook قديم أقدم من الحالة المؤكدة حالياً`,
-            details: {
-              eventId,
-              eventTimestamp: validEventTimestamp.toISOString(),
-              confirmedAt: confirmedAt.toISOString(),
-            },
-          });
-          return {
-            ok: true,
-            statusCode: 200,
-            outcome: 'stale_event_ignored',
-            duplicate: false,
-            deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-            pendingDispatch: null as PendingFcmDispatch | null,
-            message: 'تم تجاهل حدث قديم أقدم من الحالة المؤكدة حالياً.',
-          };
-        }
-
-        // Amount & Currency Verification
-        const expectedAmount = Number(current.original_amount ?? current.amount);
-        const expectedCurrency = String(
-          current.original_currency ?? current.currency ?? 'SYP',
-        ).toUpperCase();
-        const amountMismatch =
-          incomingAmount !== null &&
-          (!Number.isFinite(incomingAmount) ||
-            Math.abs(incomingAmount - expectedAmount) > 0.0001);
-        const currencyMismatch =
-          incomingCurrency !== null && incomingCurrency !== expectedCurrency;
-
-        if (amountMismatch || currencyMismatch) {
-          const mismatchMsg = `تعارض في بيانات الإيداع عبر Webhook: المتوقع ${expectedAmount} ${expectedCurrency}، الوارد ${incomingAmount ?? '?'} ${incomingCurrency ?? '?'}`;
-          await client.query(
-            `
-            UPDATE deposits
-            SET webhook_status = 'amount_mismatch',
-                webhook_received_at = $1,
-                webhook_event_id = $2,
-                webhook_payload = $3::jsonb,
-                external_status = 'conflict',
-                status = 'verification_failed',
-                status_message = $4,
-                conflict_reason = $4,
-                needs_attention = TRUE,
-                next_retry_at = NULL,
-                updated_at = $1
-            WHERE deposit_id = $5
-            `,
-            [
-              now,
-              eventId,
-              JSON.stringify(sanitizedPayload),
-              mismatchMsg,
-              parsedDepositId,
-            ],
-          );
-
-          await this.appendAuditLog(client, {
-            depositLocalId: localId,
-            depositId: parsedDepositId,
-            eventType: 'webhook_amount_currency_mismatch',
-            actorType: 'webhook',
-            summary: mismatchMsg,
-            details: {
-              expectedAmount,
-              expectedCurrency,
-              incomingAmount,
-              incomingCurrency,
-            },
-          });
-
-          return {
-            ok: true,
-            statusCode: 200,
-            outcome: 'amount_currency_mismatch',
-            duplicate: false,
-            deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-            pendingDispatch: null as PendingFcmDispatch | null,
-            message: mismatchMsg,
-          };
-        }
-
-        // Conflict detection with prior API Verification
-        const priorApiStatus = String(current.api_verification_status ?? 'not_checked');
-        const hasApiWebhookConflict =
-          (priorApiStatus === 'approved' && normalizedOutcome === 'rejected') ||
-          (priorApiStatus === 'rejected' && normalizedOutcome === 'approved');
-
-        if (hasApiWebhookConflict) {
-          const conflictMsg = `تعارض بين نتيجة API (${priorApiStatus}) ونتيجة Webhook (${normalizedOutcome}) — يتطلب مراجعة إدارية`;
-          await client.query(
-            `
-            UPDATE deposits
-            SET webhook_status = 'conflict',
-                webhook_received_at = $1,
-                webhook_event_id = $2,
-                webhook_payload = $3::jsonb,
-                external_status = 'conflict',
-                status = 'verification_failed',
-                status_message = $4,
-                conflict_reason = $4,
-                needs_attention = TRUE,
-                next_retry_at = NULL,
-                updated_at = $1
-            WHERE deposit_id = $5
-            `,
-            [
-              now,
-              eventId,
-              JSON.stringify(sanitizedPayload),
-              conflictMsg,
-              parsedDepositId,
-            ],
-          );
-
-          await this.appendAuditLog(client, {
-            depositLocalId: localId,
-            depositId: parsedDepositId,
-            eventType: 'verification_conflict',
-            actorType: 'webhook',
-            summary: conflictMsg,
-            details: {priorApiStatus, webhookOutcome: normalizedOutcome, eventId},
-          });
-
-          return {
-            ok: true,
-            statusCode: 200,
-            outcome: 'conflict_requires_review',
-            duplicate: false,
-            deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-            pendingDispatch: null as PendingFcmDispatch | null,
-            message: conflictMsg,
-          };
-        }
-
-        if (normalizedOutcome === 'approved') {
-          await client.query(
-            `
-            UPDATE deposits
-            SET webhook_status = 'received_approved',
-                webhook_received_at = $1,
-                webhook_event_id = $2,
-                webhook_payload = $3::jsonb,
-                external_status = 'verified',
-                last_upstream_timestamp = COALESCE($4, last_upstream_timestamp),
-                last_checked_at = $1,
-                next_retry_at = NULL,
-                updated_at = $1
-            WHERE deposit_id = $5
-            `,
-            [
-              now,
-              eventId,
-              JSON.stringify(sanitizedPayload),
-              validEventTimestamp,
-              parsedDepositId,
-            ],
-          );
-
-          if (settings.approvalPolicy === 'automatic') {
-            const creditOutcome = await this.creditDepositAtomically(
-              client,
-              current,
-              {
-                adminReviewStatus: 'not_required',
-                statusMessage:
-                  webhookMessage ||
-                  'تم تأكيد الإيداع عبر Webhook وإضافة الرصيد تلقائياً',
-                actorType: 'webhook',
-              },
-            );
-
-            return {
-              ok: true,
-              statusCode: 200,
-              outcome: creditOutcome.creditedNow
-                ? 'approved_and_credited'
-                : 'already_credited',
-              duplicate: false,
-              deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-              pendingDispatch: creditOutcome.pendingDispatch,
-              message: 'تم تأكيد الإيداع عبر Webhook وإضافة الرصيد تلقائياً.',
-            };
-          }
-
-          await client.query(
-            `
-            UPDATE deposits
-            SET status = 'awaiting_admin_approval',
-                admin_review_status = 'pending_review',
-                status_message = $1,
-                needs_attention = TRUE,
-                updated_at = $2
-            WHERE deposit_id = $3
-            `,
-            [
-              webhookMessage ||
-                'أكد SC - STORE نجاح الإيداع عبر Webhook — بانتظار موافقة الأدمن لإضافة الرصيد',
-              now,
-              parsedDepositId,
-            ],
-          );
-
-          await this.appendAuditLog(client, {
-            depositLocalId: localId,
-            depositId: parsedDepositId,
-            eventType: 'awaiting_admin_approval',
-            actorType: 'webhook',
-            summary: `تأكيد نجاح الإيداع عبر Webhook وتحويله لانتظار موافقة الأدمن (${settings.approvalPolicy})`,
-            details: {policy: settings.approvalPolicy, eventId},
-          });
-
-          return {
-            ok: true,
-            statusCode: 200,
-            outcome: 'verified_awaiting_admin_approval',
-            duplicate: false,
-            deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-            pendingDispatch: null as PendingFcmDispatch | null,
-            message: 'تم تأكيد الإيداع عبر Webhook وينتظر موافقة الأدمن.',
-          };
-        }
-
-        if (normalizedOutcome === 'rejected') {
-          const reason =
-            webhookMessage || 'تم رفض طلب الإيداع من قِبل SC - STORE عبر Webhook.';
-          await client.query(
-            `
-            UPDATE deposits
-            SET webhook_status = 'received_rejected',
-                webhook_received_at = $1,
-                webhook_event_id = $2,
-                webhook_payload = $3::jsonb,
-                external_status = 'rejected',
-                status = 'rejected',
-                financial_status = 'rejected_no_credit',
-                status_message = $4,
-                rejection_reason = CASE WHEN rejection_reason = '' THEN $4 ELSE rejection_reason END,
-                last_upstream_timestamp = COALESCE($5, last_upstream_timestamp),
-                last_checked_at = $1,
-                next_retry_at = NULL,
-                needs_attention = FALSE,
-                updated_at = $1
-            WHERE deposit_id = $6
-            `,
-            [
-              now,
-              eventId,
-              JSON.stringify(sanitizedPayload),
-              reason,
-              validEventTimestamp,
-              parsedDepositId,
-            ],
-          );
-
-          const notifTitle = `تم رفض طلب الإيداع ${current.deposit_number}`;
-          const recorded = await recordTypedNotification(
-            client as unknown as PoolClient,
-            {
-              userId: Number(current.user_id),
-              type: 'deposit_failed',
-              title: notifTitle,
-              body: reason,
-              eventKey: `deposit_failed:${parsedDepositId}`,
-            },
-          );
-          const pendingDispatch: PendingFcmDispatch | null = recorded.inserted
-            ? {
-                userId: Number(current.user_id),
-                type: 'deposit_failed',
-                title: notifTitle,
-                body: reason,
-                notificationId: recorded.notificationId ?? undefined,
-                route: 'deposit-history',
-                data: {
-                  depositId: String(parsedDepositId),
-                  depositNumber: String(current.deposit_number),
-                },
-              }
-            : null;
-
-          return {
-            ok: true,
-            statusCode: 200,
-            outcome: 'rejected_by_webhook',
-            duplicate: false,
-            deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-            pendingDispatch,
-            message: 'تم تسجيل رفض SC - STORE عبر Webhook دون إضافة رصيد.',
-          };
-        }
-
-        // Non-terminal status (pending / processing)
-        const nextStatus: DepositLifecycleStatus =
-          normalizedOutcome === 'processing' ? 'processing' : 'pending';
-        await client.query(
-          `
-          UPDATE deposits
-          SET webhook_status = 'received_pending',
-              webhook_received_at = $1,
-              webhook_event_id = $2,
-              webhook_payload = $3::jsonb,
-              external_status = $4,
-              status = $5,
-              status_message = COALESCE(NULLIF($6, ''), status_message),
-              last_checked_at = $1,
-              updated_at = $1
-          WHERE deposit_id = $7
-          `,
-          [
-            now,
-            eventId,
-            JSON.stringify(sanitizedPayload),
-            nextStatus,
-            nextStatus,
-            webhookMessage,
-            parsedDepositId,
-          ],
-        );
-
-        return {
-          ok: true,
-          statusCode: 200,
-          outcome: `non_terminal_${nextStatus}`,
-          duplicate: false,
-          deposit: await this.fetchAdminDepositJoined(client, parsedDepositId),
-          pendingDispatch: null as PendingFcmDispatch | null,
-          message: 'تم استلام إشعار غير نهائي للطلب وما زال قيد المعالجة.',
-        };
-      });
-    });
-
-    if (result.pendingDispatch && this.deps.onFcmDispatch) {
-      this.deps.onFcmDispatch(result.pendingDispatch);
-    }
-
-    const {pendingDispatch: _omit, ...response} = result;
-    return response;
-  }
-
   async verifyDepositViaApi(
     depositId: number,
     options: {
-      trigger:
-        | 'admin_manual'
-        | 'scheduled_retry'
-        | 'admin_approve_precheck'
-        | 'instant_sync';
+      trigger: 'admin_manual' | 'scheduled_retry' | 'admin_approve_precheck';
       actor?: DepositActor;
     },
   ): Promise<{
@@ -1955,30 +1321,22 @@ export class DepositVerificationService {
         const current = lockedRes.rows[0];
         const localId = Number(current.id);
         const now = this.now();
-        const isInstantSync = options.trigger === 'instant_sync';
         const prevAttempts = Number(current.verification_attempts ?? 0);
-        const nextAttemptCount = isInstantSync ? prevAttempts : prevAttempts + 1;
-        const maxAttempts = settings.retryDelaysMinutes.length;
+        const nextAttemptCount = prevAttempts + 1;
 
         const currentStatus = normalizeLifecycleStatus(current.status);
         const isFinalApproved = Boolean(current.credited) && currentStatus === 'approved';
         const isFinalRejected = currentStatus === 'rejected';
 
-        // Helper to compute next retry timestamp
-        const computeNextRetryAt = (): Date | null => {
-          if (!settings.autoRetryEnabled || nextAttemptCount >= maxAttempts) {
+        const computeNextSchedule = (): Date | null => {
+          if (isFinalApproved || isFinalRejected) {
             return null;
           }
-          const delayMin =
-            settings.retryDelaysMinutes[nextAttemptCount] ??
-            settings.retryDelaysMinutes[settings.retryDelaysMinutes.length - 1] ??
-            30;
-          const createdMs = new Date(String(current.created_at)).getTime();
-          const targetMs = Math.max(
-            now.getTime() + 10_000,
-            createdMs + delayMin * 60_000,
-          );
-          return new Date(targetMs);
+          return computeNextApiCheckAt({
+            createdAt: new Date(String(current.created_at)),
+            now,
+            settings,
+          });
         };
 
         // Case 1: API Network Error / Timeout / 5xx / Payload Error
@@ -1997,26 +1355,7 @@ export class DepositVerificationService {
             ? 'timeout'
             : 'failed';
 
-          // On background/instant sync, ignore transient network errors without failing deposit or burning attempts
-          if (isInstantSync) {
-            await client.query(
-              `UPDATE deposits SET last_checked_at = $1, updated_at = $1 WHERE deposit_id = $2`,
-              [now, depositId],
-            );
-            const updated = await this.fetchAdminDepositJoined(client, depositId);
-            return {
-              deposit: updated!,
-              upstreamStatus: apiStatus,
-              message: failureReason,
-              creditedNow: false,
-              alreadyCredited: Boolean(current.credited),
-              verificationSucceeded: false,
-              pendingDispatch: null as PendingFcmDispatch | null,
-            };
-          }
-
-          const nextRetry =
-            isFinalApproved || isFinalRejected ? null : computeNextRetryAt();
+          const nextRetry = computeNextSchedule();
           const exhausted =
             !isFinalApproved && !isFinalRejected && nextRetry === null;
 
@@ -2082,6 +1421,7 @@ export class DepositVerificationService {
             details: {
               trigger: options.trigger,
               attempt: nextAttemptCount,
+              nextCheckAt: nextRetry ? nextRetry.toISOString() : null,
               exhausted,
               response: sanitizedResponse,
             },
@@ -2093,7 +1433,7 @@ export class DepositVerificationService {
               depositId,
               eventType: 'retry_exhausted',
               actorType: 'scheduler',
-              summary: `انتهت محاولات التحقق التلقائية (${nextAttemptCount}) — يتطلب مراجعة يدوية من الأدمن`,
+              summary: `توقف التحقق التلقائي بعد بلوغ الحد الأقصى (${nextAttemptCount} محاولة) — يتطلب مراجعة يدوية من الأدمن`,
               details: {attempts: nextAttemptCount},
             });
           }
@@ -2115,25 +1455,9 @@ export class DepositVerificationService {
           const msg =
             upstreamMessage ||
             'لم يتم العثور على طلب الإيداع في SC - STORE (Not Found).';
-          const ageMs = now.getTime() - new Date(String(current.created_at)).getTime();
-          if (isInstantSync && ageMs < 15_000) {
-            await client.query(
-              `UPDATE deposits SET last_checked_at = $1, updated_at = $1 WHERE deposit_id = $2`,
-              [now, depositId],
-            );
-            const updated = await this.fetchAdminDepositJoined(client, depositId);
-            return {
-              deposit: updated!,
-              upstreamStatus: 'pending',
-              message: msg,
-              creditedNow: false,
-              alreadyCredited: Boolean(current.credited),
-              verificationSucceeded: false,
-              pendingDispatch: null as PendingFcmDispatch | null,
-            };
-          }
-          const nextRetry =
-            isFinalApproved || isFinalRejected ? null : computeNextRetryAt();
+          const nextRetry = computeNextSchedule();
+          const exhausted =
+            !isFinalApproved && !isFinalRejected && nextRetry === null;
 
           if (!isFinalApproved && !isFinalRejected) {
             await client.query(
@@ -2169,14 +1493,28 @@ export class DepositVerificationService {
             depositId,
             eventType: 'api_verify_not_found',
             actorType:
-              options.trigger === 'scheduled_retry' || isInstantSync
-                ? 'scheduler'
-                : 'admin',
+              options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
             actorId: options.actor?.userId ?? null,
             actorEmail: options.actor?.email ?? null,
             summary: msg,
-            details: {trigger: options.trigger, attempt: nextAttemptCount},
+            details: {
+              trigger: options.trigger,
+              attempt: nextAttemptCount,
+              nextCheckAt: nextRetry ? nextRetry.toISOString() : null,
+              exhausted,
+            },
           });
+
+          if (exhausted) {
+            await this.appendAuditLog(client, {
+              depositLocalId: localId,
+              depositId,
+              eventType: 'retry_exhausted',
+              actorType: 'scheduler',
+              summary: `توقف التحقق التلقائي بعد بلوغ الحد الأقصى (${nextAttemptCount} محاولة) — يتطلب مراجعة يدوية من الأدمن`,
+              details: {attempts: nextAttemptCount},
+            });
+          }
 
           const updated = await this.fetchAdminDepositJoined(client, depositId);
           return {
@@ -2278,69 +1616,6 @@ export class DepositVerificationService {
           };
         }
 
-        // Case 4: Conflict detection between Webhook and API
-        const webhookStatus = String(current.webhook_status ?? 'not_received');
-        const hasWebhookApiConflict =
-          (webhookStatus === 'received_rejected' &&
-            normalizedUpstream === 'approved') ||
-          (webhookStatus === 'received_approved' &&
-            normalizedUpstream === 'rejected');
-
-        if (hasWebhookApiConflict) {
-          const conflictMsg = `تعارض بين Webhook (${webhookStatus}) ونتيجة API (${normalizedUpstream}) — يتطلب مراجعة إدارية`;
-          if (!isFinalApproved && !isFinalRejected) {
-            await client.query(
-              `
-              UPDATE deposits
-              SET api_verification_status = 'conflict',
-                  api_verified_at = $1,
-                  api_last_error = $2,
-                  api_last_response = $3::jsonb,
-                  external_status = 'conflict',
-                  status = 'verification_failed',
-                  status_message = $2,
-                  conflict_reason = $2,
-                  verification_attempts = $4,
-                  next_retry_at = NULL,
-                  needs_attention = TRUE,
-                  last_checked_at = $1,
-                  updated_at = $1
-              WHERE deposit_id = $5
-              `,
-              [
-                now,
-                conflictMsg,
-                JSON.stringify(sanitizedResponse),
-                nextAttemptCount,
-                depositId,
-              ],
-            );
-          }
-
-          await this.appendAuditLog(client, {
-            depositLocalId: localId,
-            depositId,
-            eventType: 'verification_conflict',
-            actorType:
-              options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
-            actorId: options.actor?.userId ?? null,
-            actorEmail: options.actor?.email ?? null,
-            summary: conflictMsg,
-            details: {webhookStatus, apiResult: normalizedUpstream},
-          });
-
-          const updated = await this.fetchAdminDepositJoined(client, depositId);
-          return {
-            deposit: updated!,
-            upstreamStatus: 'conflict',
-            message: conflictMsg,
-            creditedNow: false,
-            alreadyCredited: Boolean(current.credited),
-            verificationSucceeded: false,
-            pendingDispatch: null as PendingFcmDispatch | null,
-          };
-        }
-
         // Case 5: If deposit is already final, merge verification status without modifying financial state
         if (isFinalApproved || isFinalRejected) {
           await client.query(
@@ -2419,14 +1694,10 @@ export class DepositVerificationService {
             depositId,
             eventType: 'api_verify_approved',
             actorType:
-              options.trigger === 'scheduled_retry' || isInstantSync
-                ? 'scheduler'
-                : 'admin',
+              options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
             actorId: options.actor?.userId ?? null,
             actorEmail: options.actor?.email ?? null,
-            summary: isInstantSync
-              ? `تأكيد نجاح الإيداع فورياً عبر SC - STORE API`
-              : `تأكيد نجاح الإيداع عبر SC - STORE API (المحاولة ${nextAttemptCount})`,
+            summary: `تأكيد نجاح الإيداع عبر SC - STORE API (المحاولة ${nextAttemptCount})`,
             details: {
               trigger: options.trigger,
               policy: settings.approvalPolicy,
@@ -2447,9 +1718,7 @@ export class DepositVerificationService {
                   upstreamMessage ||
                   'تم تأكيد الإيداع عبر SC - STORE API وإضافة الرصيد تلقائياً',
                 actorType:
-                  options.trigger === 'scheduled_retry' || isInstantSync
-                    ? 'scheduler'
-                    : 'admin',
+                  options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
                 actor: options.actor,
               },
             );
@@ -2535,9 +1804,7 @@ export class DepositVerificationService {
             depositId,
             eventType: 'api_verify_rejected',
             actorType:
-              options.trigger === 'scheduled_retry' || isInstantSync
-                ? 'scheduler'
-                : 'admin',
+              options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
             actorId: options.actor?.userId ?? null,
             actorEmail: options.actor?.email ?? null,
             summary: `رفض طلب الإيداع عبر SC - STORE API: ${rejectMsg}`,
@@ -2584,15 +1851,9 @@ export class DepositVerificationService {
 
         // Case 8: Pending or Processing
         const nextStatus: DepositLifecycleStatus =
-          normalizedUpstream === 'processing'
-            ? 'processing'
-            : currentStatus === 'awaiting_verification'
-              ? 'awaiting_verification'
-              : 'pending';
-        const nextRetry = isInstantSync
-          ? (current.next_retry_at ? new Date(String(current.next_retry_at)) : null)
-          : computeNextRetryAt();
-        const exhausted = !isInstantSync && nextRetry === null;
+          normalizedUpstream === 'processing' ? 'processing' : 'pending';
+        const nextRetry = computeNextSchedule();
+        const exhausted = nextRetry === null;
 
         await client.query(
           `
@@ -2628,25 +1889,30 @@ export class DepositVerificationService {
           ],
         );
 
-        if (!isInstantSync || nextStatus !== currentStatus) {
+        await this.appendAuditLog(client, {
+          depositLocalId: localId,
+          depositId,
+          eventType: 'api_verify_non_terminal',
+          actorType:
+            options.trigger === 'scheduled_retry' ? 'scheduler' : 'admin',
+          actorId: options.actor?.userId ?? null,
+          actorEmail: options.actor?.email ?? null,
+          summary: `نتيجة فحص API: ${normalizedUpstream} (المحاولة ${nextAttemptCount})`,
+          details: {
+            trigger: options.trigger,
+            nextCheckAt: nextRetry ? nextRetry.toISOString() : null,
+            exhausted,
+          },
+        });
+
+        if (exhausted) {
           await this.appendAuditLog(client, {
             depositLocalId: localId,
             depositId,
-            eventType: 'api_verify_non_terminal',
-            actorType:
-              options.trigger === 'scheduled_retry' || isInstantSync
-                ? 'scheduler'
-                : 'admin',
-            actorId: options.actor?.userId ?? null,
-            actorEmail: options.actor?.email ?? null,
-            summary: isInstantSync
-              ? `تحديث فوري للحالة من SC - STORE API: ${normalizedUpstream}`
-              : `نتيجة فحص API: ${normalizedUpstream} (المحاولة ${nextAttemptCount})`,
-            details: {
-              trigger: options.trigger,
-              nextRetryAt: nextRetry ? nextRetry.toISOString() : null,
-              exhausted,
-            },
+            eventType: 'retry_exhausted',
+            actorType: 'scheduler',
+            summary: `توقف التحقق التلقائي بعد بلوغ الحد الأقصى (${nextAttemptCount} محاولة) — يتطلب مراجعة يدوية من الأدمن`,
+            details: {attempts: nextAttemptCount},
           });
         }
 
@@ -3161,72 +2427,33 @@ export class DepositVerificationService {
   }
 
   async runScheduledMonitoringTick(): Promise<{
-    markedAwaitingVerification: number;
     retriedDepositIds: number[];
   }> {
     const now = this.now();
     const settings = await this.getSettings();
-    let markedAwaitingVerification = 0;
-
-    // 1. Flag delayed deposits whose webhook deadline has passed
-    const overdueRes = await this.deps.query(
-      `
-      UPDATE deposits
-      SET status = 'awaiting_verification',
-          needs_attention = TRUE,
-          status_message = CASE
-            WHEN status_message = '' THEN 'تأخر وصول إشعار Webhook — بانتظار التحقق عبر API'
-            ELSE status_message
-          END,
-          updated_at = $1
-      WHERE credited = FALSE
-        AND status IN ('pending', 'processing')
-        AND webhook_status = 'not_received'
-        AND webhook_deadline_at IS NOT NULL
-        AND webhook_deadline_at <= $1
-      RETURNING id, deposit_id
-      `,
-      [now],
-    );
-
-    markedAwaitingVerification = overdueRes.rows.length;
-    for (const row of overdueRes.rows) {
-      await this.appendAuditLog(this.deps, {
-        depositLocalId: Number(row.id),
-        depositId: Number(row.deposit_id),
-        eventType: 'webhook_delayed_flagged',
-        actorType: 'scheduler',
-        summary: 'تجاوز طلب الإيداع مهلة انتظار Webhook وتم تصنيفه كـ Awaiting Verification',
-        details: {webhookTimeoutMinutes: settings.webhookTimeoutMinutes},
-      }).catch(() => {});
-    }
-
-    // 2. Run scheduled API checks for due deposits (bounded batch)
     const retriedDepositIds: number[] = [];
+
     if (!settings.autoRetryEnabled) {
-      return {markedAwaitingVerification, retriedDepositIds};
+      return {retriedDepositIds};
     }
 
     const {apiKey} = this.deps.getScConfig();
     if (!apiKey) {
-      return {markedAwaitingVerification, retriedDepositIds};
+      return {retriedDepositIds};
     }
 
-    const maxAttempts = settings.retryDelaysMinutes.length;
     const dueRes = await this.deps.query(
       `
       SELECT deposit_id
       FROM deposits
       WHERE credited = FALSE
         AND status IN ('pending', 'processing', 'awaiting_verification', 'verification_failed')
-        AND webhook_status = 'not_received'
-        AND verification_attempts < $1
         AND next_retry_at IS NOT NULL
-        AND next_retry_at <= $2
+        AND next_retry_at <= $1
       ORDER BY next_retry_at ASC
-      LIMIT 10
+      LIMIT 15
       `,
-      [maxAttempts, now],
+      [now],
     );
 
     for (const row of dueRes.rows) {
@@ -3240,103 +2467,6 @@ export class DepositVerificationService {
       }
     }
 
-    return {markedAwaitingVerification, retriedDepositIds};
-  }
-
-  async syncOpenDepositsNow(options?: {
-    userId?: number;
-    maxDeposits?: number;
-    minCheckAgeMs?: number;
-    maxAgeMinutes?: number;
-  }): Promise<{
-    checkedDepositIds: number[];
-    updatedDepositIds: number[];
-  }> {
-    const {apiKey} = this.deps.getScConfig();
-    if (!apiKey) {
-      return {checkedDepositIds: [], updatedDepositIds: []};
-    }
-
-    const now = this.now();
-    const minCheckAgeMs = Math.max(0, options?.minCheckAgeMs ?? 2_000);
-    const cutoffCheck = new Date(now.getTime() - minCheckAgeMs);
-    const maxDeposits = Math.min(25, Math.max(1, options?.maxDeposits ?? 10));
-
-    const whereClauses: string[] = [
-      `credited = FALSE`,
-      `status IN ('pending', 'processing', 'awaiting_verification')`,
-      `webhook_status = 'not_received'`,
-    ];
-    const params: unknown[] = [];
-
-    if (options?.userId && Number.isSafeInteger(options.userId)) {
-      params.push(options.userId);
-      whereClauses.push(`user_id = $${params.length}`);
-    }
-
-    if (minCheckAgeMs > 0) {
-      params.push(cutoffCheck);
-      whereClauses.push(
-        `(last_checked_at IS NULL OR last_checked_at <= $${params.length})`,
-      );
-    }
-
-    if (options?.maxAgeMinutes && options.maxAgeMinutes > 0) {
-      const minCreatedAt = new Date(
-        now.getTime() - options.maxAgeMinutes * 60_000,
-      );
-      params.push(minCreatedAt);
-      whereClauses.push(`created_at >= $${params.length}`);
-    }
-
-    params.push(maxDeposits);
-    const limitIdx = params.length;
-
-    const openRes = await this.deps.query(
-      `
-      SELECT deposit_id, status
-      FROM deposits
-      WHERE ${whereClauses.join(' AND ')}
-      ORDER BY created_at DESC
-      LIMIT $${limitIdx}
-      `,
-      params,
-    );
-
-    const targets = openRes.rows
-      .map((r) => ({
-        depositId: Number(r.deposit_id),
-        prevStatus: String(r.status ?? ''),
-      }))
-      .filter((t) => Number.isSafeInteger(t.depositId) && t.depositId > 0);
-
-    if (targets.length === 0) {
-      return {checkedDepositIds: [], updatedDepositIds: []};
-    }
-
-    const checkedDepositIds: number[] = [];
-    const updatedDepositIds: number[] = [];
-
-    // Process in bounded concurrent batches of 5 for sub-second updates
-    for (let i = 0; i < targets.length; i += 5) {
-      const batch = targets.slice(i, i + 5);
-      await Promise.all(
-        batch.map(async (item) => {
-          try {
-            const res = await this.verifyDepositViaApi(item.depositId, {
-              trigger: 'instant_sync',
-            });
-            checkedDepositIds.push(item.depositId);
-            if (res.deposit.status !== item.prevStatus || res.creditedNow) {
-              updatedDepositIds.push(item.depositId);
-            }
-          } catch (err) {
-            console.warn(`Instant deposit sync failed for ${item.depositId}:`, err);
-          }
-        }),
-      );
-    }
-
-    return {checkedDepositIds, updatedDepositIds};
+    return {retriedDepositIds};
   }
 }

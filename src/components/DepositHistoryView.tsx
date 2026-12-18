@@ -142,7 +142,7 @@ export function DepositHistoryView({
       if (document.visibilityState === 'visible') {
         void loadDeposits(true);
       }
-    }, 3_500);
+    }, 15_000);
     return () => window.clearInterval(timer);
   }, [hasOpenDeposits, loadDeposits]);
 

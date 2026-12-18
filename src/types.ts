@@ -223,16 +223,6 @@ export type DepositStatus =
   | 'error_not_found'
   | string;
 
-export type DepositWebhookStatus =
-  | 'not_received'
-  | 'received_approved'
-  | 'received_rejected'
-  | 'received_pending'
-  | 'invalid_signature'
-  | 'amount_mismatch'
-  | 'conflict'
-  | string;
-
 export type DepositApiVerificationStatus =
   | 'not_checked'
   | 'pending'
@@ -280,9 +270,11 @@ export interface DepositAdminPermissions {
 
 export interface DepositVerificationSettings {
   approvalPolicy: DepositApprovalPolicy;
-  webhookTimeoutMinutes: number;
   autoRetryEnabled: boolean;
-  retryDelaysMinutes: number[];
+  phase1IntervalMinutes: number;
+  phase1DurationMinutes: number;
+  phase2IntervalMinutes: number;
+  maxVerificationMinutes: number;
   usdExchangeRate: number | null;
   apiTimeoutMs: number;
   adminPermissions: DepositAdminPermissions;
@@ -291,37 +283,18 @@ export interface DepositVerificationSettings {
 
 export interface DepositIntegrationStatus {
   scApiConfigured: boolean;
-  webhookSecretConfigured: boolean;
   scApiBaseUrl?: string;
-  webhookPath?: string;
-  webhookAliasPath?: string;
-  productionWebhookUrl?: string;
-  productionWebhookAliasUrl?: string;
 }
 
 export interface DepositConnectionTestResponse {
   checkedAt: string;
-  webhookUrl: string;
-  webhookAliasUrl: string;
   scApiConfigured: boolean;
-  webhookSecretConfigured: boolean;
+  scApiBaseUrl?: string;
   scApiCheck: {
     ok: boolean;
     statusCode: number | null;
     message: string;
     merchantEmail?: string | null;
-  };
-  localWebhookCheck: {
-    ok: boolean;
-    statusCode: number | null;
-    outcome: string;
-    message: string;
-  };
-  productionWebhookCheck: {
-    reachable: boolean;
-    routeDeployed: boolean;
-    statusCode: number | null;
-    message: string;
   };
 }
 
@@ -330,7 +303,7 @@ export interface DepositAuditLogItem {
   depositLocalId: number | null;
   depositId: number | null;
   eventType: string;
-  actorType: 'user' | 'webhook' | 'scheduler' | 'admin' | 'system' | string;
+  actorType: 'user' | 'scheduler' | 'admin' | 'system' | string;
   actorId: number | null;
   actorEmail: string | null;
   summary: string;
@@ -360,9 +333,6 @@ export interface DepositItem {
   txId: string;
   status: DepositStatus;
   statusMessage: string;
-  webhookStatus?: DepositWebhookStatus;
-  webhookReceivedAt?: string | null;
-  webhookEventId?: string | null;
   apiVerificationStatus?: DepositApiVerificationStatus;
   apiVerifiedAt?: string | null;
   apiLastError?: string;
@@ -371,7 +341,6 @@ export interface DepositItem {
   financialStatus?: DepositFinancialStatus;
   verificationAttempts?: number;
   nextRetryAt?: string | null;
-  webhookDeadlineAt?: string | null;
   needsAttention?: boolean;
   conflictReason?: string;
   reviewedByUserId?: number | null;

@@ -167,11 +167,6 @@ function getScConfig(): {baseUrl: string; apiKey: string} {
   return {baseUrl, apiKey};
 }
 
-function getScWebhookSecret(): string {
-  const rawSecret = process.env.SC_WEBHOOK_SECRET?.trim() ?? '';
-  return rawSecret ? stripWrappingQuotes(rawSecret) : '';
-}
-
 const depositVerificationService = new DepositVerificationService({
   query: async (text, params) => {
     const db = await getDb();
@@ -181,7 +176,6 @@ const depositVerificationService = new DepositVerificationService({
     return await withTransaction(async (client) => fn(client));
   },
   getScConfig,
-  getWebhookSecret: getScWebhookSecret,
   onFcmDispatch: (dispatch) => {
     void dispatchUserFcmNotification(dispatch);
   },
@@ -3509,48 +3503,8 @@ async function startServer() {
       createdColumnsCount: schemaStatus?.missingColumnsCreated.length ?? 0,
       emailConfigured: Boolean(getResendApiKey()),
       scConfigured: Boolean(getScConfig().apiKey),
-      scWebhookConfigured: Boolean(getScWebhookSecret()),
     });
   });
-
-  const handleScDepositWebhook = async (
-    req: Request,
-    res: Response,
-    next: NextFunction,
-  ) => {
-    try {
-      const rawBody =
-        (req as Request & {rawBody?: Buffer}).rawBody ??
-        Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
-      const signatureHeader = String(
-        req.headers['x-webhook-signature'] ??
-          req.headers['x-sc-signature'] ??
-          req.headers['x-signature'] ??
-          req.headers['x-hub-signature-256'] ??
-          '',
-      );
-      const result = await depositVerificationService.handleWebhook({
-        rawBody,
-        signatureHeader,
-        body: req.body,
-      });
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(result.statusCode).json(result);
-    } catch (err) {
-      if (err instanceof DepositOperationError) {
-        res.status(err.statusCode).json({
-          ok: false,
-          error: err.message,
-          code: err.code,
-        });
-        return;
-      }
-      next(err);
-    }
-  };
-
-  app.post('/api/webhooks/sc-store', handleScDepositWebhook);
-  app.post('/api/webhooks/sc-store/deposits', handleScDepositWebhook);
 
   app.get('/api/maintenance', async (_req, res, next) => {
     try {
@@ -4548,14 +4502,6 @@ async function startServer() {
     requireAuth,
     async (req: AuthedRequest, res, next) => {
       try {
-        await depositVerificationService
-          .syncOpenDepositsNow({
-            userId: req.user!.id,
-            maxDeposits: 10,
-            minCheckAgeMs: 2_000,
-          })
-          .catch(() => {});
-
         const db = await getDb();
         const [result, userRes] = await Promise.all([
           db.query(
@@ -4582,52 +4528,6 @@ async function startServer() {
         res.json({
           deposits: result.rows.map((row) => mapHybridDepositRow(row)),
           balanceSyp,
-        });
-      } catch (err) {
-        next(err);
-      }
-    },
-  );
-
-  app.post(
-    '/api/deposits/sync-pending',
-    requireAuth,
-    async (req: AuthedRequest, res, next) => {
-      try {
-        const syncOutcome = await depositVerificationService.syncOpenDepositsNow({
-          userId: req.user!.id,
-          maxDeposits: 15,
-          minCheckAgeMs: 0,
-        });
-
-        const db = await getDb();
-        const [result, userRes] = await Promise.all([
-          db.query(
-            `
-            SELECT *
-            FROM deposits
-            WHERE user_id = $1
-            ORDER BY created_at DESC
-            LIMIT 50
-            `,
-            [req.user!.id],
-          ),
-          db.query(`SELECT balance_syp FROM users WHERE id = $1 LIMIT 1`, [
-            req.user!.id,
-          ]),
-        ]);
-
-        const balanceSyp =
-          userRes.rows.length > 0
-            ? Number(userRes.rows[0].balance_syp ?? 0)
-            : req.user!.balanceSyp;
-
-        res.setHeader('Cache-Control', 'no-store');
-        res.json({
-          deposits: result.rows.map((row) => mapHybridDepositRow(row)),
-          balanceSyp,
-          checkedCount: syncOutcome.checkedDepositIds.length,
-          updatedCount: syncOutcome.updatedDepositIds.length,
         });
       } catch (err) {
         next(err);
@@ -5071,22 +4971,6 @@ async function startServer() {
         const dateTo =
           typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
 
-        if (
-          !statusFilter ||
-          statusFilter === 'all' ||
-          statusFilter === 'pending' ||
-          statusFilter === 'processing' ||
-          statusFilter === 'awaiting_verification' ||
-          statusFilter === 'needs_attention'
-        ) {
-          await depositVerificationService
-            .syncOpenDepositsNow({
-              maxDeposits: 10,
-              minCheckAgeMs: 2_500,
-            })
-            .catch(() => {});
-        }
-
         const [allResult, settings] = await Promise.all([
           db.query(
             `
@@ -5198,13 +5082,7 @@ async function startServer() {
           settings,
           integrationStatus: {
             scApiConfigured: Boolean(getScConfig().apiKey),
-            webhookSecretConfigured: Boolean(getScWebhookSecret()),
             scApiBaseUrl: getScConfig().baseUrl,
-            webhookPath: '/api/webhooks/sc-store',
-            webhookAliasPath: '/api/webhooks/sc-store/deposits',
-            productionWebhookUrl: 'https://nexin-store.top/api/webhooks/sc-store',
-            productionWebhookAliasUrl:
-              'https://nexin-store.top/api/webhooks/sc-store/deposits',
           },
         });
       } catch (err) {
@@ -5382,13 +5260,7 @@ async function startServer() {
           settings,
           integrationStatus: {
             scApiConfigured: Boolean(getScConfig().apiKey),
-            webhookSecretConfigured: Boolean(getScWebhookSecret()),
             scApiBaseUrl: getScConfig().baseUrl,
-            webhookPath: '/api/webhooks/sc-store',
-            webhookAliasPath: '/api/webhooks/sc-store/deposits',
-            productionWebhookUrl: 'https://nexin-store.top/api/webhooks/sc-store',
-            productionWebhookAliasUrl:
-              'https://nexin-store.top/api/webhooks/sc-store/deposits',
           },
         });
       } catch (err) {
@@ -5435,11 +5307,8 @@ async function startServer() {
         }
 
         const {baseUrl, apiKey} = getScConfig();
-        const webhookSecret = getScWebhookSecret();
-        const productionWebhookUrl = 'https://nexin-store.top/api/webhooks/sc-store';
-        const localWebhookUrl = `http://127.0.0.1:${port}/api/webhooks/sc-store`;
 
-        // 1. Live SC-STORE API test (/me)
+        // Live SC-STORE API test (/me)
         let scApiCheck: {
           ok: boolean;
           statusCode: number | null;
@@ -5492,139 +5361,12 @@ async function startServer() {
           }
         }
 
-        // 2. Live Local Webhook Endpoint + HMAC-SHA256 Test
-        const testPayloadJson = JSON.stringify({
-          event: 'webhook.test',
-          event_id: `evt_test_${Date.now()}`,
-          test: true,
-          timestamp: new Date().toISOString(),
-        });
-        const hmacSignature = webhookSecret
-          ? crypto
-              .createHmac('sha256', webhookSecret)
-              .update(Buffer.from(testPayloadJson, 'utf8'))
-              .digest('hex')
-          : '';
-
-        let localWebhookCheck: {
-          ok: boolean;
-          statusCode: number | null;
-          outcome: string;
-          message: string;
-        };
-        if (!webhookSecret) {
-          localWebhookCheck = {
-            ok: false,
-            statusCode: null,
-            outcome: 'secret_missing',
-            message:
-              'متغير البيئة SC_WEBHOOK_SECRET غير مضبوط — لا يمكن توقيع أو قبول إشعارات Webhook بعد.',
-          };
-        } else {
-          try {
-            const localRes = await fetch(localWebhookUrl, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Webhook-Signature': hmacSignature,
-              },
-              body: testPayloadJson,
-              signal: AbortSignal.timeout(5_000),
-            });
-            const localBody = (await localRes.json().catch(() => ({}))) as {
-              ok?: boolean;
-              outcome?: string;
-              message?: string;
-              error?: string;
-            };
-            const ok =
-              localRes.ok &&
-              localBody.ok === true &&
-              localBody.outcome === 'webhook_test_succeeded';
-            localWebhookCheck = {
-              ok,
-              statusCode: localRes.status,
-              outcome: String(localBody.outcome ?? ''),
-              message: ok
-                ? 'نجح الاختبار الفعلي للـ Webhook المحلي والتحقق من توقيع HMAC-SHA256.'
-                : localBody.error ||
-                  localBody.message ||
-                  `استجاب المسار بالحالة HTTP ${localRes.status}`,
-            };
-          } catch (err) {
-            localWebhookCheck = {
-              ok: false,
-              statusCode: null,
-              outcome: 'request_failed',
-              message:
-                err instanceof Error
-                  ? `تعذر اختبار المسار المحلي: ${err.message}`
-                  : 'تعذر اختبار المسار المحلي',
-            };
-          }
-        }
-
-        // 3. Live Public Domain HTTPS Probe (https://nexin-store.top/api/webhooks/sc-store)
-        let productionWebhookCheck: {
-          reachable: boolean;
-          routeDeployed: boolean;
-          statusCode: number | null;
-          message: string;
-        };
-        try {
-          const prodHeaders: Record<string, string> = {
-            'Content-Type': 'application/json',
-          };
-          if (hmacSignature) {
-            prodHeaders['X-Webhook-Signature'] = hmacSignature;
-          }
-          const prodRes = await fetch(productionWebhookUrl, {
-            method: 'POST',
-            headers: prodHeaders,
-            body: testPayloadJson,
-            signal: AbortSignal.timeout(8_000),
-          });
-          const prodBody = (await prodRes.json().catch(() => ({}))) as {
-            ok?: boolean;
-            code?: string;
-            error?: string;
-            message?: string;
-          };
-          const routeDeployed = prodRes.status !== 404;
-          const okSignatureOrPing =
-            prodRes.status === 200 && prodBody.ok === true;
-          productionWebhookCheck = {
-            reachable: true,
-            routeDeployed,
-            statusCode: prodRes.status,
-            message: okSignatureOrPing
-              ? 'رابط الإنتاج HTTPS متصل ومفعّل واستقبل طلب الاختبار الموقّع بنجاح (200 OK).'
-              : routeDeployed
-                ? `رابط الإنتاج HTTPS متاح واستجاب بالحالة ${prodRes.status}: ${prodBody.error || prodBody.message || 'المسار منشور'}`
-                : 'النطاق https://nexin-store.top يعمل عبر HTTPS لكن مسار Webhook غير منشور عليه بعد (HTTP 404 — بانتظار نشر التحديث الأخير).',
-          };
-        } catch (err) {
-          productionWebhookCheck = {
-            reachable: false,
-            routeDeployed: false,
-            statusCode: null,
-            message:
-              err instanceof Error
-                ? `تعذر الوصول إلى رابط الإنتاج: ${err.message}`
-                : 'تعذر الوصول إلى رابط الإنتاج',
-          };
-        }
-
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           checkedAt: new Date().toISOString(),
-          webhookUrl: productionWebhookUrl,
-          webhookAliasUrl: 'https://nexin-store.top/api/webhooks/sc-store/deposits',
           scApiConfigured: Boolean(apiKey),
-          webhookSecretConfigured: Boolean(webhookSecret),
+          scApiBaseUrl: baseUrl,
           scApiCheck,
-          localWebhookCheck,
-          productionWebhookCheck,
         });
       } catch (err) {
         next(err);
@@ -10386,24 +10128,6 @@ async function startServer() {
       });
   };
 
-  let fastDepositSyncRunning = false;
-  const runFastDepositSyncOnce = () => {
-    if (fastDepositSyncRunning || !process.env.DATABASE_URL?.trim()) return;
-    fastDepositSyncRunning = true;
-    void depositVerificationService
-      .syncOpenDepositsNow({
-        maxDeposits: 10,
-        minCheckAgeMs: 2_500,
-        maxAgeMinutes: 30,
-      })
-      .catch((err) => {
-        console.warn('Fast deposit sync tick failed:', err);
-      })
-      .finally(() => {
-        fastDepositSyncRunning = false;
-      });
-  };
-
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Nexin-Store server listening on http://0.0.0.0:${port}`);
     startCatalogSyncScheduler();
@@ -10411,13 +10135,9 @@ async function startServer() {
     if (typeof initialTimer.unref === 'function') {
       initialTimer.unref();
     }
-    const monitorInterval = setInterval(runDepositMonitorOnce, 15_000);
+    const monitorInterval = setInterval(runDepositMonitorOnce, 30_000);
     if (typeof monitorInterval.unref === 'function') {
       monitorInterval.unref();
-    }
-    const fastSyncInterval = setInterval(runFastDepositSyncOnce, 3_000);
-    if (typeof fastSyncInterval.unref === 'function') {
-      fastSyncInterval.unref();
     }
   });
 }

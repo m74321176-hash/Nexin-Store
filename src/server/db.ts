@@ -381,10 +381,6 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       tx_id_normalized TEXT NOT NULL UNIQUE,
       status TEXT NOT NULL DEFAULT 'pending',
       status_message TEXT NOT NULL DEFAULT '',
-      webhook_status TEXT NOT NULL DEFAULT 'not_received',
-      webhook_received_at TIMESTAMPTZ,
-      webhook_event_id TEXT,
-      webhook_payload JSONB,
       api_verification_status TEXT NOT NULL DEFAULT 'not_checked',
       api_verified_at TIMESTAMPTZ,
       api_last_error TEXT NOT NULL DEFAULT '',
@@ -394,7 +390,6 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       financial_status TEXT NOT NULL DEFAULT 'uncredited',
       verification_attempts INTEGER NOT NULL DEFAULT 0,
       next_retry_at TIMESTAMPTZ,
-      webhook_deadline_at TIMESTAMPTZ,
       needs_attention BOOLEAN NOT NULL DEFAULT FALSE,
       conflict_reason TEXT NOT NULL DEFAULT '',
       reviewed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
@@ -449,18 +444,6 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       ADD COLUMN IF NOT EXISTS status_message TEXT NOT NULL DEFAULT '';
 
     ALTER TABLE deposits
-      ADD COLUMN IF NOT EXISTS webhook_status TEXT NOT NULL DEFAULT 'not_received';
-
-    ALTER TABLE deposits
-      ADD COLUMN IF NOT EXISTS webhook_received_at TIMESTAMPTZ;
-
-    ALTER TABLE deposits
-      ADD COLUMN IF NOT EXISTS webhook_event_id TEXT;
-
-    ALTER TABLE deposits
-      ADD COLUMN IF NOT EXISTS webhook_payload JSONB;
-
-    ALTER TABLE deposits
       ADD COLUMN IF NOT EXISTS api_verification_status TEXT NOT NULL DEFAULT 'not_checked';
 
     ALTER TABLE deposits
@@ -486,9 +469,6 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
 
     ALTER TABLE deposits
       ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ;
-
-    ALTER TABLE deposits
-      ADD COLUMN IF NOT EXISTS webhook_deadline_at TIMESTAMPTZ;
 
     ALTER TABLE deposits
       ADD COLUMN IF NOT EXISTS needs_attention BOOLEAN NOT NULL DEFAULT FALSE;
@@ -584,20 +564,6 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_deposits_local_order_number_unique
       ON deposits(local_order_number)
       WHERE local_order_number <> '';
-
-    CREATE TABLE IF NOT EXISTS deposit_webhook_events (
-      event_id TEXT PRIMARY KEY,
-      deposit_id BIGINT,
-      event_type TEXT NOT NULL,
-      raw_status TEXT NOT NULL DEFAULT '',
-      payload_hash TEXT NOT NULL,
-      signature_valid BOOLEAN NOT NULL DEFAULT FALSE,
-      outcome TEXT NOT NULL DEFAULT '',
-      received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_deposit_webhook_events_deposit_id
-      ON deposit_webhook_events(deposit_id, received_at DESC);
 
     CREATE TABLE IF NOT EXISTS deposit_audit_logs (
       id SERIAL PRIMARY KEY,
@@ -913,7 +879,6 @@ const EXPECTED_TABLES = [
   'orders',
   'notifications',
   'deposits',
-  'deposit_webhook_events',
   'deposit_audit_logs',
   'app_settings',
   'admin_sessions',

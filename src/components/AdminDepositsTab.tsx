@@ -5,9 +5,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
-  Copy,
   FileText,
-  Link2,
   RefreshCw,
   Search,
   Settings2,
@@ -41,7 +39,6 @@ import type {
   DepositIntegrationStatus,
   DepositStatus,
   DepositVerificationSettings,
-  DepositWebhookStatus,
 } from '../types';
 
 interface AdminDepositsTabProps {
@@ -52,9 +49,11 @@ interface AdminDepositsTabProps {
 
 const DEFAULT_SETTINGS: DepositVerificationSettings = {
   approvalPolicy: 'automatic',
-  webhookTimeoutMinutes: 2,
   autoRetryEnabled: true,
-  retryDelaysMinutes: [2, 5, 15, 30],
+  phase1IntervalMinutes: 5,
+  phase1DurationMinutes: 30,
+  phase2IntervalMinutes: 15,
+  maxVerificationMinutes: 1440,
   usdExchangeRate: null,
   apiTimeoutMs: 15_000,
   adminPermissions: {
@@ -131,49 +130,6 @@ function getLifecycleBadge(status: DepositStatus) {
         label: 'قيد الانتظار (Pending)',
         icon: Clock,
         cls: 'text-[#9a6f1a] dark:text-[#d4af37] bg-[#faf5e6] dark:bg-[#231d12] border-[#e3d7b8] dark:border-[#d4af37]/30',
-      };
-  }
-}
-
-function getWebhookLabel(status?: DepositWebhookStatus): {
-  label: string;
-  cls: string;
-} {
-  switch (status) {
-    case 'received_approved':
-      return {
-        label: 'وصل (مقبول)',
-        cls: 'text-emerald-700 dark:text-emerald-400',
-      };
-    case 'received_rejected':
-      return {
-        label: 'وصل (مرفوض)',
-        cls: 'text-red-700 dark:text-red-400',
-      };
-    case 'received_pending':
-      return {
-        label: 'وصل (غير نهائي)',
-        cls: 'text-[#9a6f1a] dark:text-[#d4af37]',
-      };
-    case 'invalid_signature':
-      return {
-        label: 'توقيع غير صالح',
-        cls: 'text-red-700 dark:text-red-400',
-      };
-    case 'amount_mismatch':
-      return {
-        label: 'عدم تطابق مبلغ/عملة',
-        cls: 'text-orange-700 dark:text-orange-400',
-      };
-    case 'conflict':
-      return {
-        label: 'تعارض مع API',
-        cls: 'text-orange-700 dark:text-orange-400',
-      };
-    default:
-      return {
-        label: 'لم يصل بعد',
-        cls: 'text-[#655942] dark:text-[#a89f8d]',
       };
   }
 }
@@ -306,7 +262,6 @@ export function AdminDepositsTab({
   const [integrationStatus, setIntegrationStatus] =
     useState<DepositIntegrationStatus>({
       scApiConfigured: false,
-      webhookSecretConfigured: false,
     });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -329,13 +284,11 @@ export function AdminDepositsTab({
   const [showSettingsPanel, setShowSettingsPanel] = useState(false);
   const [settingsDraft, setSettingsDraft] =
     useState<DepositVerificationSettings>(DEFAULT_SETTINGS);
-  const [retryDelaysText, setRetryDelaysText] = useState('2, 5, 15, 30');
   const [usdRateInput, setUsdRateInput] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const [testingConnection, setTestingConnection] = useState(false);
   const [connectionTestResult, setConnectionTestResult] =
     useState<DepositConnectionTestResponse | null>(null);
-  const [copiedWebhookUrl, setCopiedWebhookUrl] = useState(false);
 
   // Modals: Reject, Override Approve, Audit + Financial Correction
   const [rejectTarget, setRejectTarget] = useState<AdminDepositItem | null>(
@@ -363,7 +316,6 @@ export function AdminDepositsTab({
   const syncSettingsToForm = useCallback((s: DepositVerificationSettings) => {
     setSettings(s);
     setSettingsDraft(s);
-    setRetryDelaysText(s.retryDelaysMinutes.join(', '));
     setUsdRateInput(
       s.usdExchangeRate !== null && s.usdExchangeRate !== undefined
         ? String(s.usdExchangeRate)
@@ -454,7 +406,7 @@ export function AdminDepositsTab({
       if (document.visibilityState === 'visible') {
         void loadData(true);
       }
-    }, 5_000);
+    }, 30_000);
     return () => window.clearInterval(timer);
   }, [
     hasOpenDeposits,
@@ -674,22 +626,17 @@ export function AdminDepositsTab({
     setSavingSettings(true);
     setNotice(null);
     try {
-      const parsedDelays = retryDelaysText
-        .split(',')
-        .map((s) => Number(s.trim()))
-        .filter((n) => Number.isFinite(n) && n >= 1);
       const parsedUsd =
         usdRateInput.trim() === '' ? null : Number(usdRateInput.trim());
 
       const res = await updateAdminDepositSettings(
         {
           approvalPolicy: settingsDraft.approvalPolicy,
-          webhookTimeoutMinutes: settingsDraft.webhookTimeoutMinutes,
           autoRetryEnabled: settingsDraft.autoRetryEnabled,
-          retryDelaysMinutes:
-            parsedDelays.length > 0
-              ? parsedDelays
-              : settingsDraft.retryDelaysMinutes,
+          phase1IntervalMinutes: settingsDraft.phase1IntervalMinutes,
+          phase1DurationMinutes: settingsDraft.phase1DurationMinutes,
+          phase2IntervalMinutes: settingsDraft.phase2IntervalMinutes,
+          maxVerificationMinutes: settingsDraft.maxVerificationMinutes,
           usdExchangeRate:
             parsedUsd !== null && Number.isFinite(parsedUsd) && parsedUsd > 0
               ? parsedUsd
@@ -702,7 +649,7 @@ export function AdminDepositsTab({
       syncSettingsToForm(res.settings);
       setNotice({
         type: 'success',
-        text: `تم حفظ سياسة التحقق الذكي بنجاح (${getPolicyLabel(res.settings.approvalPolicy)})`,
+        text: `تم حفظ إعدادات الجدولة بنجاح: فحص كل ${res.settings.phase1IntervalMinutes} د لمدة ${res.settings.phase1DurationMinutes} د ثم كل ${res.settings.phase2IntervalMinutes} د (${getPolicyLabel(res.settings.approvalPolicy)})`,
       });
       setShowSettingsPanel(false);
     } catch (err) {
@@ -725,15 +672,9 @@ export function AdminDepositsTab({
     try {
       const res = await testAdminDepositConnection(authToken, adminToken);
       setConnectionTestResult(res);
-      const allOk =
-        res.scApiCheck.ok &&
-        res.localWebhookCheck.ok &&
-        res.productionWebhookCheck.routeDeployed;
       setNotice({
-        type: allOk ? 'success' : 'info',
-        text: allOk
-          ? 'نجح اختبار الربط الفعلي لـ SC - STORE API ومسار Webhook والتوقيع على بيئة الإنتاج والمحلي.'
-          : 'اكتمل الفحص المباشر — راجع تفاصيل نتائج الاختبار أسفل إعدادات الربط.',
+        type: res.scApiCheck.ok ? 'success' : 'error',
+        text: res.scApiCheck.message,
       });
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -749,16 +690,6 @@ export function AdminDepositsTab({
       });
     } finally {
       setTestingConnection(false);
-    }
-  }
-
-  async function handleCopyWebhookUrl(url: string) {
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedWebhookUrl(true);
-      setTimeout(() => setCopiedWebhookUrl(false), 2000);
-    } catch {
-      // Ignore clipboard failures
     }
   }
 
@@ -846,22 +777,15 @@ export function AdminDepositsTab({
                 : 'text-red-700 dark:text-red-400 font-medium'
             }
           >
-            SC-STORE API: {integrationStatus.scApiConfigured ? 'مضبوط' : 'غير مضبوط'}
+            SC-STORE API: {integrationStatus.scApiConfigured ? 'متصل' : 'غير مضبوط'}
           </span>
           <span className="text-[#cbb57e] dark:text-[#655942]" aria-hidden="true">
             |
           </span>
-          <span
-            className={
-              integrationStatus.webhookSecretConfigured
-                ? 'text-emerald-700 dark:text-emerald-400 font-medium'
-                : 'text-amber-700 dark:text-amber-400 font-medium'
-            }
-          >
-            Webhook Secret:{' '}
-            {integrationStatus.webhookSecretConfigured
-              ? 'مضبوط (HMAC-SHA256)'
-              : 'غير مضبوط بعد'}
+          <span className="text-[#655942] dark:text-[#c7bc9f] tabular-nums">
+            {settings.autoRetryEnabled
+              ? `جدول الفحص: كل ${settings.phase1IntervalMinutes} د لمدة ${settings.phase1DurationMinutes} د ثم كل ${settings.phase2IntervalMinutes} د`
+              : 'التحقق التلقائي متوقف'}
           </span>
           {settings.usdExchangeRate && (
             <>
@@ -911,10 +835,10 @@ export function AdminDepositsTab({
           <div className="flex items-center justify-between border-b border-[#efe7d4] dark:border-[#d4af37]/15 pb-3">
             <div>
               <h2 className="text-sm font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                إعدادات التحقق الهجين وسياسة الاعتماد
+                إعدادات التحقق المجدول عبر API وسياسة الاعتماد
               </h2>
               <p className="text-[11px] text-[#655942] dark:text-[#a89f8d] mt-0.5">
-                إعداد مسار Webhook + المحاولات الاحتياطية + سعر صرف USD + صلاحيات الإيداع
+                تخصيص فواصل الفحص التلقائي عبر SC - STORE API + سعر صرف USD + صلاحيات الإيداع
               </p>
             </div>
             <button
@@ -927,7 +851,7 @@ export function AdminDepositsTab({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-xs">
             <div>
               <label className="block font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5">
                 سياسة الموافقة على الإيداعات
@@ -942,28 +866,28 @@ export function AdminDepositsTab({
                 }
                 className="w-full h-10 px-3 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#fcfbf8] dark:bg-[#171410] text-[#161410] dark:text-[#f6f2e9]"
               >
-                <option value="manual">يدوية افتراضياً (Manual)</option>
-                <option value="hybrid">مختلطة: تحقق تلقائي + موافقة الأدمن (Hybrid)</option>
                 <option value="automatic">تلقائية بالكامل عند تأكيد SC-STORE (Automatic)</option>
+                <option value="hybrid">مختلطة: تحقق تلقائي + موافقة الأدمن (Hybrid)</option>
+                <option value="manual">يدوية افتراضياً (Manual)</option>
               </select>
             </div>
 
             <div>
               <label className="block font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5">
-                مهلة انتظار Webhook (بالدقائق)
+                المرحلة 1: التحقق كل (دقائق)
               </label>
               <input
                 type="number"
                 min={1}
-                max={1440}
+                max={120}
                 dir="ltr"
-                value={settingsDraft.webhookTimeoutMinutes}
+                value={settingsDraft.phase1IntervalMinutes}
                 onChange={(e) =>
                   setSettingsDraft((prev) => ({
                     ...prev,
-                    webhookTimeoutMinutes: Math.max(
+                    phase1IntervalMinutes: Math.max(
                       1,
-                      Number(e.target.value) || 2,
+                      Math.min(120, Math.round(Number(e.target.value) || 5)),
                     ),
                   }))
                 }
@@ -973,15 +897,70 @@ export function AdminDepositsTab({
 
             <div>
               <label className="block font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5">
-                فترات إعادة التحقق التلقائي (دقائق)
+                مدة المرحلة الأولى (بالدقائق)
               </label>
               <input
-                type="text"
+                type="number"
+                min={1}
+                max={1440}
                 dir="ltr"
-                value={retryDelaysText}
-                onChange={(e) => setRetryDelaysText(e.target.value)}
-                placeholder="2, 5, 15, 30"
-                className="w-full h-10 px-3 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#fcfbf8] dark:bg-[#171410] text-[#161410] dark:text-[#f6f2e9] font-mono"
+                value={settingsDraft.phase1DurationMinutes}
+                onChange={(e) =>
+                  setSettingsDraft((prev) => ({
+                    ...prev,
+                    phase1DurationMinutes: Math.max(
+                      1,
+                      Math.min(1440, Math.round(Number(e.target.value) || 30)),
+                    ),
+                  }))
+                }
+                className="w-full h-10 px-3 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#fcfbf8] dark:bg-[#171410] text-[#161410] dark:text-[#f6f2e9]"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5">
+                المرحلة 2: ثم التحقق كل (دقائق)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={1440}
+                dir="ltr"
+                value={settingsDraft.phase2IntervalMinutes}
+                onChange={(e) =>
+                  setSettingsDraft((prev) => ({
+                    ...prev,
+                    phase2IntervalMinutes: Math.max(
+                      1,
+                      Math.min(1440, Math.round(Number(e.target.value) || 15)),
+                    ),
+                  }))
+                }
+                className="w-full h-10 px-3 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#fcfbf8] dark:bg-[#171410] text-[#161410] dark:text-[#f6f2e9]"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium text-[#655942] dark:text-[#b7ae9c] mb-1.5">
+                الحد الأقصى للمتابعة التلقائية (دقائق، 0 = بلا حد)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={43200}
+                dir="ltr"
+                value={settingsDraft.maxVerificationMinutes}
+                onChange={(e) =>
+                  setSettingsDraft((prev) => ({
+                    ...prev,
+                    maxVerificationMinutes: Math.max(
+                      0,
+                      Math.min(43200, Math.round(Number(e.target.value) || 0)),
+                    ),
+                  }))
+                }
+                className="w-full h-10 px-3 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#fcfbf8] dark:bg-[#171410] text-[#161410] dark:text-[#f6f2e9]"
               />
             </div>
 
@@ -1005,7 +984,7 @@ export function AdminDepositsTab({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4 pt-2 border-t border-[#efe7d4] dark:border-[#d4af37]/15 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-[#efe7d4] dark:border-[#d4af37]/15 text-xs">
             <label className="inline-flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -1018,9 +997,46 @@ export function AdminDepositsTab({
                 }
                 className="rounded border-[#cbb57e]"
               />
-              <span>تفعيل المراقبة وإعادة التحقق التلقائي المحدود عند تأخر Webhook</span>
+              <span>
+                تفعيل التحقق التلقائي المجدول عبر SC - STORE API (كل{' '}
+                {settingsDraft.phase1IntervalMinutes} د لمدة{' '}
+                {settingsDraft.phase1DurationMinutes} د ثم كل{' '}
+                {settingsDraft.phase2IntervalMinutes} د)
+              </span>
             </label>
+
+            <button
+              type="button"
+              onClick={() => void handleTestConnection()}
+              disabled={testingConnection}
+              className="inline-flex items-center gap-1.5 min-h-[32px] px-3 py-1 rounded-lg border border-[#d4af37]/40 bg-white dark:bg-[#13110e] text-[11px] font-semibold text-[#9a6f1a] dark:text-[#d4af37] hover:bg-[#faf5e6] dark:hover:bg-[#1c1914] cursor-pointer disabled:opacity-50"
+            >
+              <Wifi
+                className={`w-3.5 h-3.5 ${testingConnection ? 'animate-pulse' : ''}`}
+                aria-hidden="true"
+              />
+              <span>
+                {testingConnection ? 'جارٍ اختبار الاتصال...' : 'اختبار اتصال SC - STORE API'}
+              </span>
+            </button>
           </div>
+
+          {connectionTestResult && (
+            <div
+              className={`rounded-lg border p-3 text-[11px] ${
+                connectionTestResult.scApiCheck.ok
+                  ? 'border-emerald-300 dark:border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-950/25'
+                  : 'border-amber-300 dark:border-amber-500/35 bg-amber-50/70 dark:bg-amber-950/25'
+              }`}
+            >
+              <p className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
+                نتيجة فحص اتصال SC - STORE API
+              </p>
+              <p className="mt-1 text-[#655942] dark:text-[#c7bc9f]">
+                {connectionTestResult.scApiCheck.message}
+              </p>
+            </div>
+          )}
 
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 pt-2 border-t border-[#efe7d4] dark:border-[#d4af37]/15 text-xs">
             {(
@@ -1053,148 +1069,6 @@ export function AdminDepositsTab({
                 <span className="text-[11px]">{label}</span>
               </label>
             ))}
-          </div>
-
-          {/* SC-STORE Webhook Integration & Live Connection Test */}
-          <div className="rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#faf7ef]/80 dark:bg-[#151310] p-4 flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Link2 className="w-4 h-4 text-[#9a6f1a] dark:text-[#d4af37]" aria-hidden="true" />
-                <h3 className="text-xs font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                  ربط Webhook مع SC - STORE واختبار الاتصال المباشر
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleTestConnection()}
-                disabled={testingConnection}
-                className="inline-flex items-center gap-1.5 min-h-[32px] px-3 py-1 rounded-lg border border-[#d4af37]/40 bg-white dark:bg-[#13110e] text-[11px] font-semibold text-[#9a6f1a] dark:text-[#d4af37] hover:bg-[#faf5e6] dark:hover:bg-[#1c1914] cursor-pointer disabled:opacity-50"
-              >
-                <Wifi
-                  className={`w-3.5 h-3.5 ${testingConnection ? 'animate-pulse' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>
-                  {testingConnection ? 'جارٍ اختبار الاتصال...' : 'اختبار الاتصال والـ Webhook الآن'}
-                </span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-[11px]">
-              <div className="rounded-lg border border-[#e3d7b8]/80 dark:border-[#d4af37]/20 bg-white dark:bg-[#13110e] p-3 flex flex-col gap-1.5">
-                <span className="font-medium text-[#655942] dark:text-[#b7ae9c]">
-                  رابط Webhook الفعلي للإدخال في لوحة SC - STORE (HTTPS POST JSON):
-                </span>
-                <div className="flex items-center justify-between gap-2 bg-[#fcfbf8] dark:bg-[#0f0e0c] border border-[#efe7d4] dark:border-[#d4af37]/15 rounded-lg px-2.5 py-1.5">
-                  <code dir="ltr" className="font-mono text-[11px] text-[#161410] dark:text-[#f6f2e9] break-all">
-                    {integrationStatus.productionWebhookUrl ||
-                      'https://nexin-store.top/api/webhooks/sc-store'}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopyWebhookUrl(
-                        integrationStatus.productionWebhookUrl ||
-                          'https://nexin-store.top/api/webhooks/sc-store',
-                      )
-                    }
-                    className="inline-flex items-center gap-1 shrink-0 px-2 py-1 rounded border border-[#e3d7b8] dark:border-[#d4af37]/25 text-[10px] font-medium text-[#655942] dark:text-[#d4af37] hover:bg-[#faf5e6] dark:hover:bg-[#1f1b14] cursor-pointer"
-                  >
-                    {copiedWebhookUrl ? (
-                      <>
-                        <Check className="w-3 h-3 text-emerald-600" />
-                        <span>تم النسخ</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3 h-3" />
-                        <span>نسخ</span>
-                      </>
-                    )}
-                  </button>
-                </div>
-                <p className="text-[10px] text-[#655942] dark:text-[#a89f8d]">
-                  المسار البديل المدعوم بنفس المعالج:{' '}
-                  <code dir="ltr" className="font-mono">
-                    {integrationStatus.productionWebhookAliasUrl ||
-                      'https://nexin-store.top/api/webhooks/sc-store/deposits'}
-                  </code>
-                </p>
-              </div>
-
-              <div className="rounded-lg border border-[#e3d7b8]/80 dark:border-[#d4af37]/20 bg-white dark:bg-[#13110e] p-3 flex flex-col gap-1 text-[#655942] dark:text-[#a89f8d]">
-                <span className="font-medium text-[#161410] dark:text-[#f6f2e9]">
-                  توافق التوقيع والـ Payload في Nexin Store:
-                </span>
-                <span>
-                  • التوقيع: <code dir="ltr" className="font-mono">HMAC-SHA256</code> على{' '}
-                  <code dir="ltr" className="font-mono">Raw Body</code> باستخدام{' '}
-                  <code dir="ltr" className="font-mono">SC_WEBHOOK_SECRET</code>
-                </span>
-                <span>
-                  • الترويسات المقبولة:{' '}
-                  <code dir="ltr" className="font-mono">
-                    X-Webhook-Signature / X-SC-Signature / X-Signature / X-Hub-Signature-256
-                  </code>
-                </span>
-                <span>
-                  • الحقول المطلوبة:{' '}
-                  <code dir="ltr" className="font-mono">
-                    event, event_id, deposit_id, status, amount, currency
-                  </code>
-                </span>
-              </div>
-            </div>
-
-            {connectionTestResult && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px]">
-                <div
-                  className={`rounded-lg border p-2.5 ${
-                    connectionTestResult.scApiCheck.ok
-                      ? 'border-emerald-300 dark:border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-950/25'
-                      : 'border-amber-300 dark:border-amber-500/35 bg-amber-50/70 dark:bg-amber-950/25'
-                  }`}
-                >
-                  <p className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                    1. فحص SC - STORE API
-                  </p>
-                  <p className="mt-1 text-[#655942] dark:text-[#c7bc9f]">
-                    {connectionTestResult.scApiCheck.message}
-                  </p>
-                </div>
-
-                <div
-                  className={`rounded-lg border p-2.5 ${
-                    connectionTestResult.localWebhookCheck.ok
-                      ? 'border-emerald-300 dark:border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-950/25'
-                      : 'border-amber-300 dark:border-amber-500/35 bg-amber-50/70 dark:bg-amber-950/25'
-                  }`}
-                >
-                  <p className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                    2. فحص Webhook المحلي + HMAC
-                  </p>
-                  <p className="mt-1 text-[#655942] dark:text-[#c7bc9f]">
-                    {connectionTestResult.localWebhookCheck.message}
-                  </p>
-                </div>
-
-                <div
-                  className={`rounded-lg border p-2.5 ${
-                    connectionTestResult.productionWebhookCheck.routeDeployed &&
-                    connectionTestResult.productionWebhookCheck.statusCode === 200
-                      ? 'border-emerald-300 dark:border-emerald-500/35 bg-emerald-50/70 dark:bg-emerald-950/25'
-                      : 'border-amber-300 dark:border-amber-500/35 bg-amber-50/70 dark:bg-amber-950/25'
-                  }`}
-                >
-                  <p className="font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                    3. فحص رابط الإنتاج HTTPS
-                  </p>
-                  <p className="mt-1 text-[#655942] dark:text-[#c7bc9f]">
-                    {connectionTestResult.productionWebhookCheck.message}
-                  </p>
-                </div>
-              </div>
-            )}
           </div>
 
           <div className="flex items-center justify-end gap-2">
@@ -1347,7 +1221,7 @@ export function AdminDepositsTab({
                   <th className="py-3 px-3">المستخدم والطريقة</th>
                   <th className="py-3 px-3">الأصلي / المضاف</th>
                   <th className="py-3 px-3">حالة الطلب</th>
-                  <th className="py-3 px-3">Webhook / API</th>
+                  <th className="py-3 px-3">التحقق عبر API</th>
                   <th className="py-3 px-3">المراجعة والمالية</th>
                   <th className="py-3 px-3">التوقيت والمحاولات</th>
                   <th className="py-3 px-3 text-left">الإجراءات</th>
@@ -1357,7 +1231,6 @@ export function AdminDepositsTab({
                 {deposits.map((dep) => {
                   const lifecycle = getLifecycleBadge(dep.status);
                   const LifecycleIcon = lifecycle.icon;
-                  const wh = getWebhookLabel(dep.webhookStatus);
                   const apiSt = getApiStatusLabel(dep.apiVerificationStatus);
                   const fin = getFinancialLabel(dep.financialStatus, dep.credited);
                   const origAmt = dep.originalAmount ?? dep.amount;
@@ -1457,11 +1330,7 @@ export function AdminDepositsTab({
 
                       <td className="py-3.5 px-3 align-top space-y-1">
                         <div className="text-[11px]">
-                          <span className="text-[#655942] dark:text-[#a89f8d]">Webhook: </span>
-                          <span className={`font-medium ${wh.cls}`}>{wh.label}</span>
-                        </div>
-                        <div className="text-[11px]">
-                          <span className="text-[#655942] dark:text-[#a89f8d]">API: </span>
+                          <span className="text-[#655942] dark:text-[#a89f8d]">النتيجة: </span>
                           <span className={`font-medium ${apiSt.cls}`}>{apiSt.label}</span>
                         </div>
                         {dep.apiLastError && (
@@ -1488,6 +1357,9 @@ export function AdminDepositsTab({
                       <td className="py-3.5 px-3 align-top text-[11px] text-[#655942] dark:text-[#a89f8d] tabular-nums whitespace-nowrap space-y-0.5">
                         <div>أنشئ: {formatDateTime(dep.createdAt)}</div>
                         <div>آخر فحص: {formatDateTime(dep.lastCheckedAt)}</div>
+                        {dep.nextRetryAt && !isFinal && (
+                          <div>الفحص القادم: {formatDateTime(dep.nextRetryAt)}</div>
+                        )}
                         <div>محاولات API: {dep.verificationAttempts ?? 0}</div>
                       </td>
 
@@ -1553,7 +1425,6 @@ export function AdminDepositsTab({
             {deposits.map((dep) => {
               const lifecycle = getLifecycleBadge(dep.status);
               const LifecycleIcon = lifecycle.icon;
-              const wh = getWebhookLabel(dep.webhookStatus);
               const apiSt = getApiStatusLabel(dep.apiVerificationStatus);
               const fin = getFinancialLabel(dep.financialStatus, dep.credited);
               const origAmt = dep.originalAmount ?? dep.amount;
@@ -1622,10 +1493,6 @@ export function AdminDepositsTab({
                       </span>
                     </div>
                     <div>
-                      <span className="text-[#655942] dark:text-[#a89f8d]">Webhook: </span>
-                      <span className={wh.cls}>{wh.label}</span>
-                    </div>
-                    <div>
                       <span className="text-[#655942] dark:text-[#a89f8d]">API: </span>
                       <span className={apiSt.cls}>{apiSt.label}</span>
                     </div>
@@ -1645,6 +1512,12 @@ export function AdminDepositsTab({
                       <span className="text-[#655942] dark:text-[#a89f8d]">آخر فحص: </span>
                       <span dir="ltr">{formatDateTime(dep.lastCheckedAt)}</span>
                     </div>
+                    {dep.nextRetryAt && !isFinal && (
+                      <div className="col-span-2">
+                        <span className="text-[#655942] dark:text-[#a89f8d]">الفحص القادم: </span>
+                        <span dir="ltr">{formatDateTime(dep.nextRetryAt)}</span>
+                      </div>
+                    )}
                     <div className="col-span-2">
                       <span className="text-[#655942] dark:text-[#a89f8d]">
                         محاولات التحقق التلقائي:{' '}
