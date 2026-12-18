@@ -42,6 +42,13 @@ import {
   type PendingFcmDispatch,
 } from './src/server/fcm.ts';
 import {applyProfitMargin} from './src/format.ts';
+import {
+  DepositOperationError,
+  DepositVerificationService,
+  mapHybridAdminDepositRow,
+  mapHybridDepositRow,
+  type QueryableClient,
+} from './src/server/depositVerification.ts';
 import type {
   AdminBroadcastAudience,
   AdminBroadcastItem,
@@ -159,6 +166,26 @@ function getScConfig(): {baseUrl: string; apiKey: string} {
     .trim();
   return {baseUrl, apiKey};
 }
+
+function getScWebhookSecret(): string {
+  const rawSecret = process.env.SC_WEBHOOK_SECRET?.trim() ?? '';
+  return rawSecret ? stripWrappingQuotes(rawSecret) : '';
+}
+
+const depositVerificationService = new DepositVerificationService({
+  query: async (text, params) => {
+    const db = await getDb();
+    return await db.query(text, params);
+  },
+  withTransaction: async <T>(fn: (client: QueryableClient) => Promise<T>) => {
+    return await withTransaction(async (client) => fn(client));
+  },
+  getScConfig,
+  getWebhookSecret: getScWebhookSecret,
+  onFcmDispatch: (dispatch) => {
+    void dispatchUserFcmNotification(dispatch);
+  },
+});
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -693,22 +720,6 @@ function sanitizeHttpUrl(raw: unknown): string {
   return '';
 }
 
-function normalizeDepositStatus(raw: unknown): string {
-  const val = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (
-    val === 'approved' ||
-    val === 'unapproved' ||
-    val === 'error_not_found' ||
-    val === 'pending'
-  ) {
-    return val;
-  }
-  if (val === 'rejected' || val === 'declined' || val === 'failed') {
-    return 'unapproved';
-  }
-  return 'pending';
-}
-
 function normalizeOrderStatus(
   raw: unknown,
 ): 'processing' | 'completed' | 'rejected' {
@@ -821,45 +832,6 @@ function mapAdminOrderRow(row: Record<string, unknown>) {
     userCreatedAt: row.user_created_at
       ? new Date(String(row.user_created_at)).toISOString()
       : '',
-  };
-}
-
-function mapDepositRow(row: Record<string, unknown>) {
-  return {
-    id: Number(row.id),
-    depositId: Number(row.deposit_id),
-    depositNumber: String(row.deposit_number),
-    methodId: String(row.method_id),
-    methodName: String(row.method_name),
-    currency: String(row.currency),
-    amount: Number(row.amount),
-    creditAmountSyp: Number(row.credit_amount_syp),
-    feesEnabled: Boolean(row.fees_enabled),
-    feePercent: Number(row.fee_percent),
-    rate:
-      row.rate !== null && row.rate !== undefined ? Number(row.rate) : null,
-    netAmount: Number(row.net_amount),
-    txId: String(row.tx_id),
-    status: String(row.status),
-    statusMessage: String(row.status_message ?? ''),
-    credited: Boolean(row.credited),
-    creditedAt: row.credited_at
-      ? new Date(String(row.credited_at)).toISOString()
-      : null,
-    lastCheckedAt: row.last_checked_at
-      ? new Date(String(row.last_checked_at)).toISOString()
-      : null,
-    createdAt: new Date(String(row.created_at)).toISOString(),
-  };
-}
-
-function mapAdminDepositRow(row: Record<string, unknown>) {
-  return {
-    ...mapDepositRow(row),
-    userId: Number(row.user_id),
-    username: String(row.username ?? ''),
-    userEmail: String(row.user_email ?? ''),
-    userBalanceSyp: Number(row.user_balance_syp ?? 0),
   };
 }
 
@@ -3511,7 +3483,14 @@ async function startServer() {
   }
 
   app.set('trust proxy', 1);
-  app.use(express.json({limit: '64kb'}));
+  app.use(
+    express.json({
+      limit: '64kb',
+      verify: (req, _res, buf) => {
+        (req as Request & {rawBody?: Buffer}).rawBody = buf;
+      },
+    }),
+  );
 
   app.get('/api/health', async (_req, res) => {
     if (!schemaStatus && process.env.DATABASE_URL?.trim()) {
@@ -3530,8 +3509,48 @@ async function startServer() {
       createdColumnsCount: schemaStatus?.missingColumnsCreated.length ?? 0,
       emailConfigured: Boolean(getResendApiKey()),
       scConfigured: Boolean(getScConfig().apiKey),
+      scWebhookConfigured: Boolean(getScWebhookSecret()),
     });
   });
+
+  const handleScDepositWebhook = async (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => {
+    try {
+      const rawBody =
+        (req as Request & {rawBody?: Buffer}).rawBody ??
+        Buffer.from(JSON.stringify(req.body ?? {}), 'utf8');
+      const signatureHeader = String(
+        req.headers['x-webhook-signature'] ??
+          req.headers['x-sc-signature'] ??
+          req.headers['x-signature'] ??
+          req.headers['x-hub-signature-256'] ??
+          '',
+      );
+      const result = await depositVerificationService.handleWebhook({
+        rawBody,
+        signatureHeader,
+        body: req.body,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(result.statusCode).json(result);
+    } catch (err) {
+      if (err instanceof DepositOperationError) {
+        res.status(err.statusCode).json({
+          ok: false,
+          error: err.message,
+          code: err.code,
+        });
+        return;
+      }
+      next(err);
+    }
+  };
+
+  app.post('/api/webhooks/sc-store', handleScDepositWebhook);
+  app.post('/api/webhooks/sc-store/deposits', handleScDepositWebhook);
 
   app.get('/api/maintenance', async (_req, res, next) => {
     try {
@@ -4505,8 +4524,14 @@ async function startServer() {
     requireAuth,
     async (_req: AuthedRequest, res, next) => {
       try {
-        const cached = await getCachedPaymentMethodsFirst();
-        res.json(cached);
+        const [cached, depositSettings] = await Promise.all([
+          getCachedPaymentMethodsFirst(),
+          depositVerificationService.getSettings(),
+        ]);
+        res.json({
+          ...cached,
+          usdExchangeRate: depositSettings.usdExchangeRate,
+        });
       } catch (err) {
         if (err instanceof ScUpstreamError) {
           res.status(err.statusCode).json({error: err.message});
@@ -4537,7 +4562,7 @@ async function startServer() {
 
         res.setHeader('Cache-Control', 'no-store');
         res.json({
-          deposits: result.rows.map((row) => mapDepositRow(row)),
+          deposits: result.rows.map((row) => mapHybridDepositRow(row)),
         });
       } catch (err) {
         next(err);
@@ -4601,6 +4626,13 @@ async function startServer() {
           return;
         }
 
+        const cachedMethods = await getCachedPaymentMethodsFirst().catch(
+          () => null,
+        );
+        const matchedCachedMethod = cachedMethods?.paymentMethods.find(
+          (m) => m.id === methodId,
+        );
+
         const upstreamRes = await fetch(`${baseUrl}/deposits`, {
           method: 'POST',
           headers: {
@@ -4654,8 +4686,14 @@ async function startServer() {
 
         const depositNumber = String(d.depositNumber ?? `#${depositId}`);
         const confirmedMethodId = String(d.methodId ?? methodId);
-        const methodName = String(d.method ?? confirmedMethodId);
-        const currency = String(d.currency ?? 'SYP').trim().toUpperCase();
+        const methodName = String(
+          d.method ?? matchedCachedMethod?.name ?? confirmedMethodId,
+        );
+        const currency = String(
+          d.currency ?? matchedCachedMethod?.currency ?? 'SYP',
+        )
+          .trim()
+          .toUpperCase();
         const confirmedAmount = Number(d.amount ?? rawAmount);
         const feesEnabled = Boolean(d.feesEnabled);
         const feePercent = Number(d.feePercent ?? 0);
@@ -4665,84 +4703,34 @@ async function startServer() {
             : null;
         const netAmount = Number(d.netAmount ?? confirmedAmount);
         const confirmedTxId = String(d.txId ?? txId).trim();
-        const status = normalizeDepositStatus(d.status ?? 'pending');
         const upstreamCreatedAt = d.createdAt
           ? new Date(String(d.createdAt))
           : new Date();
 
-        // SYP deposits are credited in SYP as-is (without deduction/conversion)
-        const creditAmountSyp =
-          currency === 'SYP' || !rate
-            ? Math.round(confirmedAmount)
-            : Math.round(confirmedAmount * rate);
-
-        if (!Number.isSafeInteger(creditAmountSyp) || creditAmountSyp <= 0) {
-          res.status(400).json({error: 'قيمة الإيداع بالليرة السورية غير صالحة'});
-          return;
-        }
-
-        const savedDeposit = await withTransaction(async (client) => {
-          const inserted = await client.query(
-            `
-            INSERT INTO deposits (
-              deposit_id,
-              deposit_number,
-              user_id,
-              method_id,
-              method_name,
-              currency,
-              amount,
-              credit_amount_syp,
-              fees_enabled,
-              fee_percent,
-              rate,
-              net_amount,
-              tx_id,
-              tx_id_normalized,
-              status,
-              status_message,
-              credited,
-              upstream_created_at
-            )
-            VALUES (
-              $1, $2, $3, $4, $5, $6, $7, $8,
-              $9, $10, $11, $12, $13, $14, $15, $16, FALSE, $17
-            )
-            RETURNING *
-            `,
-            [
-              depositId,
-              depositNumber,
-              req.user!.id,
-              confirmedMethodId,
-              methodName,
-              currency,
-              confirmedAmount,
-              creditAmountSyp,
-              feesEnabled,
-              feePercent,
-              rate,
-              netAmount,
-              confirmedTxId,
-              confirmedTxId.toLowerCase(),
-              status,
-              typeof payload.message === 'string' ? payload.message : '',
-              Number.isNaN(upstreamCreatedAt.getTime())
-                ? new Date()
-                : upstreamCreatedAt,
-            ],
-          );
-
-          await client.query(
-            `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
-            [
-              req.user!.id,
-              `تم استلام طلب الإيداع ${depositNumber}`,
-              `طلب الإيداع بقيمة ${creditAmountSyp.toLocaleString('en-US')} SYP قيد المراجعة.`,
-            ],
-          );
-
-          return mapDepositRow(inserted.rows[0]);
+        const savedDeposit = await depositVerificationService.createLocalDeposit({
+          userId: req.user!.id,
+          depositId,
+          depositNumber,
+          methodId: confirmedMethodId,
+          methodName,
+          currency,
+          amount: confirmedAmount,
+          feesEnabled,
+          feePercent,
+          rate,
+          methodCachedRate:
+            matchedCachedMethod?.rate !== null &&
+            matchedCachedMethod?.rate !== undefined &&
+            Number(matchedCachedMethod.rate) > 0
+              ? Number(matchedCachedMethod.rate)
+              : null,
+          netAmount,
+          txId: confirmedTxId,
+          upstreamMessage:
+            typeof payload.message === 'string' ? payload.message : '',
+          upstreamCreatedAt: Number.isNaN(upstreamCreatedAt.getTime())
+            ? new Date()
+            : upstreamCreatedAt,
         });
 
         res.status(201).json({
@@ -4753,6 +4741,10 @@ async function startServer() {
           deposit: savedDeposit,
         });
       } catch (err) {
+        if (err instanceof DepositOperationError) {
+          res.status(err.statusCode).json({error: err.message, code: err.code});
+          return;
+        }
         const pgCode = (err as {code?: string})?.code;
         if (pgCode === '23505') {
           res.status(409).json({
@@ -4994,40 +4986,146 @@ async function startServer() {
   app.get(
     '/api/admin/deposits',
     requireAdminAuth,
-    async (_req: AdminAuthedRequest, res, next) => {
+    async (req: AdminAuthedRequest, res, next) => {
       try {
         const db = await getDb();
-        const result = await db.query(
-          `
-          SELECT
-            d.*,
-            u.username,
-            u.email AS user_email,
-            u.balance_syp AS user_balance_syp
-          FROM deposits d
-          JOIN users u ON u.id = d.user_id
-          ORDER BY
-            CASE WHEN d.status = 'pending' THEN 0 ELSE 1 END,
-            d.created_at DESC
-          LIMIT 200
-          `,
+        const statusFilter =
+          typeof req.query.status === 'string'
+            ? req.query.status.trim().toLowerCase()
+            : '';
+        const currencyFilter =
+          typeof req.query.currency === 'string'
+            ? req.query.currency.trim().toUpperCase()
+            : '';
+        const searchFilter =
+          typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+        const dateFrom =
+          typeof req.query.dateFrom === 'string'
+            ? req.query.dateFrom.trim()
+            : '';
+        const dateTo =
+          typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
+
+        const [allResult, settings] = await Promise.all([
+          db.query(
+            `
+            SELECT
+              d.*,
+              u.username,
+              u.email AS user_email,
+              u.balance_syp AS user_balance_syp
+            FROM deposits d
+            JOIN users u ON u.id = d.user_id
+            ORDER BY
+              CASE
+                WHEN d.needs_attention = TRUE THEN 0
+                WHEN d.status IN ('awaiting_admin_approval', 'awaiting_verification', 'verification_failed', 'pending', 'processing', 'verified') THEN 1
+                ELSE 2
+              END,
+              d.created_at DESC
+            LIMIT 500
+            `,
+          ),
+          depositVerificationService.getSettings(),
+        ]);
+
+        const allDeposits = allResult.rows.map((row) =>
+          mapHybridAdminDepositRow(row),
         );
 
-        const deposits = result.rows.map((row) => mapAdminDepositRow(row));
         const counts = {
-          total: deposits.length,
-          pending: deposits.filter((d) => d.status === 'pending').length,
-          approved: deposits.filter((d) => d.status === 'approved').length,
-          rejected: deposits.filter(
-            (d) => d.status === 'unapproved' || d.status === 'error_not_found',
+          total: allDeposits.length,
+          pending: allDeposits.filter(
+            (d) =>
+              d.status === 'pending' ||
+              d.status === 'processing' ||
+              d.status === 'awaiting_verification',
           ).length,
-          totalApprovedSyp: deposits
+          awaitingVerification: allDeposits.filter(
+            (d) => d.status === 'awaiting_verification',
+          ).length,
+          awaitingAdminApproval: allDeposits.filter(
+            (d) =>
+              d.status === 'awaiting_admin_approval' || d.status === 'verified',
+          ).length,
+          verificationFailed: allDeposits.filter(
+            (d) => d.status === 'verification_failed',
+          ).length,
+          needsAttention: allDeposits.filter((d) => d.needsAttention).length,
+          approved: allDeposits.filter((d) => d.status === 'approved').length,
+          rejected: allDeposits.filter((d) => d.status === 'rejected').length,
+          totalApprovedSyp: allDeposits
             .filter((d) => d.status === 'approved' && d.credited)
-            .reduce((sum, d) => sum + d.creditAmountSyp, 0),
+            .reduce((sum, d) => sum + d.addedBalance, 0),
         };
 
+        const fromMs = dateFrom ? new Date(dateFrom).getTime() : NaN;
+        const toMs = dateTo
+          ? new Date(`${dateTo}T23:59:59.999Z`).getTime()
+          : NaN;
+
+        const filteredDeposits = allDeposits.filter((d) => {
+          if (statusFilter && statusFilter !== 'all') {
+            if (statusFilter === 'needs_attention') {
+              if (!d.needsAttention) return false;
+            } else if (statusFilter === 'pending_all') {
+              if (
+                !['pending', 'processing', 'awaiting_verification', 'verified', 'awaiting_admin_approval'].includes(
+                  d.status,
+                )
+              ) {
+                return false;
+              }
+            } else if (d.status !== statusFilter) {
+              return false;
+            }
+          }
+          if (currencyFilter && currencyFilter !== 'ALL') {
+            if (d.originalCurrency.toUpperCase() !== currencyFilter) {
+              return false;
+            }
+          }
+          if (searchFilter) {
+            const haystack = [
+              d.localOrderNumber,
+              String(d.depositId),
+              d.depositNumber,
+              d.txId,
+              d.username,
+              d.userEmail,
+              d.methodName,
+            ]
+              .join(' ')
+              .toLowerCase();
+            if (!haystack.includes(searchFilter)) return false;
+          }
+          if (Number.isFinite(fromMs)) {
+            const createdMs = new Date(d.createdAt).getTime();
+            if (createdMs < fromMs) return false;
+          }
+          if (Number.isFinite(toMs)) {
+            const createdMs = new Date(d.createdAt).getTime();
+            if (createdMs > toMs) return false;
+          }
+          return true;
+        });
+
         res.setHeader('Cache-Control', 'no-store');
-        res.json({deposits, counts});
+        res.json({
+          deposits: filteredDeposits,
+          counts,
+          settings,
+          integrationStatus: {
+            scApiConfigured: Boolean(getScConfig().apiKey),
+            webhookSecretConfigured: Boolean(getScWebhookSecret()),
+            scApiBaseUrl: getScConfig().baseUrl,
+            webhookPath: '/api/webhooks/sc-store',
+            webhookAliasPath: '/api/webhooks/sc-store/deposits',
+            productionWebhookUrl: 'https://nexin-store.top/api/webhooks/sc-store',
+            productionWebhookAliasUrl:
+              'https://nexin-store.top/api/webhooks/sc-store/deposits',
+          },
+        });
       } catch (err) {
         next(err);
       }
@@ -5040,324 +5138,414 @@ async function startServer() {
     async (req: AdminAuthedRequest, res, next) => {
       try {
         const depositId = Number(req.params.depositId);
+        const outcome = await depositVerificationService.verifyDepositViaApi(
+          depositId,
+          {
+            trigger: 'admin_manual',
+            actor: {
+              userId: req.user?.id ?? null,
+              email: req.user?.email ?? null,
+            },
+          },
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(outcome);
+      } catch (err) {
+        if (err instanceof DepositOperationError) {
+          res.status(err.statusCode).json({error: err.message, code: err.code});
+          return;
+        }
+        console.error('Admin deposit verify failed:', err);
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/deposits/:depositId/approve',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const depositId = Number(req.params.depositId);
+        const override = Boolean(req.body?.override);
+        const overrideJustification =
+          typeof req.body?.overrideJustification === 'string'
+            ? req.body.overrideJustification
+            : '';
+        const outcome = await depositVerificationService.approveDepositByAdmin(
+          depositId,
+          {
+            userId: req.user?.id ?? null,
+            email: req.user?.email ?? null,
+          },
+          {override, overrideJustification},
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(outcome);
+      } catch (err) {
+        if (err instanceof DepositOperationError) {
+          res.status(err.statusCode).json({error: err.message, code: err.code});
+          return;
+        }
+        console.error('Admin deposit approve failed:', err);
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/deposits/:depositId/reject',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const depositId = Number(req.params.depositId);
+        const reason =
+          typeof req.body?.reason === 'string' ? req.body.reason : '';
+        const outcome = await depositVerificationService.rejectDepositByAdmin(
+          depositId,
+          {
+            userId: req.user?.id ?? null,
+            email: req.user?.email ?? null,
+          },
+          reason,
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(outcome);
+      } catch (err) {
+        if (err instanceof DepositOperationError) {
+          res.status(err.statusCode).json({error: err.message, code: err.code});
+          return;
+        }
+        console.error('Admin deposit reject failed:', err);
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/deposits/:depositId/financial-correction',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const depositId = Number(req.params.depositId);
+        const action =
+          req.body?.action === 'reverse_credit_and_reject' ||
+          req.body?.action === 'reopen_to_pending_review'
+            ? req.body.action
+            : null;
+        if (!action) {
+          res.status(400).json({error: 'نوع التصحيح المالي غير صالح'});
+          return;
+        }
+        const reason =
+          typeof req.body?.reason === 'string' ? req.body.reason : '';
+        const outcome =
+          await depositVerificationService.applyFinancialCorrection(
+            depositId,
+            {
+              userId: req.user?.id ?? null,
+              email: req.user?.email ?? null,
+            },
+            {action, reason},
+          );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(outcome);
+      } catch (err) {
+        if (err instanceof DepositOperationError) {
+          res.status(err.statusCode).json({error: err.message, code: err.code});
+          return;
+        }
+        console.error('Admin deposit financial correction failed:', err);
+        next(err);
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/deposits/:depositId/audit',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const depositId = Number(req.params.depositId);
         if (!Number.isSafeInteger(depositId) || depositId <= 0) {
           res.status(400).json({error: 'رقم طلب الإيداع غير صالح'});
           return;
         }
-
-        const {baseUrl, apiKey} = getScConfig();
-        if (!apiKey) {
-          res.status(503).json({
-            error: 'خدمة التحقق غير مضبوطة بعد. يرجى ضبط SC_API في متغيرات البيئة.',
-          });
-          return;
-        }
-
         const db = await getDb();
-        const existingCheck = await db.query(
-          `SELECT deposit_id, credited, status FROM deposits WHERE deposit_id = $1 LIMIT 1`,
+        const existsRes = await db.query(
+          `SELECT deposit_id FROM deposits WHERE deposit_id = $1 LIMIT 1`,
           [depositId],
         );
-        if (existingCheck.rows.length === 0) {
+        if (existsRes.rows.length === 0) {
           res.status(404).json({error: 'طلب الإيداع غير موجود'});
           return;
         }
+        const logs =
+          await depositVerificationService.getDepositAuditLogs(depositId);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({logs});
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
-        const upstreamRes = await fetch(`${baseUrl}/deposits/${depositId}`, {
-          method: 'GET',
-          headers: {
-            'X-Api-Key': apiKey,
-            Accept: 'application/json',
+  app.get(
+    '/api/admin/deposit-settings',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const settings = await depositVerificationService.getSettings();
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          settings,
+          integrationStatus: {
+            scApiConfigured: Boolean(getScConfig().apiKey),
+            webhookSecretConfigured: Boolean(getScWebhookSecret()),
+            scApiBaseUrl: getScConfig().baseUrl,
+            webhookPath: '/api/webhooks/sc-store',
+            webhookAliasPath: '/api/webhooks/sc-store/deposits',
+            productionWebhookUrl: 'https://nexin-store.top/api/webhooks/sc-store',
+            productionWebhookAliasUrl:
+              'https://nexin-store.top/api/webhooks/sc-store/deposits',
           },
-          signal: AbortSignal.timeout(15_000),
         });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
-        const rawText = await upstreamRes.text().catch(() => '');
-        let payload: {
-          error?: boolean;
-          status?: string;
-          message?: string;
-          deposit?: Record<string, unknown>;
-        } = {};
-        if (rawText) {
-          try {
-            payload = JSON.parse(rawText);
-          } catch {
-            payload = {};
-          }
+  app.put(
+    '/api/admin/deposit-settings',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const settings = await depositVerificationService.updateSettings(
+          req.body ?? {},
+          {
+            userId: req.user?.id ?? null,
+            email: req.user?.email ?? null,
+          },
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({settings});
+      } catch (err) {
+        if (err instanceof DepositOperationError) {
+          res.status(err.statusCode).json({error: err.message, code: err.code});
+          return;
         }
+        next(err);
+      }
+    },
+  );
 
-        if (!upstreamRes.ok && upstreamRes.status >= 500) {
-          res.status(502).json({
-            error: 'تعذر التواصل مع خدمة التحقق حالياً، يرجى المحاولة لاحقاً.',
+  app.post(
+    '/api/admin/deposit-settings/test-connection',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const settings = await depositVerificationService.getSettings();
+        if (!settings.adminPermissions.canManageSettings) {
+          res.status(403).json({
+            error: 'صلاحية إدارة إعدادات الإيداع غير مفعلة لهذا المشرف.',
           });
           return;
         }
 
-        const upstreamStatus = normalizeDepositStatus(
-          payload.status ?? payload.deposit?.status ?? (upstreamRes.status === 404 ? 'error_not_found' : 'pending'),
-        );
-        const upstreamMessage =
-          typeof payload.message === 'string' && payload.message.trim()
-            ? payload.message.trim()
-            : '';
+        const {baseUrl, apiKey} = getScConfig();
+        const webhookSecret = getScWebhookSecret();
+        const productionWebhookUrl = 'https://nexin-store.top/api/webhooks/sc-store';
+        const localWebhookUrl = `http://127.0.0.1:${port}/api/webhooks/sc-store`;
 
-        const outcome = await withTransaction(async (client) => {
-          const lockedRes = await client.query(
-            `SELECT * FROM deposits WHERE deposit_id = $1 FOR UPDATE`,
-            [depositId],
-          );
-
-          if (lockedRes.rows.length === 0) {
-            return null;
-          }
-
-          const current = lockedRes.rows[0];
-          const wasPending = current.status === 'pending';
-
-          if (upstreamStatus === 'approved') {
-            if (Boolean(current.credited)) {
-              await client.query(
-                `
-                UPDATE deposits
-                SET status = 'approved',
-                    status_message = COALESCE(NULLIF($1, ''), status_message),
-                    last_checked_at = NOW(),
-                    updated_at = NOW()
-                WHERE deposit_id = $2
-                `,
-                [upstreamMessage, depositId],
-              );
-
-              const refreshed = await client.query(
-                `
-                SELECT d.*, u.username, u.email AS user_email, u.balance_syp AS user_balance_syp
-                FROM deposits d
-                JOIN users u ON u.id = d.user_id
-                WHERE d.deposit_id = $1
-                LIMIT 1
-                `,
-                [depositId],
-              );
-
-              return {
-                deposit: mapAdminDepositRow(refreshed.rows[0]),
-                upstreamStatus,
-                creditedNow: false,
-                alreadyCredited: true,
-                message: `تمت إضافة الطلب ${current.deposit_number} مسبقاً ولا يمكن تكرار الإضافة.`,
-              };
-            }
-
-            const creditSyp = Number(current.credit_amount_syp);
-            const claimUpdate = await client.query(
-              `
-              UPDATE deposits
-              SET status = 'approved',
-                  status_message = $1,
-                  credited = TRUE,
-                  credited_at = NOW(),
-                  last_checked_at = NOW(),
-                  updated_at = NOW()
-              WHERE deposit_id = $2 AND credited = FALSE
-              RETURNING *
-              `,
-              [
-                upstreamMessage ||
-                  'مقبولة ومضافة — تمت إضافة رصيد طلب الإيداع إلى الحساب',
-                depositId,
-              ],
-            );
-
-            let creditedNow = false;
-            let pendingDispatch: PendingFcmDispatch | null = null;
-            if (claimUpdate.rows.length === 1 && creditSyp > 0) {
-              creditedNow = true;
-              const creditedUserRes = await client.query(
-                `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
-                [creditSyp, current.user_id],
-              );
-              await resetLowBalanceFlagIfAboveThreshold(
-                client,
-                Number(current.user_id),
-                roundSypAmount(
-                  Number(creditedUserRes.rows[0]?.balance_syp ?? 0),
-                  10,
-                ),
-              );
-
-              await client.query(
-                `INSERT INTO transactions (user_id, amount_syp, type, note) VALUES ($1, $2, 'deposit', $3)`,
-                [current.user_id, creditSyp, `إيداع مقبول ${current.deposit_number}`],
-              );
-
-              const notifTitle = `تم قبول الإيداع ${current.deposit_number}`;
-              const notifBody = `تمت إضافة ${creditSyp.toLocaleString('en-US')} SYP إلى رصيدك بنجاح.`;
-              const recorded = await recordTypedNotification(client, {
-                userId: Number(current.user_id),
-                type: 'deposit_success',
-                title: notifTitle,
-                body: notifBody,
-                eventKey: `deposit_success:${depositId}`,
-              });
-              if (recorded.inserted) {
-                pendingDispatch = {
-                  userId: Number(current.user_id),
-                  type: 'deposit_success',
-                  title: notifTitle,
-                  body: notifBody,
-                  notificationId: recorded.notificationId ?? undefined,
-                  route: 'deposit-history',
-                  data: {
-                    depositId: String(depositId),
-                    depositNumber: String(current.deposit_number),
-                  },
-                };
-              }
-            }
-
-            const refreshed = await client.query(
-              `
-              SELECT d.*, u.username, u.email AS user_email, u.balance_syp AS user_balance_syp
-              FROM deposits d
-              JOIN users u ON u.id = d.user_id
-              WHERE d.deposit_id = $1
-              LIMIT 1
-              `,
-              [depositId],
-            );
-
-            return {
-              deposit: mapAdminDepositRow(refreshed.rows[0]),
-              upstreamStatus,
-              creditedNow,
-              alreadyCredited: !creditedNow,
-              pendingDispatch,
-              message: creditedNow
-                ? `تم التحقق: الطلب ${current.deposit_number} مقبول، وتمت إضافة ${creditSyp.toLocaleString('en-US')} SYP إلى رصيد المستخدم.`
-                : `تمت إضافة الطلب ${current.deposit_number} مسبقاً.`,
-            };
-          }
-
-          if (
-            upstreamStatus === 'unapproved' ||
-            upstreamStatus === 'error_not_found'
-          ) {
-            const rejectionMessage =
-              upstreamMessage ||
-              (upstreamStatus === 'error_not_found'
-                ? 'رقم طلب الإيداع غير موجود لدى المزود ولم تتم إضافة أي رصيد.'
-                : 'مرفوضة ولم تتم إضافة أي رصيد.');
-
-            await client.query(
-              `
-              UPDATE deposits
-              SET status = $1,
-                  status_message = $2,
-                  last_checked_at = NOW(),
-                  updated_at = NOW()
-              WHERE deposit_id = $3
-              `,
-              [upstreamStatus, rejectionMessage, depositId],
-            );
-
-            let pendingDispatch: PendingFcmDispatch | null = null;
-            if (wasPending) {
-              const notifTitle = `تم رفض طلب الإيداع ${current.deposit_number}`;
-              const recorded = await recordTypedNotification(client, {
-                userId: Number(current.user_id),
-                type: 'deposit_failed',
-                title: notifTitle,
-                body: rejectionMessage,
-                eventKey: `deposit_failed:${depositId}`,
-              });
-              if (recorded.inserted) {
-                pendingDispatch = {
-                  userId: Number(current.user_id),
-                  type: 'deposit_failed',
-                  title: notifTitle,
-                  body: rejectionMessage,
-                  notificationId: recorded.notificationId ?? undefined,
-                  route: 'deposit-history',
-                  data: {
-                    depositId: String(depositId),
-                    depositNumber: String(current.deposit_number),
-                  },
-                };
-              }
-            }
-
-            const refreshed = await client.query(
-              `
-              SELECT d.*, u.username, u.email AS user_email, u.balance_syp AS user_balance_syp
-              FROM deposits d
-              JOIN users u ON u.id = d.user_id
-              WHERE d.deposit_id = $1
-              LIMIT 1
-              `,
-              [depositId],
-            );
-
-            return {
-              deposit: mapAdminDepositRow(refreshed.rows[0]),
-              upstreamStatus,
-              creditedNow: false,
-              alreadyCredited: false,
-              pendingDispatch,
-              message: `تم التحقق: الطلب ${current.deposit_number} مرفوض ولم تتم إضافة أي رصيد.`,
-            };
-          }
-
-          await client.query(
-            `
-            UPDATE deposits
-            SET status = 'pending',
-                status_message = $1,
-                last_checked_at = NOW(),
-                updated_at = NOW()
-            WHERE deposit_id = $2
-            `,
-            [
-              upstreamMessage || 'طلب الإيداع ما زال قيد المراجعة.',
-              depositId,
-            ],
-          );
-
-          const refreshed = await client.query(
-            `
-            SELECT d.*, u.username, u.email AS user_email, u.balance_syp AS user_balance_syp
-            FROM deposits d
-            JOIN users u ON u.id = d.user_id
-            WHERE d.deposit_id = $1
-            LIMIT 1
-            `,
-            [depositId],
-          );
-
-          return {
-            deposit: mapAdminDepositRow(refreshed.rows[0]),
-            upstreamStatus: 'pending',
-            creditedNow: false,
-            alreadyCredited: false,
-            pendingDispatch: null as PendingFcmDispatch | null,
-            message: `الطلب ${current.deposit_number} ما زال قيد المراجعة.`,
+        // 1. Live SC-STORE API test (/me)
+        let scApiCheck: {
+          ok: boolean;
+          statusCode: number | null;
+          message: string;
+          merchantEmail?: string | null;
+        };
+        if (!apiKey) {
+          scApiCheck = {
+            ok: false,
+            statusCode: null,
+            message: 'متغير البيئة SC_API غير مضبوط في الخادم.',
           };
+        } else {
+          try {
+            const scRes = await fetch(`${baseUrl}/me`, {
+              method: 'GET',
+              headers: {
+                'X-Api-Key': apiKey,
+                Accept: 'application/json',
+              },
+              signal: AbortSignal.timeout(10_000),
+            });
+            const scBody = (await scRes.json().catch(() => ({}))) as {
+              error?: boolean;
+              message?: string;
+              user?: {email?: string};
+            };
+            const ok = scRes.ok && !scBody.error && Boolean(scBody.user);
+            scApiCheck = {
+              ok,
+              statusCode: scRes.status,
+              merchantEmail:
+                typeof scBody.user?.email === 'string'
+                  ? scBody.user.email
+                  : null,
+              message: ok
+                ? 'تم الاتصال بـ SC - STORE API بنجاح والتحقق من مفتاح SC_API.'
+                : scBody.message ||
+                  `استجاب SC - STORE API بالحالة HTTP ${scRes.status}`,
+            };
+          } catch (err) {
+            scApiCheck = {
+              ok: false,
+              statusCode: null,
+              message:
+                err instanceof Error
+                  ? `تعذر الاتصال بـ SC - STORE API: ${err.message}`
+                  : 'تعذر الاتصال بـ SC - STORE API',
+            };
+          }
+        }
+
+        // 2. Live Local Webhook Endpoint + HMAC-SHA256 Test
+        const testPayloadJson = JSON.stringify({
+          event: 'webhook.test',
+          event_id: `evt_test_${Date.now()}`,
+          test: true,
+          timestamp: new Date().toISOString(),
         });
+        const hmacSignature = webhookSecret
+          ? crypto
+              .createHmac('sha256', webhookSecret)
+              .update(Buffer.from(testPayloadJson, 'utf8'))
+              .digest('hex')
+          : '';
 
-        if (!outcome) {
-          res.status(404).json({error: 'طلب الإيداع غير موجود'});
-          return;
+        let localWebhookCheck: {
+          ok: boolean;
+          statusCode: number | null;
+          outcome: string;
+          message: string;
+        };
+        if (!webhookSecret) {
+          localWebhookCheck = {
+            ok: false,
+            statusCode: null,
+            outcome: 'secret_missing',
+            message:
+              'متغير البيئة SC_WEBHOOK_SECRET غير مضبوط — لا يمكن توقيع أو قبول إشعارات Webhook بعد.',
+          };
+        } else {
+          try {
+            const localRes = await fetch(localWebhookUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Webhook-Signature': hmacSignature,
+              },
+              body: testPayloadJson,
+              signal: AbortSignal.timeout(5_000),
+            });
+            const localBody = (await localRes.json().catch(() => ({}))) as {
+              ok?: boolean;
+              outcome?: string;
+              message?: string;
+              error?: string;
+            };
+            const ok =
+              localRes.ok &&
+              localBody.ok === true &&
+              localBody.outcome === 'webhook_test_succeeded';
+            localWebhookCheck = {
+              ok,
+              statusCode: localRes.status,
+              outcome: String(localBody.outcome ?? ''),
+              message: ok
+                ? 'نجح الاختبار الفعلي للـ Webhook المحلي والتحقق من توقيع HMAC-SHA256.'
+                : localBody.error ||
+                  localBody.message ||
+                  `استجاب المسار بالحالة HTTP ${localRes.status}`,
+            };
+          } catch (err) {
+            localWebhookCheck = {
+              ok: false,
+              statusCode: null,
+              outcome: 'request_failed',
+              message:
+                err instanceof Error
+                  ? `تعذر اختبار المسار المحلي: ${err.message}`
+                  : 'تعذر اختبار المسار المحلي',
+            };
+          }
         }
 
-        if (outcome.pendingDispatch) {
-          void dispatchUserFcmNotification(outcome.pendingDispatch);
+        // 3. Live Public Domain HTTPS Probe (https://nexin-store.top/api/webhooks/sc-store)
+        let productionWebhookCheck: {
+          reachable: boolean;
+          routeDeployed: boolean;
+          statusCode: number | null;
+          message: string;
+        };
+        try {
+          const prodHeaders: Record<string, string> = {
+            'Content-Type': 'application/json',
+          };
+          if (hmacSignature) {
+            prodHeaders['X-Webhook-Signature'] = hmacSignature;
+          }
+          const prodRes = await fetch(productionWebhookUrl, {
+            method: 'POST',
+            headers: prodHeaders,
+            body: testPayloadJson,
+            signal: AbortSignal.timeout(8_000),
+          });
+          const prodBody = (await prodRes.json().catch(() => ({}))) as {
+            ok?: boolean;
+            code?: string;
+            error?: string;
+            message?: string;
+          };
+          const routeDeployed = prodRes.status !== 404;
+          const okSignatureOrPing =
+            prodRes.status === 200 && prodBody.ok === true;
+          productionWebhookCheck = {
+            reachable: true,
+            routeDeployed,
+            statusCode: prodRes.status,
+            message: okSignatureOrPing
+              ? 'رابط الإنتاج HTTPS متصل ومفعّل واستقبل طلب الاختبار الموقّع بنجاح (200 OK).'
+              : routeDeployed
+                ? `رابط الإنتاج HTTPS متاح واستجاب بالحالة ${prodRes.status}: ${prodBody.error || prodBody.message || 'المسار منشور'}`
+                : 'النطاق https://nexin-store.top يعمل عبر HTTPS لكن مسار Webhook غير منشور عليه بعد (HTTP 404 — بانتظار نشر التحديث الأخير).',
+          };
+        } catch (err) {
+          productionWebhookCheck = {
+            reachable: false,
+            routeDeployed: false,
+            statusCode: null,
+            message:
+              err instanceof Error
+                ? `تعذر الوصول إلى رابط الإنتاج: ${err.message}`
+                : 'تعذر الوصول إلى رابط الإنتاج',
+          };
         }
 
-        const {pendingDispatch: _ignoredDispatch, ...responseOutcome} = outcome;
         res.setHeader('Cache-Control', 'no-store');
-        res.json(responseOutcome);
+        res.json({
+          checkedAt: new Date().toISOString(),
+          webhookUrl: productionWebhookUrl,
+          webhookAliasUrl: 'https://nexin-store.top/api/webhooks/sc-store/deposits',
+          scApiConfigured: Boolean(apiKey),
+          webhookSecretConfigured: Boolean(webhookSecret),
+          scApiCheck,
+          localWebhookCheck,
+          productionWebhookCheck,
+        });
       } catch (err) {
-        console.error('Admin deposit verify failed:', err);
         next(err);
       }
     },
@@ -6192,7 +6380,7 @@ async function startServer() {
             SELECT
               user_id,
               COUNT(*)::int AS deposits_count,
-              COALESCE(SUM(CASE WHEN status = 'approved' AND credited THEN credit_amount_syp ELSE 0 END), 0)::numeric AS approved_deposits_syp
+              COALESCE(SUM(CASE WHEN status = 'approved' AND credited THEN COALESCE(added_balance, credit_amount_syp) ELSE 0 END), 0)::numeric AS approved_deposits_syp
             FROM deposits
             GROUP BY user_id
           ) dep ON dep.user_id = u.id
@@ -10103,9 +10291,31 @@ async function startServer() {
   const httpServer = http.createServer(app);
   supportChatHub.attachToServer(httpServer);
 
+  let depositMonitorRunning = false;
+  const runDepositMonitorOnce = () => {
+    if (depositMonitorRunning || !process.env.DATABASE_URL?.trim()) return;
+    depositMonitorRunning = true;
+    void depositVerificationService
+      .runScheduledMonitoringTick()
+      .catch((err) => {
+        console.warn('Deposit monitoring tick failed:', err);
+      })
+      .finally(() => {
+        depositMonitorRunning = false;
+      });
+  };
+
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Nexin-Store server listening on http://0.0.0.0:${port}`);
     startCatalogSyncScheduler();
+    const initialTimer = setTimeout(runDepositMonitorOnce, 10_000);
+    if (typeof initialTimer.unref === 'function') {
+      initialTimer.unref();
+    }
+    const monitorInterval = setInterval(runDepositMonitorOnce, 30_000);
+    if (typeof monitorInterval.unref === 'function') {
+      monitorInterval.unref();
+    }
   });
 }
 

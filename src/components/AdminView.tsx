@@ -1,26 +1,21 @@
-import {FormEvent, useCallback, useEffect, useMemo, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useState} from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  CheckCircle2,
-  Clock,
   LogOut,
   Moon,
-  Search,
   ShieldCheck,
   Sun,
-  XCircle,
 } from 'lucide-react';
 import {
   ApiError,
   claimAdminPin,
-  fetchAdminDeposits,
   fetchAdminStatus,
   loginAdmin,
   logoutAdmin,
-  verifyAdminDeposit,
 } from '../api';
 import {AdminBroadcastTab} from './AdminBroadcastTab';
+import {AdminDepositsTab} from './AdminDepositsTab';
 import {AdminMaintenanceTab} from './AdminMaintenanceTab';
 import {AdminMerchantTab} from './AdminMerchantTab';
 import {AdminNewsTab} from './AdminNewsTab';
@@ -29,14 +24,7 @@ import {AdminProfitTab} from './AdminProfitTab';
 import {AdminSupportTab} from './AdminSupportTab';
 import {AdminSyncTab} from './AdminSyncTab';
 import {AdminUsersTab} from './AdminUsersTab';
-import {formatSypAmount} from '../format';
-import type {
-  AdminDepositItem,
-  AdminDepositsResponse,
-  DepositStatus,
-  MaintenanceSettings,
-  Theme,
-} from '../types';
+import type {MaintenanceSettings, Theme} from '../types';
 
 interface AdminViewProps {
   theme: Theme;
@@ -59,48 +47,6 @@ type AdminSectionTab =
   | 'profit'
   | 'news'
   | 'sync';
-type StatusFilter = 'all' | 'pending' | 'approved' | 'rejected';
-
-function getStatusInfo(status: DepositStatus) {
-  switch (status) {
-    case 'approved':
-      return {
-        label: 'مقبولة ومضافة',
-        icon: CheckCircle2,
-        textClass: 'text-emerald-700 dark:text-emerald-400',
-      };
-    case 'unapproved':
-      return {
-        label: 'مرفوضة',
-        icon: XCircle,
-        textClass: 'text-red-700 dark:text-red-400',
-      };
-    case 'error_not_found':
-      return {
-        label: 'رقم الطلب غير موجود',
-        icon: XCircle,
-        textClass: 'text-red-700 dark:text-red-400',
-      };
-    default:
-      return {
-        label: 'قيد المراجعة',
-        icon: Clock,
-        textClass: 'text-[#9a6f1a] dark:text-[#d4af37]',
-      };
-  }
-}
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat('en-GB', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(date);
-}
 
 export function AdminView({
   theme,
@@ -122,56 +68,14 @@ export function AdminView({
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
 
-  const [deposits, setDeposits] = useState<AdminDepositItem[]>([]);
-  const [counts, setCounts] = useState<AdminDepositsResponse['counts']>({
-    total: 0,
-    pending: 0,
-    approved: 0,
-    rejected: 0,
-    totalApprovedSyp: 0,
-  });
-  const [listLoading, setListLoading] = useState(false);
-  const [listError, setListError] = useState<string | null>(null);
-
   const [activeSectionTab, setActiveSectionTab] =
     useState<AdminSectionTab>('deposits');
-  const [filter, setFilter] = useState<StatusFilter>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [verifyingId, setVerifyingId] = useState<number | null>(null);
-  const [verifyNotice, setVerifyNotice] = useState<{
-    type: 'success' | 'error' | 'info';
-    text: string;
-  } | null>(null);
 
   const isDark = theme === 'dark';
 
   const handleAdminSessionExpired = useCallback(() => {
     setAuthenticated(false);
   }, []);
-
-  const loadDeposits = useCallback(
-    async (overrideAdminToken?: string | null) => {
-      setListLoading(true);
-      setListError(null);
-      const tokenToUse =
-        overrideAdminToken !== undefined ? overrideAdminToken : adminToken;
-      try {
-        const res = await fetchAdminDeposits(authToken, tokenToUse);
-        setDeposits(res.deposits);
-        setCounts(res.counts);
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'تعذر جلب طلبات الإيداع';
-        setListError(msg);
-        if (msg.includes('PIN') || msg.includes('جلسة')) {
-          setAuthenticated(false);
-        }
-      } finally {
-        setListLoading(false);
-      }
-    },
-    [authToken, adminToken],
-  );
 
   const checkStatus = useCallback(async () => {
     setStatusLoading(true);
@@ -186,9 +90,6 @@ export function AdminView({
       setAuthorized(true);
       setNeedsSetup(res.needsSetup);
       setAuthenticated(res.authenticated);
-      if (res.authenticated) {
-        await loadDeposits(adminToken);
-      }
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         onUnauthorized?.();
@@ -201,7 +102,7 @@ export function AdminView({
     } finally {
       setStatusLoading(false);
     }
-  }, [authToken, adminToken, loadDeposits, onExitAdmin, onUnauthorized]);
+  }, [authToken, adminToken, onExitAdmin, onUnauthorized]);
 
   useEffect(() => {
     void checkStatus();
@@ -230,7 +131,6 @@ export function AdminView({
       setConfirmPin('');
       setNeedsSetup(false);
       setAuthenticated(true);
-      await loadDeposits(nextAdminToken);
     } catch (err) {
       setAuthError(
         err instanceof Error ? err.message : 'تعذر تعيين رمز PIN للوحة التحكم',
@@ -253,7 +153,6 @@ export function AdminView({
       setAdminToken(nextAdminToken);
       setPin('');
       setAuthenticated(true);
-      await loadDeposits(nextAdminToken);
     } catch (err) {
       setAuthError(
         err instanceof Error ? err.message : 'رمز PIN غير صحيح',
@@ -267,69 +166,7 @@ export function AdminView({
     await logoutAdmin(authToken, adminToken).catch(() => {});
     setAdminToken(null);
     setAuthenticated(false);
-    setDeposits([]);
-    setVerifyNotice(null);
   }
-
-  async function handleVerifyDeposit(depositId: number) {
-    if (verifyingId !== null) return;
-    setVerifyingId(depositId);
-    setVerifyNotice(null);
-    try {
-      const res = await verifyAdminDeposit(depositId, authToken, adminToken);
-      setDeposits((prev) =>
-        prev.map((item) =>
-          item.depositId === depositId ? res.deposit : item,
-        ),
-      );
-      setVerifyNotice({
-        type:
-          res.upstreamStatus === 'approved'
-            ? res.creditedNow
-              ? 'success'
-              : 'info'
-            : res.upstreamStatus === 'pending'
-              ? 'info'
-              : 'error',
-        text: res.message,
-      });
-      await loadDeposits(adminToken);
-    } catch (err) {
-      setVerifyNotice({
-        type: 'error',
-        text:
-          err instanceof Error
-            ? err.message
-            : 'تعذر التحقق من طلب الإيداع حالياً',
-      });
-    } finally {
-      setVerifyingId(null);
-    }
-  }
-
-  const filteredDeposits = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return deposits.filter((dep) => {
-      if (filter === 'pending' && dep.status !== 'pending') return false;
-      if (filter === 'approved' && dep.status !== 'approved') return false;
-      if (
-        filter === 'rejected' &&
-        dep.status !== 'unapproved' &&
-        dep.status !== 'error_not_found'
-      ) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        String(dep.depositId).includes(q) ||
-        dep.depositNumber.toLowerCase().includes(q) ||
-        dep.txId.toLowerCase().includes(q) ||
-        dep.username.toLowerCase().includes(q) ||
-        dep.userEmail.toLowerCase().includes(q) ||
-        dep.methodName.toLowerCase().includes(q)
-      );
-    });
-  }, [deposits, filter, searchQuery]);
 
   return (
     <div
@@ -731,292 +568,11 @@ export function AdminView({
                 onSessionExpired={handleAdminSessionExpired}
               />
             ) : (
-              <>
-            <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#e3d7b8] dark:border-[#d4af37]/20 rounded-xl bg-white dark:bg-[#13110e] divide-y lg:divide-y-0 lg:divide-x lg:divide-x-reverse divide-[#efe7d4] dark:divide-[#d4af37]/15">
-              <div className="p-4 sm:p-5">
-                <p className="text-xs text-[#655942] dark:text-[#a89f8d]">
-                  إجمالي الطلبات
-                </p>
-                <p className="mt-1.5 text-2xl font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums">
-                  {counts.total.toLocaleString('en-US')}
-                </p>
-              </div>
-              <div className="p-4 sm:p-5">
-                <p className="text-xs text-[#655942] dark:text-[#a89f8d]">
-                  قيد المراجعة
-                </p>
-                <p className="mt-1.5 text-2xl font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums">
-                  {counts.pending.toLocaleString('en-US')}
-                </p>
-              </div>
-              <div className="p-4 sm:p-5">
-                <p className="text-xs text-[#655942] dark:text-[#a89f8d]">
-                  المقبولة والمضافة
-                </p>
-                <p className="mt-1.5 text-2xl font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                  {counts.approved.toLocaleString('en-US')}
-                </p>
-              </div>
-              <div className="p-4 sm:p-5">
-                <p className="text-xs text-[#655942] dark:text-[#a89f8d]">
-                  إجمالي المضاف (SYP)
-                </p>
-                <p
-                  dir="ltr"
-                  className="mt-1.5 text-2xl font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums text-right"
-                >
-                  {formatSypAmount(counts.totalApprovedSyp)}
-                </p>
-              </div>
-            </div>
-
-            {verifyNotice && (
-              <div
-                role="status"
-                className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-xs ${
-                  verifyNotice.type === 'success'
-                    ? 'border-emerald-300 dark:border-emerald-500/35 bg-emerald-50/90 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
-                    : verifyNotice.type === 'error'
-                      ? 'border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 text-red-800 dark:text-red-200'
-                      : 'border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#faf7ef] dark:bg-[#171410] text-[#655942] dark:text-[#e6dcc6]'
-                }`}
-              >
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{verifyNotice.text}</span>
-              </div>
-            )}
-
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#f4eedf] dark:bg-[#171410] border border-[#e3d7b8] dark:border-[#d4af37]/20 overflow-x-auto">
-                {(
-                  [
-                    {id: 'all', label: 'الكل'},
-                    {id: 'pending', label: 'قيد المراجعة'},
-                    {id: 'approved', label: 'مقبولة'},
-                    {id: 'rejected', label: 'مرفوضة'},
-                  ] as Array<{id: StatusFilter; label: string}>
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setFilter(item.id)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      filter === item.id
-                        ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
-                        : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex items-center gap-2">
-                <div className="relative flex-1 sm:w-64">
-                  <Search
-                    className="w-4 h-4 text-[#9b8f77] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="بحث برقم الطلب أو العملية أو المستخدم..."
-                    className="w-full h-10 pr-9 pl-3 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#151310] text-xs text-[#161410] dark:text-[#f6f2e9] placeholder:text-[#9b8f77] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                  />
-                </div>
-              </div>
-            </div>
-
-            {listError && (
-              <div
-                role="alert"
-                className="flex items-start gap-2.5 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50/90 dark:bg-red-950/30 px-4 py-3 text-xs text-red-800 dark:text-red-200"
-              >
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <span>{listError}</span>
-              </div>
-            )}
-
-            {listLoading && deposits.length === 0 ? (
-              <div className="space-y-3">
-                {[0, 1, 2].map((i) => (
-                  <div
-                    key={i}
-                    className="h-14 rounded-lg bg-[#f7f2e6]/70 dark:bg-[#151310]"
-                  />
-                ))}
-              </div>
-            ) : filteredDeposits.length === 0 ? (
-              <div className="py-12 text-center border border-[#efe7d4] dark:border-[#d4af37]/15 rounded-xl bg-white dark:bg-[#13110e]">
-                <p className="text-sm text-[#655942] dark:text-[#a89f8d]">
-                  لا توجد طلبات إيداع مطابقة حالياً
-                </p>
-              </div>
-            ) : (
-              <div className="border border-[#e3d7b8] dark:border-[#d4af37]/20 rounded-xl bg-white dark:bg-[#13110e] overflow-hidden">
-                <div className="hidden md:block overflow-x-auto">
-                  <table className="w-full text-right border-collapse">
-                    <thead>
-                      <tr className="border-b border-[#efe7d4] dark:border-[#d4af37]/15 text-[11px] font-semibold text-[#655942] dark:text-[#a89f8d] bg-[#faf7ef] dark:bg-[#171410]">
-                        <th className="py-3 px-4">رقم الطلب</th>
-                        <th className="py-3 px-4">المستخدم</th>
-                        <th className="py-3 px-4">الطريقة والعملية</th>
-                        <th className="py-3 px-4">المبلغ (SYP)</th>
-                        <th className="py-3 px-4">الحالة</th>
-                        <th className="py-3 px-4">التاريخ</th>
-                        <th className="py-3 px-4 text-left">التحقق</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15 text-xs">
-                      {filteredDeposits.map((dep) => {
-                        const info = getStatusInfo(dep.status);
-                        const StatusIcon = info.icon;
-                        const isBusy = verifyingId === dep.depositId;
-                        return (
-                          <tr
-                            key={dep.depositId}
-                            className="hover:bg-[#fcfaf4] dark:hover:bg-[#171410]/70 transition-colors"
-                          >
-                            <td
-                              dir="ltr"
-                              className="py-3.5 px-4 font-mono font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums text-right"
-                            >
-                              {dep.depositNumber}
-                            </td>
-                            <td className="py-3.5 px-4">
-                              <div className="font-medium text-[#161410] dark:text-[#f6f2e9]">
-                                @{dep.username}
-                              </div>
-                              <div className="text-[11px] text-[#655942] dark:text-[#a89f8d]">
-                                {dep.userEmail}
-                              </div>
-                            </td>
-                            <td className="py-3.5 px-4">
-                              <div className="font-medium text-[#161410] dark:text-[#f6f2e9]">
-                                {dep.methodName}
-                              </div>
-                              <div
-                                dir="ltr"
-                                className="font-mono text-[11px] text-[#655942] dark:text-[#a89f8d] text-right"
-                              >
-                                {dep.txId}
-                              </div>
-                            </td>
-                            <td
-                              dir="ltr"
-                              className="py-3.5 px-4 font-[family-name:var(--font-display)] font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums text-right"
-                            >
-                              {formatSypAmount(dep.creditAmountSyp)} SYP
-                            </td>
-                            <td className="py-3.5 px-4">
-                              <span
-                                className={`inline-flex items-center gap-1.5 font-medium whitespace-nowrap ${info.textClass}`}
-                              >
-                                <StatusIcon
-                                  className="w-3.5 h-3.5 shrink-0"
-                                  aria-hidden="true"
-                                />
-                                <span>{info.label}</span>
-                              </span>
-                            </td>
-                            <td
-                              dir="ltr"
-                              className="py-3.5 px-4 text-[#655942] dark:text-[#a89f8d] tabular-nums text-right whitespace-nowrap"
-                            >
-                              {formatDate(dep.createdAt)}
-                            </td>
-                            <td className="py-3.5 px-4 text-left">
-                              {dep.credited ? (
-                                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                                  تمت الإضافة
-                                </span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  disabled={verifyingId !== null}
-                                  onClick={() =>
-                                    handleVerifyDeposit(dep.depositId)
-                                  }
-                                  className="min-h-[36px] px-3.5 py-1.5 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 disabled:opacity-45 cursor-pointer whitespace-nowrap transition-all"
-                                >
-                                  {isBusy ? 'جارٍ التحقق...' : 'تحقق'}
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-
-                <div className="md:hidden divide-y divide-[#efe7d4] dark:divide-[#d4af37]/15">
-                  {filteredDeposits.map((dep) => {
-                    const info = getStatusInfo(dep.status);
-                    const StatusIcon = info.icon;
-                    const isBusy = verifyingId === dep.depositId;
-                    return (
-                      <div key={dep.depositId} className="p-4 flex flex-col gap-3">
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            dir="ltr"
-                            className="font-mono text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums"
-                          >
-                            {dep.depositNumber}
-                          </span>
-                          <span
-                            className={`inline-flex items-center gap-1.5 text-xs font-medium ${info.textClass}`}
-                          >
-                            <StatusIcon
-                              className="w-3.5 h-3.5 shrink-0"
-                              aria-hidden="true"
-                            />
-                            <span>{info.label}</span>
-                          </span>
-                        </div>
-
-                        <div className="text-xs text-[#655942] dark:text-[#a89f8d] space-y-1">
-                          <div>
-                            @{dep.username} · {dep.methodName}
-                          </div>
-                          <div dir="ltr" className="font-mono text-right">
-                            {dep.txId}
-                          </div>
-                          <div className="flex items-center justify-between pt-1">
-                            <span
-                              dir="ltr"
-                              className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
-                            >
-                              {formatSypAmount(dep.creditAmountSyp)} SYP
-                            </span>
-                            <span dir="ltr" className="tabular-nums">
-                              {formatDate(dep.createdAt)}
-                            </span>
-                          </div>
-                        </div>
-
-                        {dep.credited ? (
-                          <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                            تمت الإضافة للرصيد
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={verifyingId !== null}
-                            onClick={() => handleVerifyDeposit(dep.depositId)}
-                            className="w-full h-10 rounded-lg bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-xs font-semibold hover:brightness-105 disabled:opacity-45 cursor-pointer"
-                          >
-                            {isBusy ? 'جارٍ التحقق...' : 'تحقق'}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-              </>
+              <AdminDepositsTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
             )}
           </div>
         )}

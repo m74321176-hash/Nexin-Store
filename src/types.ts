@@ -202,24 +202,157 @@ export interface PaymentMethodsResponse {
   error: boolean;
   count: number;
   paymentMethods: PaymentMethod[];
+  usdExchangeRate?: number | null;
 }
 
-export type DepositStatus =
+export type DepositApprovalPolicy = 'manual' | 'hybrid' | 'automatic';
+
+export type DepositLifecycleStatus =
   | 'pending'
+  | 'processing'
+  | 'awaiting_verification'
+  | 'verified'
+  | 'awaiting_admin_approval'
   | 'approved'
+  | 'rejected'
+  | 'verification_failed';
+
+export type DepositStatus =
+  | DepositLifecycleStatus
   | 'unapproved'
   | 'error_not_found'
   | string;
 
+export type DepositWebhookStatus =
+  | 'not_received'
+  | 'received_approved'
+  | 'received_rejected'
+  | 'received_pending'
+  | 'invalid_signature'
+  | 'amount_mismatch'
+  | 'conflict'
+  | string;
+
+export type DepositApiVerificationStatus =
+  | 'not_checked'
+  | 'pending'
+  | 'processing'
+  | 'approved'
+  | 'rejected'
+  | 'not_found'
+  | 'failed'
+  | 'timeout'
+  | 'mismatch'
+  | 'conflict'
+  | string;
+
+export type DepositExternalStatus =
+  | 'pending'
+  | 'processing'
+  | 'verified'
+  | 'rejected'
+  | 'failed'
+  | 'conflict'
+  | string;
+
+export type DepositAdminReviewStatus =
+  | 'not_required'
+  | 'pending_review'
+  | 'approved'
+  | 'rejected'
+  | 'override_approved'
+  | string;
+
+export type DepositFinancialStatus =
+  | 'uncredited'
+  | 'credited'
+  | 'rejected_no_credit'
+  | string;
+
+export interface DepositAdminPermissions {
+  canVerify: boolean;
+  canApprove: boolean;
+  canReject: boolean;
+  canOverride: boolean;
+  canManageSettings: boolean;
+  canFinancialCorrection: boolean;
+}
+
+export interface DepositVerificationSettings {
+  approvalPolicy: DepositApprovalPolicy;
+  webhookTimeoutMinutes: number;
+  autoRetryEnabled: boolean;
+  retryDelaysMinutes: number[];
+  usdExchangeRate: number | null;
+  apiTimeoutMs: number;
+  adminPermissions: DepositAdminPermissions;
+  updatedAt?: string | null;
+}
+
+export interface DepositIntegrationStatus {
+  scApiConfigured: boolean;
+  webhookSecretConfigured: boolean;
+  scApiBaseUrl?: string;
+  webhookPath?: string;
+  webhookAliasPath?: string;
+  productionWebhookUrl?: string;
+  productionWebhookAliasUrl?: string;
+}
+
+export interface DepositConnectionTestResponse {
+  checkedAt: string;
+  webhookUrl: string;
+  webhookAliasUrl: string;
+  scApiConfigured: boolean;
+  webhookSecretConfigured: boolean;
+  scApiCheck: {
+    ok: boolean;
+    statusCode: number | null;
+    message: string;
+    merchantEmail?: string | null;
+  };
+  localWebhookCheck: {
+    ok: boolean;
+    statusCode: number | null;
+    outcome: string;
+    message: string;
+  };
+  productionWebhookCheck: {
+    reachable: boolean;
+    routeDeployed: boolean;
+    statusCode: number | null;
+    message: string;
+  };
+}
+
+export interface DepositAuditLogItem {
+  id: number;
+  depositLocalId: number | null;
+  depositId: number | null;
+  eventType: string;
+  actorType: 'user' | 'webhook' | 'scheduler' | 'admin' | 'system' | string;
+  actorId: number | null;
+  actorEmail: string | null;
+  summary: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface DepositItem {
   id: number;
+  localOrderNumber?: string;
   depositId: number;
   depositNumber: string;
   methodId: string;
   methodName: string;
   currency: string;
   amount: number;
+  originalAmount?: number;
+  originalCurrency?: string;
   creditAmountSyp: number;
+  addedBalance?: number;
+  addedCurrency?: string;
+  appliedExchangeRate?: number | null;
   feesEnabled: boolean;
   feePercent: number;
   rate: number | null;
@@ -227,10 +360,31 @@ export interface DepositItem {
   txId: string;
   status: DepositStatus;
   statusMessage: string;
+  webhookStatus?: DepositWebhookStatus;
+  webhookReceivedAt?: string | null;
+  webhookEventId?: string | null;
+  apiVerificationStatus?: DepositApiVerificationStatus;
+  apiVerifiedAt?: string | null;
+  apiLastError?: string;
+  externalStatus?: DepositExternalStatus;
+  adminReviewStatus?: DepositAdminReviewStatus;
+  financialStatus?: DepositFinancialStatus;
+  verificationAttempts?: number;
+  nextRetryAt?: string | null;
+  webhookDeadlineAt?: string | null;
+  needsAttention?: boolean;
+  conflictReason?: string;
+  reviewedByUserId?: number | null;
+  reviewedByEmail?: string | null;
+  reviewedAt?: string | null;
+  rejectionReason?: string;
+  overrideJustification?: string;
+  isAdminOverride?: boolean;
   credited: boolean;
   creditedAt: string | null;
   lastCheckedAt: string | null;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface AdminDepositItem extends DepositItem {
@@ -253,10 +407,16 @@ export interface AdminDepositsResponse {
   counts: {
     total: number;
     pending: number;
+    awaitingVerification?: number;
+    awaitingAdminApproval?: number;
+    verificationFailed?: number;
+    needsAttention?: number;
     approved: number;
     rejected: number;
     totalApprovedSyp: number;
   };
+  settings?: DepositVerificationSettings;
+  integrationStatus?: DepositIntegrationStatus;
 }
 
 export interface AdminVerifyDepositResponse {
@@ -265,6 +425,20 @@ export interface AdminVerifyDepositResponse {
   message: string;
   creditedNow: boolean;
   alreadyCredited: boolean;
+  verificationSucceeded?: boolean;
+}
+
+export interface AdminApproveDepositResponse {
+  deposit: AdminDepositItem;
+  message: string;
+  creditedNow: boolean;
+  alreadyCredited: boolean;
+  wasOverride: boolean;
+}
+
+export interface AdminRejectDepositResponse {
+  deposit: AdminDepositItem;
+  message: string;
 }
 
 export interface AdminUserItem {

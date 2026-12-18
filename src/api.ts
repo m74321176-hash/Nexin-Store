@@ -1,5 +1,6 @@
 import type {
   AccountSummaryResponse,
+  AdminApproveDepositResponse,
   AdminBroadcastAudience,
   AdminBroadcastHistoryResponse,
   AdminBroadcastItem,
@@ -9,6 +10,7 @@ import type {
   AdminNewsTickerResponse,
   AdminOrdersResponse,
   AdminProfitMarginResponse,
+  AdminRejectDepositResponse,
   AdminStatusResponse,
   AdminSupportConversationDetail,
   AdminSupportConversationSummary,
@@ -16,7 +18,10 @@ import type {
   AdminUsersResponse,
   AdminVerifyDepositResponse,
   CreateOrderResponse,
+  DepositAuditLogItem,
+  DepositIntegrationStatus,
   DepositItem,
+  DepositVerificationSettings,
   MaintenanceSettings,
   NewsTickerSettings,
   NotificationPreferences,
@@ -670,9 +675,34 @@ export function logoutAdmin(
 export function fetchAdminDeposits(
   authToken?: string | null,
   adminToken?: string | null,
+  filters?: {
+    status?: string;
+    currency?: string;
+    q?: string;
+    dateFrom?: string;
+    dateTo?: string;
+  },
 ) {
+  const params = new URLSearchParams();
+  if (filters?.status && filters.status !== 'all') {
+    params.set('status', filters.status);
+  }
+  if (filters?.currency && filters.currency !== 'ALL') {
+    params.set('currency', filters.currency);
+  }
+  if (filters?.q?.trim()) {
+    params.set('q', filters.q.trim());
+  }
+  if (filters?.dateFrom) {
+    params.set('dateFrom', filters.dateFrom);
+  }
+  if (filters?.dateTo) {
+    params.set('dateTo', filters.dateTo);
+  }
+  const qs = params.toString();
+  const url = qs ? `/api/admin/deposits?${qs}` : '/api/admin/deposits';
   return requestJson<AdminDepositsResponse>(
-    '/api/admin/deposits',
+    url,
     {
       method: 'GET',
       headers: adminHeaders(adminToken),
@@ -688,6 +718,122 @@ export function verifyAdminDeposit(
 ) {
   return requestJson<AdminVerifyDepositResponse>(
     `/api/admin/deposits/${depositId}/verify`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function approveAdminDeposit(
+  depositId: number,
+  payload?: {override?: boolean; overrideJustification?: string},
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminApproveDepositResponse>(
+    `/api/admin/deposits/${depositId}/approve`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload ?? {}),
+    },
+    authToken,
+  );
+}
+
+export function rejectAdminDeposit(
+  depositId: number,
+  reason: string,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminRejectDepositResponse>(
+    `/api/admin/deposits/${depositId}/reject`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({reason}),
+    },
+    authToken,
+  );
+}
+
+export function applyAdminDepositFinancialCorrection(
+  depositId: number,
+  payload: {
+    action: 'reverse_credit_and_reject' | 'reopen_to_pending_review';
+    reason: string;
+  },
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{deposit: AdminApproveDepositResponse['deposit']; message: string}>(
+    `/api/admin/deposits/${depositId}/financial-correction`,
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminDepositAudit(
+  depositId: number,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{logs: DepositAuditLogItem[]}>(
+    `/api/admin/deposits/${depositId}/audit`,
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminDepositSettings(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{
+    settings: DepositVerificationSettings;
+    integrationStatus: DepositIntegrationStatus;
+  }>(
+    '/api/admin/deposit-settings',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function updateAdminDepositSettings(
+  payload: Partial<DepositVerificationSettings>,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<{settings: DepositVerificationSettings}>(
+    '/api/admin/deposit-settings',
+    {
+      method: 'PUT',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function testAdminDepositConnection(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<import('./types').DepositConnectionTestResponse>(
+    '/api/admin/deposit-settings/test-connection',
     {
       method: 'POST',
       headers: adminHeaders(adminToken),

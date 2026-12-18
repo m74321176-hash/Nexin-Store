@@ -9,6 +9,7 @@ import {
   CreditCard,
 } from 'lucide-react';
 import {createDeposit, fetchPaymentMethods} from '../api';
+import {roundSypAmount} from '../format';
 import type {PaymentMethod} from '../types';
 
 interface DepositViewProps {
@@ -55,6 +56,7 @@ export function DepositView({
     () => readCachedPaymentMethods().length === 0,
   );
   const [methodsError, setMethodsError] = useState<string | null>(null);
+  const [usdExchangeRate, setUsdExchangeRate] = useState<number | null>(null);
   const [selectedMethodId, setSelectedMethodId] = useState<string | null>(null);
   const [failedIcons, setFailedIcons] = useState<Record<string, boolean>>({});
 
@@ -74,6 +76,11 @@ export function DepositView({
     try {
       const res = await fetchPaymentMethods(authToken);
       setMethods(res.paymentMethods);
+      setUsdExchangeRate(
+        res.usdExchangeRate && res.usdExchangeRate > 0
+          ? res.usdExchangeRate
+          : null,
+      );
       writeCachedPaymentMethods(res.paymentMethods);
       setSelectedMethodId((prev) =>
         prev && res.paymentMethods.some((m) => m.id === prev) ? prev : null,
@@ -182,9 +189,10 @@ export function DepositView({
       });
       setAmountInput('');
       setTxIdInput('');
+      const refTag = res.deposit.localOrderNumber || res.deposit.depositNumber;
       setSubmitSuccess(
         res.message ||
-          `تم إرسال طلب الإيداع بنجاح — رقم الطلب ${res.deposit.depositNumber}`,
+          `تم إرسال طلب الإيداع بنجاح — رقم الطلب ${refTag}`,
       );
       onDepositUpdated?.();
     } catch (err) {
@@ -199,12 +207,37 @@ export function DepositView({
   }
 
   const parsedAmount = Number(amountInput);
-  const previewCreditSyp =
-    selectedMethod && Number.isFinite(parsedAmount) && parsedAmount > 0
-      ? selectedMethod.currency === 'SYP' || !selectedMethod.rate
-        ? Math.round(parsedAmount)
-        : Math.round(parsedAmount * selectedMethod.rate)
+  const selectedCurrency = selectedMethod?.currency?.trim().toUpperCase() || 'SYP';
+  const effectiveExchangeRate = useMemo(() => {
+    if (!selectedMethod || selectedCurrency === 'SYP') return null;
+    if (selectedCurrency === 'USD') {
+      if (usdExchangeRate && usdExchangeRate > 0) return usdExchangeRate;
+      return selectedMethod.rate && selectedMethod.rate > 0
+        ? selectedMethod.rate
+        : null;
+    }
+    // USDT and other currencies never auto-apply USD rate; use method rate only if provided
+    return selectedMethod.rate && selectedMethod.rate > 0
+      ? selectedMethod.rate
       : null;
+  }, [selectedMethod, selectedCurrency, usdExchangeRate]);
+
+  const previewAdded = useMemo(() => {
+    if (!selectedMethod || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return null;
+    }
+    const exactOriginal = roundSypAmount(parsedAmount, 10);
+    if (selectedCurrency === 'SYP') {
+      return {amount: exactOriginal, currency: 'SYP'};
+    }
+    if (effectiveExchangeRate && effectiveExchangeRate > 0) {
+      return {
+        amount: roundSypAmount(exactOriginal * effectiveExchangeRate, 10),
+        currency: 'SYP',
+      };
+    }
+    return {amount: exactOriginal, currency: selectedCurrency};
+  }, [selectedMethod, parsedAmount, selectedCurrency, effectiveExchangeRate]);
 
   if (selectedMethod) {
     const selectedTitle = selectedMethod.nameAr || selectedMethod.name;
@@ -328,11 +361,11 @@ export function DepositView({
                       : 'بدون رسوم (0%)'}
                   </dd>
                 </div>
-                {selectedMethod.rate && selectedMethod.currency !== 'SYP' && (
+                {effectiveExchangeRate && selectedCurrency !== 'SYP' && (
                   <div className="py-3 flex items-center justify-between gap-3">
-                    <dt className="text-[#655942] dark:text-[#a89f8d]">سعر الصرف</dt>
+                    <dt className="text-[#655942] dark:text-[#a89f8d]">سعر الصرف المعتمد</dt>
                     <dd dir="ltr" className="font-semibold text-[#9a6f1a] dark:text-[#d4af37]">
-                      1 {selectedMethod.currency} = {selectedMethod.rate.toLocaleString('en-US')} SYP
+                      1 {selectedCurrency} = {effectiveExchangeRate.toLocaleString('en-US')} SYP
                     </dd>
                   </div>
                 )}
@@ -416,11 +449,12 @@ export function DepositView({
                     {selectedMethod.currency}
                   </span>
                 </div>
-                {previewCreditSyp !== null && (
+                {previewAdded !== null && (
                   <p className="mt-1.5 text-[11px] text-[#655942] dark:text-[#a89f8d] tabular-nums">
-                    المبلغ المضاف بالليرة السورية:{' '}
+                    المبلغ المتوقع إضافته:{' '}
                     <strong className="font-semibold text-[#9a6f1a] dark:text-[#d4af37]">
-                      {previewCreditSyp.toLocaleString('en-US')} SYP
+                      {previewAdded.amount.toLocaleString('en-US', {maximumFractionDigits: 4})}{' '}
+                      {previewAdded.currency}
                     </strong>
                   </p>
                 )}

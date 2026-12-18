@@ -20,13 +20,39 @@ function getStatusDisplay(status: DepositStatus) {
   switch (status) {
     case 'approved':
       return {
-        label: 'مقبولة ومضافة',
+        label: 'مقبول ومضاف',
         icon: CheckCircle2,
         textClass: 'text-emerald-700 dark:text-emerald-400',
       };
+    case 'verified':
+    case 'awaiting_admin_approval':
+      return {
+        label: 'بانتظار اعتماد الإدارة',
+        icon: Clock,
+        textClass: 'text-sky-700 dark:text-sky-400',
+      };
+    case 'processing':
+      return {
+        label: 'قيد المعالجة',
+        icon: Clock,
+        textClass: 'text-[#9a6f1a] dark:text-[#d4af37]',
+      };
+    case 'awaiting_verification':
+      return {
+        label: 'بانتظار التحقق',
+        icon: Clock,
+        textClass: 'text-amber-700 dark:text-amber-400',
+      };
+    case 'verification_failed':
+      return {
+        label: 'تعذر التحقق التلقائي',
+        icon: AlertCircle,
+        textClass: 'text-amber-700 dark:text-amber-400',
+      };
+    case 'rejected':
     case 'unapproved':
       return {
-        label: 'مرفوضة',
+        label: 'مرفوض',
         icon: XCircle,
         textClass: 'text-red-700 dark:text-red-400',
       };
@@ -162,19 +188,31 @@ export function DepositHistoryView({
             {deposits.map((dep) => {
               const statusInfo = getStatusDisplay(dep.status);
               const StatusIcon = statusInfo.icon;
+              const addedAmt = dep.addedBalance ?? dep.creditAmountSyp;
+              const addedCur = dep.addedCurrency ?? 'SYP';
+              const origAmt = dep.originalAmount ?? dep.amount;
+              const origCur = dep.originalCurrency ?? dep.currency;
               return (
                 <div
                   key={dep.depositId}
                   className="py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
                 >
                   <div className="flex flex-col gap-1 min-w-0">
-                    <div className="flex items-center gap-2.5 text-sm">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
                       <span
                         dir="ltr"
                         className="font-mono font-semibold text-[#161410] dark:text-[#f6f2e9] tabular-nums"
                       >
-                        {dep.depositNumber}
+                        {dep.localOrderNumber || dep.depositNumber}
                       </span>
+                      {dep.localOrderNumber && (
+                        <span
+                          dir="ltr"
+                          className="font-mono text-xs text-[#655942] dark:text-[#a89f8d] tabular-nums"
+                        >
+                          ({dep.depositNumber})
+                        </span>
+                      )}
                       <span
                         aria-hidden="true"
                         className="text-[#cbb57e] dark:text-[#655942]"
@@ -191,7 +229,21 @@ export function DepositHistoryView({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span dir="ltr">{formatArabicDateTime(dep.createdAt)}</span>
+                      {origCur !== addedCur && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span dir="ltr">
+                            {origAmt.toLocaleString('en-US', {maximumFractionDigits: 4})}{' '}
+                            {origCur}
+                          </span>
+                        </>
+                      )}
                     </div>
+                    {dep.status === 'rejected' && dep.rejectionReason && (
+                      <p className="text-[11px] text-red-700 dark:text-red-400 mt-0.5">
+                        السبب: {dep.rejectionReason}
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex sm:flex-col sm:items-end justify-between gap-1 shrink-0">
@@ -199,7 +251,9 @@ export function DepositHistoryView({
                       dir="ltr"
                       className="font-[family-name:var(--font-display)] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] tabular-nums"
                     >
-                      {formatSypAmount(dep.creditAmountSyp)} SYP
+                      {addedCur === 'SYP'
+                        ? `${formatSypAmount(addedAmt)} SYP`
+                        : `${addedAmt.toLocaleString('en-US', {maximumFractionDigits: 4})} ${addedCur}`}
                     </span>
                     <span
                       className={`inline-flex items-center gap-1.5 text-xs font-medium ${statusInfo.textClass}`}

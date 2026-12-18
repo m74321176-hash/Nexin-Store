@@ -361,12 +361,18 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       id SERIAL PRIMARY KEY,
       deposit_id BIGINT NOT NULL UNIQUE,
       deposit_number TEXT NOT NULL,
+      local_order_number TEXT NOT NULL DEFAULT '',
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       method_id TEXT NOT NULL,
       method_name TEXT NOT NULL,
       currency TEXT NOT NULL DEFAULT 'SYP',
       amount DOUBLE PRECISION NOT NULL,
       credit_amount_syp NUMERIC(24, 10) NOT NULL,
+      original_amount DOUBLE PRECISION,
+      original_currency TEXT NOT NULL DEFAULT 'SYP',
+      added_balance NUMERIC(24, 10),
+      added_currency TEXT NOT NULL DEFAULT 'SYP',
+      applied_exchange_rate DOUBLE PRECISION,
       fees_enabled BOOLEAN NOT NULL DEFAULT FALSE,
       fee_percent DOUBLE PRECISION NOT NULL DEFAULT 0,
       rate DOUBLE PRECISION,
@@ -375,6 +381,29 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       tx_id_normalized TEXT NOT NULL UNIQUE,
       status TEXT NOT NULL DEFAULT 'pending',
       status_message TEXT NOT NULL DEFAULT '',
+      webhook_status TEXT NOT NULL DEFAULT 'not_received',
+      webhook_received_at TIMESTAMPTZ,
+      webhook_event_id TEXT,
+      webhook_payload JSONB,
+      api_verification_status TEXT NOT NULL DEFAULT 'not_checked',
+      api_verified_at TIMESTAMPTZ,
+      api_last_error TEXT NOT NULL DEFAULT '',
+      api_last_response JSONB,
+      external_status TEXT NOT NULL DEFAULT 'pending',
+      admin_review_status TEXT NOT NULL DEFAULT 'pending_review',
+      financial_status TEXT NOT NULL DEFAULT 'uncredited',
+      verification_attempts INTEGER NOT NULL DEFAULT 0,
+      next_retry_at TIMESTAMPTZ,
+      webhook_deadline_at TIMESTAMPTZ,
+      needs_attention BOOLEAN NOT NULL DEFAULT FALSE,
+      conflict_reason TEXT NOT NULL DEFAULT '',
+      reviewed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      reviewed_by_email TEXT,
+      reviewed_at TIMESTAMPTZ,
+      rejection_reason TEXT NOT NULL DEFAULT '',
+      override_justification TEXT NOT NULL DEFAULT '',
+      is_admin_override BOOLEAN NOT NULL DEFAULT FALSE,
+      last_upstream_timestamp TIMESTAMPTZ,
       credited BOOLEAN NOT NULL DEFAULT FALSE,
       credited_at TIMESTAMPTZ,
       last_checked_at TIMESTAMPTZ,
@@ -384,7 +413,25 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     );
 
     ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS local_order_number TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE deposits
       ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'SYP';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS original_amount DOUBLE PRECISION;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS original_currency TEXT NOT NULL DEFAULT 'SYP';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS added_balance NUMERIC(24, 10);
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS added_currency TEXT NOT NULL DEFAULT 'SYP';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS applied_exchange_rate DOUBLE PRECISION;
 
     ALTER TABLE deposits
       ADD COLUMN IF NOT EXISTS fees_enabled BOOLEAN NOT NULL DEFAULT FALSE;
@@ -400,6 +447,75 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
 
     ALTER TABLE deposits
       ADD COLUMN IF NOT EXISTS status_message TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS webhook_status TEXT NOT NULL DEFAULT 'not_received';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS webhook_received_at TIMESTAMPTZ;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS webhook_event_id TEXT;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS webhook_payload JSONB;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS api_verification_status TEXT NOT NULL DEFAULT 'not_checked';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS api_verified_at TIMESTAMPTZ;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS api_last_error TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS api_last_response JSONB;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS external_status TEXT NOT NULL DEFAULT 'pending';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS admin_review_status TEXT NOT NULL DEFAULT 'pending_review';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS financial_status TEXT NOT NULL DEFAULT 'uncredited';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS verification_attempts INTEGER NOT NULL DEFAULT 0;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS next_retry_at TIMESTAMPTZ;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS webhook_deadline_at TIMESTAMPTZ;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS needs_attention BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS conflict_reason TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS reviewed_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS reviewed_by_email TEXT;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS rejection_reason TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS override_justification TEXT NOT NULL DEFAULT '';
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS is_admin_override BOOLEAN NOT NULL DEFAULT FALSE;
+
+    ALTER TABLE deposits
+      ADD COLUMN IF NOT EXISTS last_upstream_timestamp TIMESTAMPTZ;
 
     ALTER TABLE deposits
       ADD COLUMN IF NOT EXISTS credited BOOLEAN NOT NULL DEFAULT FALSE;
@@ -419,11 +535,88 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     ALTER TABLE deposits
       ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+    UPDATE deposits
+    SET
+      local_order_number = CASE
+        WHEN COALESCE(local_order_number, '') = '' THEN 'NSD-' || LPAD(id::text, 6, '0')
+        ELSE local_order_number
+      END,
+      original_amount = COALESCE(original_amount, amount),
+      original_currency = COALESCE(NULLIF(original_currency, ''), NULLIF(currency, ''), 'SYP'),
+      added_balance = COALESCE(added_balance, credit_amount_syp),
+      added_currency = COALESCE(NULLIF(added_currency, ''), 'SYP'),
+      applied_exchange_rate = COALESCE(applied_exchange_rate, rate),
+      external_status = CASE
+        WHEN credited = TRUE AND status = 'approved' THEN 'verified'
+        WHEN status IN ('unapproved', 'error_not_found', 'rejected') THEN 'rejected'
+        ELSE external_status
+      END,
+      admin_review_status = CASE
+        WHEN credited = TRUE AND status = 'approved' THEN 'approved'
+        WHEN status IN ('unapproved', 'error_not_found', 'rejected') THEN 'rejected'
+        ELSE admin_review_status
+      END,
+      financial_status = CASE
+        WHEN credited = TRUE THEN 'credited'
+        WHEN status IN ('unapproved', 'error_not_found', 'rejected') THEN 'rejected_no_credit'
+        ELSE 'uncredited'
+      END,
+      status = CASE
+        WHEN status IN ('unapproved', 'error_not_found') THEN 'rejected'
+        ELSE status
+      END
+    WHERE
+      local_order_number = ''
+      OR original_amount IS NULL
+      OR added_balance IS NULL
+      OR status IN ('unapproved', 'error_not_found');
+
     CREATE INDEX IF NOT EXISTS idx_deposits_user_created
       ON deposits(user_id, created_at DESC);
 
     CREATE INDEX IF NOT EXISTS idx_deposits_status_created
       ON deposits(status, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_deposits_retry_queue
+      ON deposits(next_retry_at)
+      WHERE credited = FALSE AND next_retry_at IS NOT NULL;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_deposits_local_order_number_unique
+      ON deposits(local_order_number)
+      WHERE local_order_number <> '';
+
+    CREATE TABLE IF NOT EXISTS deposit_webhook_events (
+      event_id TEXT PRIMARY KEY,
+      deposit_id BIGINT,
+      event_type TEXT NOT NULL,
+      raw_status TEXT NOT NULL DEFAULT '',
+      payload_hash TEXT NOT NULL,
+      signature_valid BOOLEAN NOT NULL DEFAULT FALSE,
+      outcome TEXT NOT NULL DEFAULT '',
+      received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_deposit_webhook_events_deposit_id
+      ON deposit_webhook_events(deposit_id, received_at DESC);
+
+    CREATE TABLE IF NOT EXISTS deposit_audit_logs (
+      id SERIAL PRIMARY KEY,
+      deposit_local_id INTEGER REFERENCES deposits(id) ON DELETE CASCADE,
+      deposit_id BIGINT,
+      event_type TEXT NOT NULL,
+      actor_type TEXT NOT NULL DEFAULT 'system',
+      actor_id INTEGER,
+      actor_email TEXT,
+      summary TEXT NOT NULL,
+      details JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_deposit_audit_logs_deposit_id
+      ON deposit_audit_logs(deposit_id, created_at ASC, id ASC);
+
+    CREATE INDEX IF NOT EXISTS idx_deposit_audit_logs_local_id
+      ON deposit_audit_logs(deposit_local_id, created_at ASC, id ASC);
 
     CREATE TABLE IF NOT EXISTS app_settings (
       key TEXT PRIMARY KEY,
@@ -720,6 +913,8 @@ const EXPECTED_TABLES = [
   'orders',
   'notifications',
   'deposits',
+  'deposit_webhook_events',
+  'deposit_audit_logs',
   'app_settings',
   'admin_sessions',
   'section_product_packages',
