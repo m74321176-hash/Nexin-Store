@@ -12,11 +12,9 @@ import {
   History,
   Home,
   Layers,
-  Lock,
-  LogOut,
-  MessageSquare,
   Moon,
   Plus,
+  Settings,
   ShieldCheck,
   ShoppingBag,
   Sun,
@@ -51,6 +49,7 @@ import {
   clearCachedSectionProducts,
   SectionProductsView,
 } from './components/SectionProductsView';
+import {SettingsView} from './components/SettingsView';
 import {SupportChatView} from './components/SupportChatView';
 import {isOfficialAndroidApp} from './lib/googlePopup';
 import {formatSypAmount} from './format';
@@ -1473,25 +1472,6 @@ export default function App() {
                 </div>
 
                 <div className="pt-6 flex flex-col gap-3">
-                  {authToken && (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('account-security')}
-                      className="w-full h-12 px-4 inline-flex items-center justify-between gap-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#13110e] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                    >
-                      <span className="inline-flex items-center gap-2.5 min-w-0">
-                        <Lock
-                          className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
-                          aria-hidden="true"
-                        />
-                        <span className="truncate">طرق تسجيل الدخول والأمان</span>
-                      </span>
-                      <ArrowLeft
-                        className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
-                        aria-hidden="true"
-                      />
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1513,26 +1493,6 @@ export default function App() {
                     />
                   </button>
 
-                  {authToken && (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('support-chat')}
-                      className="w-full h-12 px-4 inline-flex items-center justify-between gap-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#13110e] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                    >
-                      <span className="inline-flex items-center gap-2.5">
-                        <MessageSquare
-                          className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
-                          aria-hidden="true"
-                        />
-                        <span>دردشة مباشرة مع الدعم</span>
-                      </span>
-                      <ArrowLeft
-                        className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
-                        aria-hidden="true"
-                      />
-                    </button>
-                  )}
-
                   {authToken && isOfficialApp && (
                     <button
                       type="button"
@@ -1553,6 +1513,24 @@ export default function App() {
                     </button>
                   )}
 
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('settings')}
+                    className="w-full h-12 px-4 inline-flex items-center justify-between gap-2 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#13110e] text-sm font-semibold text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
+                  >
+                    <span className="inline-flex items-center gap-2.5">
+                      <Settings
+                        className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                        aria-hidden="true"
+                      />
+                      <span>الإعدادات</span>
+                    </span>
+                    <ArrowLeft
+                      className="w-4 h-4 shrink-0 text-[#9a6f1a] dark:text-[#d4af37]"
+                      aria-hidden="true"
+                    />
+                  </button>
+
                   {isVerifiedAdmin && (
                     <button
                       type="button"
@@ -1562,30 +1540,6 @@ export default function App() {
                       <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
                       <span>لوحة التحكم</span>
                     </button>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={loggingOut}
-                    onClick={handleLogout}
-                    className="w-full h-12 px-4 inline-flex items-center justify-center gap-2 rounded-xl border border-[#d6c293] dark:border-[#d4af37]/40 bg-[#f6efe0]/80 dark:bg-[#171410] text-sm font-semibold text-[#9a6f1a] dark:text-[#d4af37] hover:bg-gradient-to-br hover:from-[#c89b3c] hover:to-[#9a6f1a] hover:text-white hover:border-transparent dark:hover:from-[#e4c15a] dark:hover:to-[#b5882a] dark:hover:text-[#0a0a09] disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
-                  >
-                    <LogOut className="w-4 h-4 shrink-0" aria-hidden="true" />
-                    <span>{loggingOut ? 'جارٍ تسجيل الخروج...' : 'تسجيل الخروج'}</span>
-                  </button>
-
-                  {authToken && (
-                    <div className="pt-3 mt-1 border-t border-[#efe7d4] dark:border-[#d4af37]/15">
-                      <button
-                        type="button"
-                        disabled={loggingOut}
-                        onClick={() => setDeleteAccountOpen(true)}
-                        className="w-full h-12 px-4 inline-flex items-center justify-center gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-white dark:bg-[#13110e] text-sm font-semibold text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 disabled:opacity-50 disabled:cursor-not-allowed active:scale-[0.99] transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500"
-                      >
-                        <Trash2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                        <span>حذف حسابي</span>
-                      </button>
-                    </div>
                   )}
                 </div>
               </div>
@@ -1677,12 +1631,32 @@ export default function App() {
             />
           ))}
 
+        {activeTab === 'settings' &&
+          (user ? (
+            <SettingsView
+              hasSession={Boolean(authToken)}
+              loggingOut={loggingOut}
+              onBack={() => setActiveTab('account')}
+              onOpenSecurity={() => setActiveTab('account-security')}
+              onOpenSupport={() => setActiveTab('support-chat')}
+              onLogout={() => void handleLogout()}
+              onOpenDeleteAccount={() => setDeleteAccountOpen(true)}
+            />
+          ) : (
+            <AuthView
+              mode={authMode}
+              onModeChange={setAuthMode}
+              onAuthSuccess={handleAuthSuccess}
+              notice="سجّل الدخول للوصول إلى الإعدادات"
+            />
+          ))}
+
         {activeTab === 'support-chat' &&
           (user && authToken ? (
             <SupportChatView
               authToken={authToken}
               user={user}
-              onBack={() => setActiveTab('account')}
+              onBack={() => setActiveTab('settings')}
               onAuthExpired={(msg) => clearClientSessionState(msg)}
             />
           ) : (
@@ -1714,7 +1688,7 @@ export default function App() {
             <AccountSecuritySection
               user={user}
               authToken={authToken}
-              onBack={() => setActiveTab('account')}
+              onBack={() => setActiveTab('settings')}
               onUserUpdated={(nextUser) => {
                 setUser(nextUser);
                 writeCachedUser(nextUser);
@@ -1847,7 +1821,8 @@ export default function App() {
               const isActive =
                 activeTab === id ||
                 (activeTab === 'deposit-history' && id === depositHistoryReturnTab) ||
-                ((activeTab === 'support-chat' ||
+                ((activeTab === 'settings' ||
+                  activeTab === 'support-chat' ||
                   activeTab === 'notification-preferences' ||
                   activeTab === 'account-security') &&
                   id === 'account');

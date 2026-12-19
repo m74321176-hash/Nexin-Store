@@ -8,7 +8,8 @@ export type BottomTab =
   | 'support-chat'
   | 'notifications'
   | 'notification-preferences'
-  | 'account-security';
+  | 'account-security'
+  | 'settings';
 export type AuthMode = 'login' | 'signup' | 'forgot-password';
 
 export interface UserProfile {

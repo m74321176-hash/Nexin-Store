@@ -546,7 +546,7 @@ export function SupportChatView({
             <button
               type="button"
               onClick={handleBackClick}
-              aria-label="العودة إلى حسابي"
+              aria-label="العودة إلى الإعدادات"
               className="inline-flex items-center justify-center w-10 h-10 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-[#fcfbf8] dark:bg-[#171410] text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] transition-colors duration-150 cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9c6f19] dark:focus-visible:ring-[#d4af37]"
             >
               <ArrowRight className="w-4 h-4" aria-hidden="true" />
