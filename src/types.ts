@@ -535,6 +535,22 @@ export interface AdminProfitMarginResponse {
   message?: string;
 }
 
+export interface AdminProfitWithdrawalItem {
+  id: number;
+  amountSyp: number;
+  createdAt: string;
+}
+
+export interface AdminEarningsResponse {
+  totalProfitSyp: number;
+  totalWithdrawnSyp: number;
+  availableProfitSyp: number;
+  profitableOrdersCount: number;
+  pendingProfitSyp: number;
+  withdrawals: AdminProfitWithdrawalItem[];
+  message?: string;
+}
+
 export interface NewsTickerItem {
   id: string;
   text: string;

@@ -271,6 +271,10 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       section_id TEXT NOT NULL DEFAULT '',
       qty INTEGER NOT NULL DEFAULT 1,
       amount_syp NUMERIC(24, 10) NOT NULL,
+      supplier_total_syp NUMERIC(24, 10) NOT NULL DEFAULT 0,
+      profit_syp NUMERIC(24, 10) NOT NULL DEFAULT 0,
+      profit_percent NUMERIC(10, 4) NOT NULL DEFAULT 0,
+      profit_mode TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'processing',
       dynamic_fields JSONB NOT NULL DEFAULT '{}'::jsonb,
       digital_code TEXT,
@@ -317,6 +321,18 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
 
     ALTER TABLE orders
       ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS supplier_total_syp NUMERIC(24, 10) NOT NULL DEFAULT 0;
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS profit_syp NUMERIC(24, 10) NOT NULL DEFAULT 0;
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS profit_percent NUMERIC(10, 4) NOT NULL DEFAULT 0;
+
+    ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS profit_mode TEXT NOT NULL DEFAULT '';
 
     UPDATE orders
     SET ns_order_number = 'NS-' || LPAD(id::text, 8, '0') || SUBSTR(MD5(id::text || '-' || COALESCE(order_number, '')), 1, 11)
@@ -617,6 +633,15 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
     ALTER TABLE admin_sessions
       ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
+    CREATE TABLE IF NOT EXISTS profit_withdrawals (
+      id SERIAL PRIMARY KEY,
+      amount_syp NUMERIC(24, 10) NOT NULL CHECK (amount_syp > 0),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_profit_withdrawals_created_desc
+      ON profit_withdrawals(created_at DESC, id DESC);
+
     CREATE TABLE IF NOT EXISTS section_product_packages (
       id SERIAL PRIMARY KEY,
       section_id TEXT NOT NULL,
@@ -907,7 +932,8 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
         'support_messages',
         'native_auth_exchanges',
         'user_fcm_tokens',
-        'user_notification_preferences'
+        'user_notification_preferences',
+        'profit_withdrawals'
       ];
     BEGIN
       FOREACH tbl IN ARRAY protected_tables LOOP
@@ -951,6 +977,7 @@ const EXPECTED_TABLES = [
   'native_auth_exchanges',
   'user_fcm_tokens',
   'user_notification_preferences',
+  'profit_withdrawals',
 ] as const;
 
 export async function ensureDatabaseSchema(): Promise<SchemaVerificationResult> {

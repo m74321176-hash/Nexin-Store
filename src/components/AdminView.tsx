@@ -22,6 +22,7 @@ import {AdminNewsTab} from './AdminNewsTab';
 import {AdminOrdersTab} from './AdminOrdersTab';
 import {AdminProfitTab} from './AdminProfitTab';
 import {AdminSupportTab} from './AdminSupportTab';
+import {AdminEarningsTab} from './AdminEarningsTab';
 import {AdminSyncTab} from './AdminSyncTab';
 import {AdminUsersTab} from './AdminUsersTab';
 import type {MaintenanceSettings, Theme} from '../types';
@@ -29,6 +30,7 @@ import type {MaintenanceSettings, Theme} from '../types';
 interface AdminViewProps {
   theme: Theme;
   authToken: string | null;
+  maintenanceEnabled?: boolean;
   onToggleTheme: () => void;
   onExitAdmin: () => void;
   onUnauthorized?: () => void;
@@ -45,12 +47,14 @@ type AdminSectionTab =
   | 'maintenance'
   | 'merchant'
   | 'profit'
+  | 'earnings'
   | 'news'
   | 'sync';
 
 export function AdminView({
   theme,
   authToken,
+  maintenanceEnabled = false,
   onToggleTheme,
   onExitAdmin,
   onUnauthorized,
@@ -229,6 +233,17 @@ export function AdminView({
             </button>
           </div>
         </div>
+        {maintenanceEnabled && (
+          <div
+            dir="rtl"
+            role="status"
+            className="w-full border-t border-amber-300/80 dark:border-amber-500/35 bg-amber-50/95 dark:bg-amber-950/45 text-amber-900 dark:text-amber-200"
+          >
+            <div className="mx-auto max-w-[1280px] px-4 sm:px-10 py-1.5 text-[11px] sm:text-xs font-medium">
+              الموقع في حالة الصيانة حالياً — مغلق للمستخدمين ومتاح للأدمن فقط
+            </div>
+          </div>
+        )}
       </header>
 
       <main className="mx-auto w-full max-w-[1280px] flex-1 flex flex-col px-4 sm:px-10 py-8 sm:py-12">
@@ -460,6 +475,19 @@ export function AdminView({
               <button
                 type="button"
                 role="tab"
+                aria-selected={activeSectionTab === 'earnings'}
+                onClick={() => setActiveSectionTab('earnings')}
+                className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeSectionTab === 'earnings'
+                    ? 'bg-white dark:bg-[#0f0e0c] text-[#161410] dark:text-[#f6f2e9] shadow-xs'
+                    : 'text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9]'
+                }`}
+              >
+                الأرباح
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={activeSectionTab === 'news'}
                 onClick={() => setActiveSectionTab('news')}
                 className={`px-4 py-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
@@ -551,6 +579,12 @@ export function AdminView({
               />
             ) : activeSectionTab === 'profit' ? (
               <AdminProfitTab
+                authToken={authToken}
+                adminToken={adminToken}
+                onSessionExpired={handleAdminSessionExpired}
+              />
+            ) : activeSectionTab === 'earnings' ? (
+              <AdminEarningsTab
                 authToken={authToken}
                 adminToken={adminToken}
                 onSessionExpired={handleAdminSessionExpired}

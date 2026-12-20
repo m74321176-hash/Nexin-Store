@@ -640,11 +640,38 @@ export default function App() {
       refreshPublicState();
     };
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshPublicState();
+      }
+    };
+
     window.addEventListener('nexin:maintenance', handleMaintenanceEvent);
     window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchPublicMaintenance()
+          .then((res) => {
+            if (res?.settings && typeof res.settings.enabled === 'boolean') {
+              setMaintenance((prev) => ({
+                enabled: res.settings.enabled,
+                message:
+                  typeof res.settings.message === 'string' && res.settings.message
+                    ? res.settings.message
+                    : prev.message,
+                updatedAt: res.settings.updatedAt ?? null,
+              }));
+            }
+          })
+          .catch(() => {});
+      }
+    }, 30_000);
     return () => {
       window.removeEventListener('nexin:maintenance', handleMaintenanceEvent);
       window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.clearInterval(pollId);
     };
   }, [isAdminPanelOpen, refreshPublicState]);
 
@@ -1072,6 +1099,7 @@ export default function App() {
         <LazyAdminView
           theme={theme}
           authToken={authToken}
+          maintenanceEnabled={Boolean(maintenance?.enabled)}
           onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
           onMaintenanceChanged={handleAdminMaintenanceChanged}
           onUnauthorized={handleAdminUnauthorized}
@@ -1088,9 +1116,6 @@ export default function App() {
         theme={theme}
         message={maintenance.message}
         onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
-        onAdminAuthenticated={(token, loggedInUser) => {
-          void handleAuthSuccess(token, loggedInUser, {openAdmin: true});
-        }}
       />
     );
   }
@@ -1207,11 +1232,12 @@ export default function App() {
         {maintenance?.enabled && isVerifiedAdmin && (
           <div
             dir="rtl"
-            className="w-full border-t border-red-300/70 dark:border-red-500/30 bg-red-50/95 dark:bg-red-950/50 text-red-800 dark:text-red-200"
+            role="status"
+            className="w-full border-t border-amber-300/80 dark:border-amber-500/35 bg-amber-50/95 dark:bg-amber-950/45 text-amber-900 dark:text-amber-200"
           >
             <div className="mx-auto max-w-[1280px] px-4 sm:px-10 py-1.5 flex items-center justify-between gap-3 text-[11px] sm:text-xs font-medium">
               <span>
-                وضع الصيانة مفعّل حالياً — الموقع مغلق للزوار ومتاح لحساب الإدارة فقط
+                الموقع في حالة الصيانة حالياً — مغلق للمستخدمين ومتاح للأدمن فقط
               </span>
               <button
                 type="button"

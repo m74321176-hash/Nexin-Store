@@ -43,7 +43,10 @@ import {
   upsertUserNotificationPreferences,
   type PendingFcmDispatch,
 } from './src/server/fcm.ts';
-import {applyProfitMargin} from './src/format.ts';
+import {
+  applyProfitMargin,
+  resolveProfitMarginForPrice,
+} from './src/format.ts';
 import {
   DepositOperationError,
   DepositVerificationService,
@@ -4082,8 +4085,19 @@ async function startServer() {
 
       const supplierUnitPrice = roundSypAmount(Number(pkgRow.price ?? 0), 10);
       const profitSettings = await getProfitMarginSettings();
+      const resolvedMargin = resolveProfitMarginForPrice(
+        supplierUnitPrice,
+        profitSettings,
+      );
       const unitPrice = applyProfitMargin(supplierUnitPrice, profitSettings);
       const totalCostSyp = roundSypAmount(unitPrice * qtyRaw, 10);
+      const supplierTotalSyp = roundSypAmount(supplierUnitPrice * qtyRaw, 10);
+      const profitSyp = roundSypAmount(
+        Math.max(0, totalCostSyp - supplierTotalSyp),
+        10,
+      );
+      const profitPercent = roundSypAmount(resolvedMargin.percent, 4);
+      const profitMode = profitSettings.mode;
       if (!Number.isFinite(totalCostSyp) || totalCostSyp <= 0) {
         res.status(400).json({error: 'سعر الباقة غير صالح'});
         return;
@@ -4217,10 +4231,11 @@ async function startServer() {
             `
             INSERT INTO orders (
               user_id, order_number, ns_order_number, title, service_name, package_name,
-              product_id, section_id, qty, amount_syp, status,
-              dynamic_fields, digital_code, refunded
+              product_id, section_id, qty, amount_syp,
+              supplier_total_syp, profit_syp, profit_percent, profit_mode,
+              status, dynamic_fields, digital_code, refunded
             )
-            VALUES ($1, '', $2, $3, $4, $5, $6, $7, $8, $9, 'processing', $10::jsonb, NULL, FALSE)
+            VALUES ($1, '', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'processing', $14::jsonb, NULL, FALSE)
             `,
             [
               userId,
@@ -4232,6 +4247,10 @@ async function startServer() {
               String(pkgRow.section_id ?? ''),
               qtyRaw,
               totalCostSyp,
+              supplierTotalSyp,
+              profitSyp,
+              profitPercent,
+              profitMode,
               JSON.stringify({...cleanDynamicFields, _reconciliation: 'upstream_timeout'}),
             ],
           );
@@ -4350,10 +4369,11 @@ async function startServer() {
             `
             INSERT INTO orders (
               user_id, order_number, ns_order_number, title, service_name, package_name,
-              product_id, section_id, qty, amount_syp, status,
-              dynamic_fields, digital_code, refunded
+              product_id, section_id, qty, amount_syp,
+              supplier_total_syp, profit_syp, profit_percent, profit_mode,
+              status, dynamic_fields, digital_code, refunded
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18)
             RETURNING *
             `,
             [
@@ -4367,6 +4387,10 @@ async function startServer() {
               String(pkgRow.section_id ?? ''),
               qtyRaw,
               totalCostSyp,
+              supplierTotalSyp,
+              profitSyp,
+              profitPercent,
+              profitMode,
               initialStatus,
               JSON.stringify(cleanDynamicFields),
               digitalCode,
@@ -6016,6 +6040,169 @@ async function startServer() {
               : finalState.lastStatus === 'partial'
                 ? 'تمت المزامنة بشكل جزئي مع تعذر تحديث بعض العناصر.'
                 : finalState.lastError || 'تعذرت المزامنة الحالية.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  async function loadAdminEarningsSummary(client: QueryableClient) {
+    const ordersAgg = await client.query(
+      `
+      SELECT
+        COALESCE(SUM(profit_syp), 0) AS total_profit_syp,
+        COALESCE(SUM(CASE WHEN status = 'processing' THEN profit_syp ELSE 0 END), 0) AS pending_profit_syp,
+        COUNT(*) FILTER (WHERE profit_syp > 0)::int AS profitable_orders_count
+      FROM orders
+      WHERE refunded = FALSE AND status <> 'rejected'
+      `,
+    );
+    const withdrawalsAgg = await client.query(
+      `
+      SELECT COALESCE(SUM(amount_syp), 0) AS total_withdrawn_syp
+      FROM profit_withdrawals
+      `,
+    );
+    const withdrawalsList = await client.query(
+      `
+      SELECT id, amount_syp, created_at
+      FROM profit_withdrawals
+      ORDER BY created_at DESC, id DESC
+      LIMIT 500
+      `,
+    );
+
+    const totalProfitSyp = roundSypAmount(
+      Number(ordersAgg.rows[0]?.total_profit_syp ?? 0),
+      10,
+    );
+    const pendingProfitSyp = roundSypAmount(
+      Number(ordersAgg.rows[0]?.pending_profit_syp ?? 0),
+      10,
+    );
+    const profitableOrdersCount = Math.max(
+      0,
+      Number(ordersAgg.rows[0]?.profitable_orders_count ?? 0),
+    );
+    const totalWithdrawnSyp = roundSypAmount(
+      Number(withdrawalsAgg.rows[0]?.total_withdrawn_syp ?? 0),
+      10,
+    );
+    const availableProfitSyp = roundSypAmount(
+      Math.max(0, totalProfitSyp - totalWithdrawnSyp),
+      10,
+    );
+
+    return {
+      totalProfitSyp,
+      totalWithdrawnSyp,
+      availableProfitSyp,
+      profitableOrdersCount,
+      pendingProfitSyp,
+      withdrawals: withdrawalsList.rows.map((row) => ({
+        id: Number(row.id),
+        amountSyp: roundSypAmount(Number(row.amount_syp ?? 0), 10),
+        createdAt:
+          row.created_at instanceof Date
+            ? row.created_at.toISOString()
+            : String(row.created_at ?? ''),
+      })),
+    };
+  }
+
+  app.get(
+    '/api/admin/earnings',
+    requireAdminAuth,
+    async (_req: AdminAuthedRequest, res, next) => {
+      try {
+        const db = await getDb();
+        const summary = await loadAdminEarningsSummary(db);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(summary);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/earnings/withdraw',
+    requireAdminAuth,
+    async (req: AdminAuthedRequest, res, next) => {
+      try {
+        const body =
+          req.body && typeof req.body === 'object'
+            ? (req.body as Record<string, unknown>)
+            : {};
+        const rawAmount =
+          typeof body.amount === 'number'
+            ? body.amount
+            : typeof body.amount === 'string' && body.amount.trim() !== ''
+              ? Number(body.amount.trim())
+              : Number.NaN;
+        const amountSyp = roundSypAmount(rawAmount, 10);
+        if (!Number.isFinite(rawAmount) || !Number.isFinite(amountSyp) || amountSyp <= 0) {
+          res.status(400).json({error: 'يرجى إدخال مبلغ سحب صالح أكبر من صفر.'});
+          return;
+        }
+
+        const result = await withTransaction(async (client) => {
+          await client.query(`SELECT pg_advisory_xact_lock(928374651)`);
+          const ordersAgg = await client.query(
+            `
+            SELECT COALESCE(SUM(profit_syp), 0) AS total_profit_syp
+            FROM orders
+            WHERE refunded = FALSE AND status <> 'rejected'
+            `,
+          );
+          const withdrawalsAgg = await client.query(
+            `
+            SELECT COALESCE(SUM(amount_syp), 0) AS total_withdrawn_syp
+            FROM profit_withdrawals
+            `,
+          );
+          const totalProfitSyp = roundSypAmount(
+            Number(ordersAgg.rows[0]?.total_profit_syp ?? 0),
+            10,
+          );
+          const totalWithdrawnSyp = roundSypAmount(
+            Number(withdrawalsAgg.rows[0]?.total_withdrawn_syp ?? 0),
+            10,
+          );
+          const availableProfitSyp = roundSypAmount(
+            Math.max(0, totalProfitSyp - totalWithdrawnSyp),
+            10,
+          );
+
+          if (amountSyp > availableProfitSyp) {
+            return {
+              ok: false as const,
+              error: `المبلغ المطلوب يتجاوز الربح المتاح للسحب (${formatSypAmount(availableProfitSyp)} SYP).`,
+            };
+          }
+
+          await client.query(
+            `
+            INSERT INTO profit_withdrawals (amount_syp)
+            VALUES ($1)
+            `,
+            [amountSyp],
+          );
+
+          const summary = await loadAdminEarningsSummary(client);
+          return {ok: true as const, summary};
+        });
+
+        res.setHeader('Cache-Control', 'no-store');
+        if (!result.ok) {
+          res.status(400).json({error: result.error});
+          return;
+        }
+
+        res.json({
+          ...result.summary,
+          message: `تم سحب مبلغ ${formatSypAmount(amountSyp)} SYP من الأرباح بنجاح.`,
         });
       } catch (err) {
         next(err);

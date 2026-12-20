@@ -5,6 +5,7 @@ import type {
   AdminBroadcastHistoryResponse,
   AdminBroadcastItem,
   AdminDepositsResponse,
+  AdminEarningsResponse,
   AdminMaintenanceResponse,
   AdminMerchantAccountResponse,
   AdminNewsTickerResponse,
@@ -970,6 +971,36 @@ export function updateAdminProfitMargin(
       method: 'PUT',
       headers: adminHeaders(adminToken),
       body: JSON.stringify(payload),
+    },
+    authToken,
+  );
+}
+
+export function fetchAdminEarnings(
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminEarningsResponse>(
+    '/api/admin/earnings',
+    {
+      method: 'GET',
+      headers: adminHeaders(adminToken),
+    },
+    authToken,
+  );
+}
+
+export function withdrawAdminEarnings(
+  amount: number,
+  authToken?: string | null,
+  adminToken?: string | null,
+) {
+  return requestJson<AdminEarningsResponse>(
+    '/api/admin/earnings/withdraw',
+    {
+      method: 'POST',
+      headers: adminHeaders(adminToken),
+      body: JSON.stringify({amount}),
     },
     authToken,
   );

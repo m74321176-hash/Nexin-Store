@@ -1,89 +1,18 @@
-import {FormEvent, useEffect, useRef, useState} from 'react';
-import {AlertCircle, Moon, ShieldCheck, Sun, Wrench} from 'lucide-react';
-import {COOKIE_SESSION_TOKEN, loginAccount} from '../api';
-import {runGoogleOAuthPopup} from '../lib/googlePopup';
-import type {Theme, UserProfile} from '../types';
+import {Moon, Sun, Wrench} from 'lucide-react';
+import type {Theme} from '../types';
 
 interface MaintenanceScreenProps {
   theme: Theme;
   message: string;
   onToggleTheme: () => void;
-  onAdminAuthenticated: (token: string, user: UserProfile) => void;
 }
 
 export function MaintenanceScreen({
   theme,
   message,
   onToggleTheme,
-  onAdminAuthenticated,
 }: MaintenanceScreenProps) {
   const isDark = theme === 'dark';
-  const [showSignIn, setShowSignIn] = useState(false);
-  const [identifier, setIdentifier] = useState('');
-  const [password, setPassword] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [googleBusy, setGoogleBusy] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const googleCleanupRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    return () => {
-      googleCleanupRef.current?.();
-      googleCleanupRef.current = null;
-    };
-  }, []);
-
-  async function handleSubmit(event: FormEvent) {
-    event.preventDefault();
-    if (busy || googleBusy) return;
-    const trimmed = identifier.trim();
-    if (!trimmed || !password) {
-      setErrorMessage('يرجى إدخال البريد الإلكتروني وكلمة المرور.');
-      return;
-    }
-
-    setBusy(true);
-    setErrorMessage(null);
-    try {
-      const res = await loginAccount({identifier: trimmed, password});
-      setPassword('');
-      if (!res.user?.isAdmin) {
-        setErrorMessage('غير مصرح بالوصول أثناء وضع الصيانة.');
-        return;
-      }
-      onAdminAuthenticated(res.accessToken ?? res.token, res.user);
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error ? err.message : 'تعذر تسجيل الدخول حالياً.',
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleGoogleSignIn() {
-    if (busy || googleBusy) return;
-    setErrorMessage(null);
-    setGoogleBusy(true);
-    googleCleanupRef.current?.();
-    const cancel = await runGoogleOAuthPopup({
-      intent: 'login',
-      onSuccess: (loggedUser) => {
-        if (!loggedUser?.isAdmin) {
-          setErrorMessage('غير مصرح بالوصول أثناء وضع الصيانة.');
-          return;
-        }
-        onAdminAuthenticated(COOKIE_SESSION_TOKEN, loggedUser);
-      },
-      onError: (msg) => {
-        setErrorMessage(msg);
-      },
-      onFinish: () => {
-        setGoogleBusy(false);
-      },
-    });
-    googleCleanupRef.current = cancel;
-  }
 
   return (
     <div
@@ -155,102 +84,6 @@ export function MaintenanceScreen({
               {message}
             </p>
           </div>
-
-          {!showSignIn ? (
-            <div className="pt-3 border-t border-[#efe7d4] dark:border-[#d4af37]/15 flex justify-center">
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMessage(null);
-                  setShowSignIn(true);
-                }}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#9a6f1a] dark:hover:text-[#d4af37] transition-colors cursor-pointer"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>دخول الإدارة</span>
-              </button>
-            </div>
-          ) : (
-            <form
-              onSubmit={handleSubmit}
-              className="pt-4 border-t border-[#efe7d4] dark:border-[#d4af37]/15 text-right space-y-3"
-            >
-              {errorMessage && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2 rounded-xl border border-red-300 dark:border-red-500/35 bg-red-50 dark:bg-red-950/30 px-3 py-2.5 text-xs text-red-800 dark:text-red-200"
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                  <span>{errorMessage}</span>
-                </div>
-              )}
-
-              <div>
-                <label
-                  htmlFor="maintenance-login-id"
-                  className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1"
-                >
-                  البريد الإلكتروني أو اسم المستخدم
-                </label>
-                <input
-                  id="maintenance-login-id"
-                  type="text"
-                  required
-                  dir="ltr"
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  className="w-full h-11 px-3 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                />
-              </div>
-
-              <div>
-                <label
-                  htmlFor="maintenance-login-password"
-                  className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c] mb-1"
-                >
-                  كلمة المرور
-                </label>
-                <input
-                  id="maintenance-login-password"
-                  type="password"
-                  required
-                  dir="ltr"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full h-11 px-3 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-white dark:bg-[#151310] text-sm text-[#161410] dark:text-[#f6f2e9] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={busy || googleBusy}
-                className="w-full h-11 px-4 rounded-xl bg-gradient-to-br from-[#c89b3c] to-[#9a6f1a] dark:from-[#e4c15a] dark:to-[#b5882a] text-white dark:text-[#0a0a09] text-sm font-semibold hover:brightness-105 disabled:opacity-45 cursor-pointer transition-all"
-              >
-                {busy ? 'جارٍ الدخول...' : 'تسجيل الدخول'}
-              </button>
-
-              <button
-                type="button"
-                disabled={busy || googleBusy}
-                onClick={() => void handleGoogleSignIn()}
-                className="w-full h-10 px-4 rounded-xl border border-[#e3d7b8] dark:border-[#d4af37]/30 bg-[#f9f5eb] dark:bg-[#171410] text-xs font-medium text-[#161410] dark:text-[#f6f2e9] hover:border-[#9a6f1a] dark:hover:border-[#d4af37] disabled:opacity-45 cursor-pointer transition-colors"
-              >
-                {googleBusy ? 'جارٍ التحقق...' : 'المتابعة عبر Google'}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setShowSignIn(false);
-                  setErrorMessage(null);
-                  setPassword('');
-                }}
-                className="w-full h-9 text-xs font-medium text-[#655942] dark:text-[#a89f8d] hover:text-[#161410] dark:hover:text-[#f6f2e9] cursor-pointer transition-colors"
-              >
-                إلغاء
-              </button>
-            </form>
-          )}
         </div>
       </main>
     </div>
