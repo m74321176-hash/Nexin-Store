@@ -372,12 +372,24 @@ export function completeGoogleUsername(token: string, username: string) {
   );
 }
 
-export function enableAccountPassword(token: string, newPassword: string) {
+export function requestPasswordEnableCode(token: string) {
+  return requestJson<{message: string}>(
+    '/api/account/password/request-enable-code',
+    {method: 'POST'},
+    token,
+  );
+}
+
+export function enableAccountPassword(
+  token: string,
+  newPassword: string,
+  code: string,
+) {
   return requestJson<{user: UserProfile; message: string}>(
     '/api/account/password/enable',
     {
       method: 'POST',
-      body: JSON.stringify({newPassword}),
+      body: JSON.stringify({newPassword, code}),
     },
     token,
   );

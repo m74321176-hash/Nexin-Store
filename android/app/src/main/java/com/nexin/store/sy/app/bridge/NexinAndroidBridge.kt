@@ -146,7 +146,7 @@ class NexinAndroidBridge(
             }
 
             val script =
-                "window.__nexinOnGoogleAuthResult && window.__nexinOnGoogleAuthResult(${payload});"
+                "window.__nexinOnGoogleAuthResult && window.__nexinOnGoogleAuthResult(${toSafeJsJson(payload)});"
             webView.evaluateJavascript(script, null)
         }
     }
@@ -161,7 +161,7 @@ class NexinAndroidBridge(
                 put("deviceId", deviceId)
                 put("appVersion", appVersion)
             }
-            val script = "window.__nexinOnFcmToken && window.__nexinOnFcmToken(${payload});"
+            val script = "window.__nexinOnFcmToken && window.__nexinOnFcmToken(${toSafeJsJson(payload)});"
             webView.evaluateJavascript(script, null)
         }
     }
@@ -179,7 +179,7 @@ class NexinAndroidBridge(
                 }
             }
             val script =
-                "window.__nexinOnNotificationTap && window.__nexinOnNotificationTap(${payload});"
+                "window.__nexinOnNotificationTap && window.__nexinOnNotificationTap(${toSafeJsJson(payload)});"
             webView.evaluateJavascript(script, null)
         }
     }
@@ -193,6 +193,12 @@ class NexinAndroidBridge(
                 "window.__nexinOnNotificationPermissionResult && window.__nexinOnNotificationPermissionResult(${granted});"
             webView.evaluateJavascript(script, null)
         }
+    }
+
+    private fun toSafeJsJson(payload: JSONObject): String {
+        return payload.toString()
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
     }
 
     private fun isCurrentOriginTrusted(): Boolean {

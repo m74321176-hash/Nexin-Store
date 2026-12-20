@@ -17,7 +17,11 @@ object StoreUrlPolicy {
             val uri = URI(rawUrl.trim())
             val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
             val host = uri.host?.lowercase(Locale.ROOT) ?: return false
-            scheme == "https" && ALLOWED_HOSTS.contains(host)
+            val port = uri.port
+            scheme == "https" &&
+                uri.userInfo == null &&
+                (port == -1 || port == 443) &&
+                ALLOWED_HOSTS.contains(host)
         } catch (_: Exception) {
             false
         }

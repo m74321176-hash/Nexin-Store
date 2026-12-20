@@ -576,9 +576,12 @@ class InMemoryDepositDb {
     }
 
     // users
-    if (sql.startsWith('SELECT balance_syp FROM users WHERE id = $1')) {
+    if (
+      sql.startsWith('SELECT balance_syp FROM users WHERE id = $1') ||
+      sql.startsWith('SELECT id FROM users WHERE id = $1')
+    ) {
       const user = this.users.get(Number(params[0]));
-      return {rows: user ? [{balance_syp: user.balance_syp}] : []};
+      return {rows: user ? [{id: user.id, balance_syp: user.balance_syp}] : []};
     }
 
     if (sql.startsWith('UPDATE users SET balance_syp = balance_syp + $1')) {
@@ -1335,4 +1338,46 @@ test('13. Audit details sanitizer redacts API keys and tokens', () => {
   assert.equal(headers.Authorization, '[REDACTED]');
   assert.equal(headers.Accept, 'application/json');
   assert.equal(clean.depositId, 1001);
+});
+
+test('14. Missing depositId, amount, or currency in API verification fails closed as mismatch', async () => {
+  const scenarios: Array<Record<string, unknown>> = [
+    {status: 'approved', amount: 15000, currency: 'SYP'}, // missing depositId
+    {depositId: 1017, status: 'approved', currency: 'SYP'}, // missing amount
+    {depositId: 1018, status: 'approved', amount: 15000}, // missing currency
+  ];
+
+  for (let i = 0; i < scenarios.length; i++) {
+    const depId = 1017 + i;
+    const payloadDeposit = scenarios[i];
+    if (payloadDeposit.depositId !== undefined) {
+      payloadDeposit.depositId = depId;
+    }
+    const {db, service} = createHarness({
+      fetchFn: (async () =>
+        jsonResponse(200, {deposit: payloadDeposit})) as unknown as typeof fetch,
+    });
+
+    await service.updateSettings({approvalPolicy: 'automatic'});
+    await service.createLocalDeposit({
+      userId: 1,
+      depositId: depId,
+      depositNumber: `#${depId}`,
+      methodId: 'sham-syp',
+      methodName: 'شام كاش',
+      currency: 'SYP',
+      amount: 15000,
+      feesEnabled: false,
+      feePercent: 0,
+      rate: null,
+      netAmount: 15000,
+      txId: `TX-${depId}`,
+    });
+
+    const res = await service.verifyDepositViaApi(depId, {trigger: 'admin_manual'});
+    assert.equal(res.upstreamStatus, 'mismatch');
+    assert.equal(res.deposit.status, 'verification_failed');
+    assert.equal(res.deposit.credited, false);
+    assert.equal(db.users.get(1)!.balance_syp, 10_000);
+  }
 });

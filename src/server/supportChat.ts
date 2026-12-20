@@ -319,7 +319,21 @@ export class SupportChatHub {
         void cleanupClient();
       });
 
+      let frameWindowStart = Date.now();
+      let frameCount = 0;
+
       ws.on('message', (rawData) => {
+        const nowMs = Date.now();
+        if (nowMs - frameWindowStart >= 10_000) {
+          frameWindowStart = nowMs;
+          frameCount = 0;
+        }
+        frameCount += 1;
+        if (frameCount > 30) {
+          ws.close(4429, 'Rate limit exceeded');
+          return;
+        }
+
         void (async () => {
           let parsed: Record<string, unknown>;
           try {

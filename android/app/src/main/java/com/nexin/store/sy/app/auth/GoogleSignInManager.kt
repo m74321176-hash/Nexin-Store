@@ -260,6 +260,7 @@ class GoogleSignInManager(private val activity: Activity) {
             val url = URL("${StoreUrlPolicy.BASE_URL}/api/auth/google/client-config")
             val conn = (url.openConnection() as HttpsURLConnection).apply {
                 requestMethod = "GET"
+                instanceFollowRedirects = false
                 connectTimeout = 10_000
                 readTimeout = 10_000
                 setRequestProperty("Accept", "application/json")
@@ -349,6 +350,7 @@ class GoogleSignInManager(private val activity: Activity) {
         val url = URL(endpoint)
         val conn = (url.openConnection() as HttpsURLConnection).apply {
             requestMethod = "POST"
+            instanceFollowRedirects = false
             connectTimeout = 15_000
             readTimeout = 15_000
             doOutput = true

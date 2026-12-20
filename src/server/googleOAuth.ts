@@ -100,7 +100,8 @@ export function getGoogleRedirectUri(
     return `${configuredAppUrl}${callbackPath}`;
   }
 
-  if (req) {
+  const isProd = process.env['NODE_ENV'] === 'production';
+  if (!isProd && req) {
     const rawHost = String(
       req.headers['x-forwarded-host'] ?? req.headers.host ?? '',
     )
@@ -112,7 +113,9 @@ export function getGoogleRedirectUri(
     }
   }
 
-  return `http://localhost:3000${callbackPath}`;
+  return isProd
+    ? `https://nexin-store.top${callbackPath}`
+    : `http://localhost:3000${callbackPath}`;
 }
 
 export function createGoogleOAuthState(params: {
@@ -291,30 +294,51 @@ export async function exchangeGoogleCodeForProfile(params: {
 
   let idTokenClaims: GoogleIdTokenClaims | null = null;
 
-  if (typeof tokenData.id_token === 'string') {
-    const segments = tokenData.id_token.split('.');
-    if (segments.length === 3) {
-      try {
-        const decoded = Buffer.from(segments[1], 'base64url').toString('utf8');
-        idTokenClaims = JSON.parse(decoded) as GoogleIdTokenClaims | null;
-      } catch {
-        idTokenClaims = null;
-      }
+  if (typeof tokenData.id_token === 'string' && tokenData.id_token.trim()) {
+    const client = getNativeOAuthClient(params.clientId);
+    let ticket;
+    try {
+      ticket = await client.verifyIdToken({
+        idToken: tokenData.id_token.trim(),
+        audience: params.clientId,
+      });
+    } catch {
+      throw new Error('فشل التحقق من توقيع رمز هوية Google');
     }
-  }
 
-  if (idTokenClaims) {
-    if (idTokenClaims.aud && idTokenClaims.aud !== params.clientId) {
+    const payload = ticket.getPayload();
+    if (!payload) {
+      throw new Error('تعذر قراءة بيانات رمز هوية Google');
+    }
+    idTokenClaims = {
+      sub: payload.sub,
+      email: payload.email,
+      email_verified: payload.email_verified,
+      aud: Array.isArray(payload.aud) ? payload.aud[0] : payload.aud,
+      iss: payload.iss,
+      nonce: payload.nonce,
+    };
+
+    const audMatches = Array.isArray(payload.aud)
+      ? payload.aud.includes(params.clientId)
+      : payload.aud === params.clientId;
+    if (!audMatches) {
       throw new Error('معرّف تطبيق Google غير مطابق');
     }
     if (
-      idTokenClaims.iss &&
-      idTokenClaims.iss !== 'https://accounts.google.com' &&
-      idTokenClaims.iss !== 'accounts.google.com'
+      payload.iss !== 'https://accounts.google.com' &&
+      payload.iss !== 'accounts.google.com'
     ) {
       throw new Error('مصدر رمز Google غير موثوق');
     }
-    if (idTokenClaims.nonce && idTokenClaims.nonce !== params.expectedNonce) {
+    if (
+      typeof payload.exp !== 'number' ||
+      !Number.isFinite(payload.exp) ||
+      payload.exp * 1000 <= Date.now()
+    ) {
+      throw new Error('انتهت صلاحية رمز هوية Google');
+    }
+    if (!payload.nonce || payload.nonce !== params.expectedNonce) {
       throw new Error('فشل التحقق من أمان الجلسة (nonce)');
     }
   }
@@ -479,7 +503,7 @@ export async function verifyGoogleNativeIdToken(params: {
 
 export function renderGoogleOAuthCallbackHtml(
   success: boolean,
-  options?: {errorMessage?: string; intent?: GoogleOAuthIntent},
+  options?: {errorMessage?: string; intent?: GoogleOAuthIntent; scriptNonce?: string},
 ): string {
   const payload = success
     ? {
@@ -491,7 +515,14 @@ export function renderGoogleOAuthCallbackHtml(
         intent: options?.intent ?? 'login',
         error: options?.errorMessage || 'تعذر إتمام تسجيل الدخول عبر Google',
       };
-  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeJson = JSON.stringify(payload)
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+  const nonceAttr =
+    options?.scriptNonce && /^[A-Za-z0-9+/=_-]+$/.test(options.scriptNonce)
+      ? ` nonce="${options.scriptNonce}"`
+      : '';
   const statusText = success
     ? 'تم التحقق عبر Google بنجاح. سيتم إغلاق هذه النافذة تلقائياً...'
     : options?.errorMessage || 'تعذر إتمام التحقق، يمكنك إغلاق هذه النافذة.';
@@ -534,7 +565,7 @@ export function renderGoogleOAuthCallbackHtml(
     <div class="card">
       <p>${safeStatusText}</p>
     </div>
-    <script>
+    <script${nonceAttr}>
       (function () {
         var msg = ${safeJson};
         if (window.opener && !window.opener.closed) {

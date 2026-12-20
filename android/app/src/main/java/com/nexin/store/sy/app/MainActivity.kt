@@ -258,7 +258,7 @@ class MainActivity : ComponentActivity() {
         )
 
         createdWebView.setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->
-            if (!StoreUrlPolicy.isHttpsUrl(downloadUrl)) {
+            if (!StoreUrlPolicy.isAllowedStoreUrl(downloadUrl)) {
                 Toast.makeText(this, getString(R.string.download_failed), Toast.LENGTH_SHORT).show()
                 return@setDownloadListener
             }
@@ -466,7 +466,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractNotificationTap(sourceIntent: Intent?): Triple<String, String, Int>? {
-        val route = sourceIntent?.getStringExtra(NexinFirebaseMessagingService.EXTRA_FCM_ROUTE)
+        val rawRoute = sourceIntent?.getStringExtra(NexinFirebaseMessagingService.EXTRA_FCM_ROUTE)
             ?.trim()
             .orEmpty()
         val type = sourceIntent?.getStringExtra(NexinFirebaseMessagingService.EXTRA_FCM_TYPE)
@@ -476,10 +476,22 @@ class MainActivity : ComponentActivity() {
             NexinFirebaseMessagingService.EXTRA_FCM_NOTIFICATION_ID,
             0,
         ) ?: 0
-        if (route.isEmpty() && type.isEmpty() && notificationId <= 0) {
+        if (rawRoute.isEmpty() && type.isEmpty() && notificationId <= 0) {
             return null
         }
-        val resolvedRoute = route.ifEmpty { NotificationChannels.defaultRouteForType(type) }
+        val allowedRoutes = setOf(
+            "orders",
+            "deposit",
+            "deposit-history",
+            "account",
+            "notification-preferences",
+            "notifications",
+        )
+        val sanitizedRoute = if (allowedRoutes.contains(rawRoute)) rawRoute else ""
+        val fallbackRoute = NotificationChannels.defaultRouteForType(type)
+        val resolvedRoute = sanitizedRoute.ifEmpty {
+            if (allowedRoutes.contains(fallbackRoute)) fallbackRoute else "notifications"
+        }
         return Triple(resolvedRoute, type, notificationId)
     }
 

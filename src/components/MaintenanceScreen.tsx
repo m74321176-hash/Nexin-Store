@@ -149,7 +149,7 @@ export function MaintenanceScreen({
 
           <div className="space-y-2.5">
             <h1 className="text-xl sm:text-2xl font-semibold text-[#161410] dark:text-[#f6f2e9]">
-              الموقع في وضع الصيانة
+              الخدمة في وضع الصيانة حالياً
             </h1>
             <p className="text-sm leading-relaxed text-[#655942] dark:text-[#c7bc9f] whitespace-pre-wrap">
               {message}

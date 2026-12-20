@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
+import helmet from 'helmet';
 import http from 'http';
 import path from 'path';
 import type {NextFunction, Request, Response} from 'express';
@@ -108,13 +110,17 @@ const MAX_CODE_ATTEMPTS = 5;
 const SESSION_DAYS = 30;
 const SESSION_TTL_MS = SESSION_DAYS * 24 * 60 * 60 * 1000;
 const SESSION_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
-const ACCESS_TOKEN_DAYS = 30;
+const ADMIN_SESSION_HOURS = 12;
+const ADMIN_SESSION_TTL_MS = ADMIN_SESSION_HOURS * 60 * 60 * 1000;
+const ADMIN_SESSION_RENEW_THRESHOLD_MS = 4 * 60 * 60 * 1000;
+const ADMIN_PIN_MIN_LENGTH = 6;
+const ACCESS_TOKEN_DAYS = 1;
 const ACCESS_TOKEN_TTL_MS = ACCESS_TOKEN_DAYS * 24 * 60 * 60 * 1000;
 const ACCESS_TOKEN_MAX_AGE_SECONDS = ACCESS_TOKEN_DAYS * 24 * 60 * 60;
-const REFRESH_TOKEN_DAYS = 90;
+const REFRESH_TOKEN_DAYS = 30;
 const REFRESH_TOKEN_TTL_MS = REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000;
 const REFRESH_TOKEN_MAX_AGE_SECONDS = REFRESH_TOKEN_DAYS * 24 * 60 * 60;
-const REFRESH_TOKEN_RENEW_THRESHOLD_MS = 45 * 24 * 60 * 60 * 1000;
+const REFRESH_TOKEN_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
 const REFRESH_GRACE_WINDOW_MS = 15 * 1000;
 const SESSION_COOKIE_NAME = 'nexin_session';
 const REFRESH_COOKIE_NAME = 'nexin_refresh_session';
@@ -126,10 +132,78 @@ const TESTING_FALLBACK_FROM_ADDRESS = 'Nexin-Store <onboarding@resend.dev>';
 
 const ADMIN_PIN_MAX_ATTEMPTS = 5;
 const ADMIN_PIN_LOCK_MS = 10 * 60 * 1000;
-const adminPinAttemptMap = new Map<
-  number,
-  {count: number; lockedUntil: number}
->();
+const PASSWORD_VERIFY_MAX_ATTEMPTS = 5;
+const PASSWORD_VERIFY_LOCK_MS = 10 * 60 * 1000;
+
+interface AttemptLockEntry {
+  count: number;
+  lockedUntil: number;
+}
+
+async function getPersistedLockState(key: string): Promise<AttemptLockEntry | null> {
+  const db = await getDb();
+  const res = await db.query(`SELECT value FROM app_settings WHERE key = $1 LIMIT 1`, [key]);
+  if (res.rows.length === 0) return null;
+  try {
+    const parsed = JSON.parse(String(res.rows[0].value ?? '{}')) as Partial<AttemptLockEntry>;
+    const count = Number(parsed.count ?? 0);
+    const lockedUntil = Number(parsed.lockedUntil ?? 0);
+    if (!Number.isFinite(count) || !Number.isFinite(lockedUntil)) return null;
+    if (lockedUntil > 0 && lockedUntil <= Date.now()) {
+      await db.query(`DELETE FROM app_settings WHERE key = $1`, [key]).catch(() => {});
+      return null;
+    }
+    return {count, lockedUntil};
+  } catch {
+    return null;
+  }
+}
+
+async function recordPersistedFailedAttempt(
+  key: string,
+  maxAttempts: number,
+  lockMs: number,
+): Promise<AttemptLockEntry> {
+  const now = Date.now();
+  return withTransaction(async (client) => {
+    const res = await client.query(
+      `SELECT value FROM app_settings WHERE key = $1 LIMIT 1 FOR UPDATE`,
+      [key],
+    );
+    let prevCount = 0;
+    if (res.rows.length > 0) {
+      try {
+        const parsed = JSON.parse(String(res.rows[0].value ?? '{}')) as Partial<AttemptLockEntry>;
+        const lockedUntil = Number(parsed.lockedUntil ?? 0);
+        const count = Number(parsed.count ?? 0);
+        if (Number.isFinite(count) && Number.isFinite(lockedUntil) && lockedUntil <= now) {
+          prevCount = lockedUntil > 0 ? 0 : count;
+        }
+      } catch {
+        prevCount = 0;
+      }
+    }
+    const nextCount = prevCount + 1;
+    const nextEntry: AttemptLockEntry = {
+      count: nextCount,
+      lockedUntil: nextCount >= maxAttempts ? now + lockMs : 0,
+    };
+    await client.query(
+      `
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES ($1, $2, NOW())
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+      `,
+      [key, JSON.stringify(nextEntry)],
+    );
+    return nextEntry;
+  });
+}
+
+async function clearPersistedLockState(key: string): Promise<void> {
+  const db = await getDb();
+  await db.query(`DELETE FROM app_settings WHERE key = $1`, [key]).catch(() => {});
+}
 
 function stripWrappingQuotes(raw: string): string {
   return raw.replace(/^["']+|["']+$/g, '').trim();
@@ -201,6 +275,7 @@ function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
+let warnedMissingEncryptionKey = false;
 function getTokenEncryptionKey(): Buffer {
   const configured =
     process.env.TOKEN_ENCRYPTION_KEY?.trim() ||
@@ -211,6 +286,16 @@ function getTokenEncryptionKey(): Buffer {
       .createHash('sha256')
       .update(stripWrappingQuotes(configured), 'utf8')
       .digest();
+  }
+  if (
+    !warnedMissingEncryptionKey &&
+    (process.env.NODE_ENV === 'production' ||
+      process.env.npm_lifecycle_event === 'start')
+  ) {
+    warnedMissingEncryptionKey = true;
+    console.warn(
+      '[Security Warning] Neither TOKEN_ENCRYPTION_KEY nor SESSION_SECRET is configured; using an ephemeral in-memory key (sessions will reset on restart).',
+    );
   }
   return EPHEMERAL_TOKEN_ENCRYPTION_KEY;
 }
@@ -572,11 +657,6 @@ async function revokeUserAuthTokens(
 }
 
 function hasValidCookieMutationOrigin(req: Request): boolean {
-  const requestedWith = String(req.headers['x-requested-with'] ?? '').trim();
-  if (requestedWith.length > 0) {
-    return true;
-  }
-
   const expectedHost = String(
     req.headers['x-forwarded-host'] ?? req.headers.host ?? '',
   )
@@ -603,7 +683,10 @@ function hasValidCookieMutationOrigin(req: Request): boolean {
     }
   }
 
-  return false;
+  const requestedWith = String(req.headers['x-requested-with'] ?? '')
+    .trim()
+    .toLowerCase();
+  return requestedWith === 'xmlhttprequest' || requestedWith === 'nexinstore';
 }
 
 function deriveAuthFlags(row: {
@@ -1109,8 +1192,8 @@ async function requireAdminAuth(
     const tokenHash = hashToken(extractedAdmin.token);
     const db = await getDb();
     const result = await db.query(
-      `SELECT token_hash, expires_at FROM admin_sessions WHERE token_hash = $1 AND expires_at > NOW() LIMIT 1`,
-      [tokenHash],
+      `SELECT token_hash, expires_at FROM admin_sessions WHERE token_hash = $1 AND user_id = $2 AND expires_at > NOW() LIMIT 1`,
+      [tokenHash, req.user!.id],
     );
 
     if (result.rows.length === 0) {
@@ -1124,13 +1207,14 @@ async function requireAdminAuth(
     const expiresAtMs = new Date(result.rows[0].expires_at).getTime();
     if (
       Number.isFinite(expiresAtMs) &&
-      expiresAtMs - Date.now() < SESSION_RENEW_THRESHOLD_MS
+      expiresAtMs - Date.now() < ADMIN_SESSION_RENEW_THRESHOLD_MS
     ) {
-      const nextExpiresAt = new Date(Date.now() + SESSION_TTL_MS);
+      const nextExpiresAt = new Date(Date.now() + ADMIN_SESSION_TTL_MS);
       await db
-        .query(`UPDATE admin_sessions SET expires_at = $1 WHERE token_hash = $2`, [
+        .query(`UPDATE admin_sessions SET expires_at = $1 WHERE token_hash = $2 AND user_id = $3`, [
           nextExpiresAt,
           tokenHash,
+          req.user!.id,
         ])
         .catch(() => {});
       if (extractedAdmin.source === 'cookie') {
@@ -1145,24 +1229,37 @@ async function requireAdminAuth(
   }
 }
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function buildCodeEmailHtml(params: {
   heading: string;
   intro: string;
   code: string;
   expiryText: string;
 }): string {
+  const safeHeading = escapeHtml(params.heading);
+  const safeIntro = escapeHtml(params.intro);
+  const safeCode = escapeHtml(params.code);
+  const safeExpiryText = escapeHtml(params.expiryText);
   return `
     <div dir="rtl" style="font-family: 'Segoe UI', Tahoma, Arial, sans-serif; background-color: #fcfbf8; padding: 32px 16px; color: #161410;">
       <div style="max-width: 480px; margin: 0 auto; background-color: #ffffff; border: 1px solid #e3d7b8; border-radius: 16px; padding: 28px;">
         <div style="font-size: 20px; font-weight: 700; color: #161410; margin-bottom: 16px;">
           Nexin<span style="color: #9a6f1a;">-Store</span>
         </div>
-        <h2 style="font-size: 17px; margin: 0 0 10px 0; color: #161410;">${params.heading}</h2>
-        <p style="font-size: 14px; line-height: 1.7; color: #655942; margin: 0 0 20px 0;">${params.intro}</p>
+        <h2 style="font-size: 17px; margin: 0 0 10px 0; color: #161410;">${safeHeading}</h2>
+        <p style="font-size: 14px; line-height: 1.7; color: #655942; margin: 0 0 20px 0;">${safeIntro}</p>
         <div dir="ltr" style="background-color: #faf7ef; border: 1px solid #e3d7b8; border-radius: 12px; padding: 16px; text-align: center; font-size: 28px; font-weight: 700; letter-spacing: 6px; color: #9a6f1a; margin-bottom: 18px;">
-          ${params.code}
+          ${safeCode}
         </div>
-        <p style="font-size: 12px; color: #655942; margin: 0;">${params.expiryText}</p>
+        <p style="font-size: 12px; color: #655942; margin: 0;">${safeExpiryText}</p>
       </div>
     </div>
   `;
@@ -1558,6 +1655,8 @@ const NEWS_TICKER_SETTING_KEY = 'news_ticker_settings';
 const MAINTENANCE_SETTING_KEY = 'maintenance_settings';
 const BROADCAST_HISTORY_SETTING_KEY = 'admin_broadcast_history';
 const DEFAULT_MAINTENANCE_MESSAGE =
+  'الخدمة قيد الصيانة حالياً لتطوير وتحسين الخدمات، يرجى المحاولة بعد قليل.';
+const LEGACY_DEFAULT_MAINTENANCE_MESSAGE =
   'الموقع قيد الصيانة حالياً لتطوير وتحسين الخدمات، يرجى المحاولة بعد قليل.';
 
 const MIN_NEWS_TICKER_SPEED = 15;
@@ -1607,7 +1706,10 @@ function normalizeMaintenanceSettings(raw: unknown): MaintenanceSettings {
       : '';
   return {
     enabled,
-    message: rawMessage || DEFAULT_MAINTENANCE_MESSAGE,
+    message:
+      !rawMessage || rawMessage === LEGACY_DEFAULT_MAINTENANCE_MESSAGE
+        ? DEFAULT_MAINTENANCE_MESSAGE
+        : rawMessage,
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : null,
   };
 }
@@ -2189,6 +2291,7 @@ async function fetchAndCacheSectionsFromSc(): Promise<CachedSectionsPayload> {
       'X-Api-Key': apiKey,
       Accept: 'application/json',
     },
+    redirect: 'error',
     signal: AbortSignal.timeout(15_000),
   });
 
@@ -2279,6 +2382,7 @@ async function fetchAndCacheSectionProductsFromSc(
         'X-Api-Key': apiKey,
         Accept: 'application/json',
       },
+      redirect: 'error',
       signal: AbortSignal.timeout(15_000),
     },
   );
@@ -2292,6 +2396,7 @@ async function fetchAndCacheSectionProductsFromSc(
           'X-Api-Key': apiKey,
           Accept: 'application/json',
         },
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       },
     );
@@ -2959,6 +3064,7 @@ async function fetchAndCachePaymentMethodsFromSc(): Promise<CachedPaymentMethods
       'X-Api-Key': apiKey,
       Accept: 'application/json',
     },
+    redirect: 'error',
     signal: AbortSignal.timeout(15_000),
   });
 
@@ -3281,11 +3387,11 @@ async function runFullCatalogSync(
       await persistCatalogSyncState(nextState);
       return nextState;
     } catch (err) {
+      console.error('Catalog background sync error:', err);
       const nextState: CatalogSyncState = {
         lastSyncAt: new Date().toISOString(),
         lastStatus: 'error',
-        lastError:
-          err instanceof Error ? err.message : 'فشلت عملية المزامنة في الخلفية',
+        lastError: 'فشلت عملية المزامنة في الخلفية، يرجى مراجعة سجلات الخادم.',
         lastReason: reason,
         durationMs: Date.now() - startedAt,
         counts: memorySyncState.counts,
@@ -3476,7 +3582,60 @@ async function startServer() {
     }
   }
 
+  const isProdRuntime =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start';
+
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.locals.cspNonce = crypto.randomBytes(16).toString('base64');
+    next();
+  });
+  app.use(
+    helmet({
+      // Allow embedding inside preview iframe and Google OAuth popup window.opener communication
+      frameguard: false,
+      crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: false,
+      crossOriginResourcePolicy: {policy: 'same-origin'},
+      referrerPolicy: {policy: 'strict-origin-when-cross-origin'},
+      hsts: isProdRuntime
+        ? {maxAge: 15_552_000, includeSubDomains: true}
+        : false,
+      contentSecurityPolicy: isProdRuntime
+        ? {
+            useDefaults: false,
+            directives: {
+              defaultSrc: ["'self'"],
+              scriptSrc: [
+                "'self'",
+                'https://accounts.google.com',
+                (_req, res) => `'nonce-${String((res as Response).locals.cspNonce ?? '')}'`,
+              ],
+              styleSrc: [
+                "'self'",
+                "'unsafe-inline'",
+                'https://fonts.googleapis.com',
+              ],
+              fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
+              imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+              connectSrc: [
+                "'self'",
+                'wss:',
+                'ws:',
+                'https://accounts.google.com',
+                'https://oauth2.googleapis.com',
+              ],
+              objectSrc: ["'none'"],
+              baseUri: ["'self'"],
+              formAction: ["'self'", 'https://accounts.google.com'],
+            },
+          }
+        : false,
+    }),
+  );
+
   app.use(
     express.json({
       limit: '64kb',
@@ -3485,6 +3644,114 @@ async function startServer() {
       },
     }),
   );
+
+  const createLimiter = (windowMs: number, max: number, message: string, skip?: (req: Request) => boolean) =>
+    rateLimit({
+      windowMs,
+      max,
+      standardHeaders: true,
+      legacyHeaders: false,
+      skip,
+      message: {error: message},
+    });
+
+  app.use(
+    '/api',
+    createLimiter(
+      60_000,
+      300,
+      'تم تجاوز الحد المسموح للطلبات، يرجى المحاولة بعد قليل.',
+      (req) => req.path === '/health' || req.path === '/product-icon',
+    ),
+  );
+  app.use(
+    '/api/auth/login',
+    createLimiter(
+      15 * 60_000,
+      15,
+      'تم تجاوز عدد محاولات تسجيل الدخول، يرجى الانتظار قليلاً والمحاولة مجدداً.',
+    ),
+  );
+  app.use(
+    ['/api/auth/register/request-code', '/api/auth/forgot-password'],
+    createLimiter(
+      15 * 60_000,
+      5,
+      'تم تجاوز عدد طلبات إرسال الرموز، يرجى الانتظار 15 دقيقة والمحاولة مجدداً.',
+    ),
+  );
+  app.use(
+    ['/api/auth/register/verify', '/api/auth/reset-password', '/api/auth/refresh'],
+    createLimiter(
+      15 * 60_000,
+      25,
+      'تم تجاوز عدد المحاولات المسموح به، يرجى الانتظار قليلاً.',
+    ),
+  );
+  app.use(
+    ['/api/admin/login', '/api/admin/claim'],
+    createLimiter(
+      15 * 60_000,
+      10,
+      'تم تجاوز عدد محاولات الوصول للوحة التحكم، يرجى الانتظار 15 دقيقة.',
+    ),
+  );
+  app.use(
+    [
+      '/api/auth/google/native',
+      '/api/auth/google/native/session',
+      '/api/auth/google/native/link',
+      '/api/auth/google/url',
+    ],
+    createLimiter(
+      15 * 60_000,
+      25,
+      'تم تجاوز عدد محاولات تسجيل الدخول عبر Google، يرجى الانتظار قليلاً.',
+    ),
+  );
+  app.use(
+    ['/api/account/password/change', '/api/account/password/enable'],
+    createLimiter(
+      15 * 60_000,
+      10,
+      'تم تجاوز عدد محاولات تعديل كلمة المرور، يرجى الانتظار 15 دقيقة.',
+    ),
+  );
+  app.use(
+    '/api/account/password/request-enable-code',
+    createLimiter(
+      15 * 60_000,
+      5,
+      'تم تجاوز عدد طلبات إرسال رمز التفعيل، يرجى الانتظار 15 دقيقة.',
+    ),
+  );
+  app.use('/api/orders', (req, res, next) => {
+    if (req.method === 'POST') return ordersPostLimiter(req, res, next);
+    return next();
+  });
+  const ordersPostLimiter = createLimiter(
+    60_000,
+    20,
+    'تم إرسال عدد كبير من طلبات الشراء، يرجى الانتظار دقيقة.',
+  );
+  const depositsPostLimiter = createLimiter(
+    60_000,
+    15,
+    'تم إرسال عدد كبير من طلبات الإيداع، يرجى الانتظار دقيقة.',
+  );
+  app.use('/api/deposits', (req, res, next) => {
+    if (req.method === 'POST') return depositsPostLimiter(req, res, next);
+    return next();
+  });
+  const supportPostLimiter = createLimiter(
+    60_000,
+    30,
+    'تم إرسال عدد كبير من الرسائل، يرجى الانتظار قليلاً.',
+  );
+  app.use('/api/support/messages', (req, res, next) => {
+    if (req.method === 'POST') return supportPostLimiter(req, res, next);
+    return next();
+  });
 
   app.get('/api/health', async (_req, res) => {
     if (!schemaStatus && process.env.DATABASE_URL?.trim()) {
@@ -3613,6 +3880,7 @@ async function startServer() {
       const upstreamRes = await fetch(parsed.toString(), {
         method: 'GET',
         headers,
+        redirect: 'error',
         signal: AbortSignal.timeout(12_000),
       });
 
@@ -3621,11 +3889,22 @@ async function startServer() {
         return;
       }
 
+      const ALLOWED_ICON_MIME_TYPES = new Set([
+        'image/png',
+        'image/jpeg',
+        'image/jpg',
+        'image/webp',
+        'image/avif',
+        'image/gif',
+        'image/x-icon',
+        'image/vnd.microsoft.icon',
+        'image/svg+xml',
+      ]);
       const contentType = (upstreamRes.headers.get('content-type') || '')
         .split(';')[0]
         .trim()
         .toLowerCase();
-      if (!contentType.startsWith('image/')) {
+      if (!ALLOWED_ICON_MIME_TYPES.has(contentType)) {
         res.status(404).end();
         return;
       }
@@ -3652,6 +3931,7 @@ async function startServer() {
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
       res.send(buf);
     } catch {
       res.status(502).end();
@@ -3840,9 +4120,16 @@ async function startServer() {
         }
 
         const deducted = await client.query(
-          `UPDATE users SET balance_syp = balance_syp - $1 WHERE id = $2 RETURNING balance_syp`,
+          `UPDATE users SET balance_syp = balance_syp - $1 WHERE id = $2 AND balance_syp >= $1 RETURNING balance_syp`,
           [totalCostSyp, userId],
         );
+        if (deducted.rows.length === 0) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: `رصيدك الحالي غير كافٍ لإتمام هذا الطلب (${formatSypAmount(totalCostSyp)} SYP).`,
+          };
+        }
         return {
           ok: true as const,
           balanceAfterReserve: roundSypAmount(
@@ -3859,6 +4146,9 @@ async function startServer() {
 
       async function refundReservedBalance(): Promise<void> {
         await withTransaction(async (client) => {
+          await client.query(`SELECT id FROM users WHERE id = $1 FOR UPDATE`, [
+            userId,
+          ]);
           await client.query(
             `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2`,
             [totalCostSyp, userId],
@@ -3882,13 +4172,84 @@ async function startServer() {
             qty: qtyRaw,
             dynamicFields: cleanDynamicFields,
           }),
+          redirect: 'error',
           signal: AbortSignal.timeout(20_000),
         });
       } catch (fetchErr) {
-        await refundReservedBalance();
+        const errCode =
+          (fetchErr as {code?: string; cause?: {code?: string}})?.code ??
+          (fetchErr as {cause?: {code?: string}})?.cause?.code ??
+          '';
+        const isDefinitiveUnreachable =
+          errCode === 'ECONNREFUSED' ||
+          errCode === 'ENOTFOUND' ||
+          errCode === 'EAI_AGAIN';
+
         console.error('SC create order network error:', fetchErr);
-        res.status(502).json({
-          error: 'تعذر الاتصال بمزود تنفيذ الطلبات، لم يتم خصم الرصيد.',
+        if (isDefinitiveUnreachable) {
+          await refundReservedBalance();
+          res.status(502).json({
+            error: 'تعذر الاتصال بمزود تنفيذ الطلبات، لم يتم خصم الرصيد.',
+          });
+          return;
+        }
+
+        // Ambiguous timeout/reset: do NOT auto-refund because upstream may have accepted the order.
+        const fallbackServiceName = String(pkgRow.game_name ?? '').trim();
+        const fallbackPackageName = String(pkgRow.package_name ?? '').trim();
+        const fallbackTitle =
+          fallbackServiceName && fallbackPackageName && fallbackServiceName !== fallbackPackageName
+            ? `${fallbackServiceName} — ${fallbackPackageName}`
+            : fallbackPackageName || fallbackServiceName;
+        let pendingOrderNumber = '';
+        await withTransaction(async (client) => {
+          let nsOrderNumber = generateNsOrderNumber();
+          for (let attempt = 0; attempt < 5; attempt += 1) {
+            const dupCheck = await client.query(
+              `SELECT 1 FROM orders WHERE ns_order_number = $1 LIMIT 1`,
+              [nsOrderNumber],
+            );
+            if (dupCheck.rows.length === 0) break;
+            nsOrderNumber = generateNsOrderNumber();
+          }
+          pendingOrderNumber = nsOrderNumber;
+          await client.query(
+            `
+            INSERT INTO orders (
+              user_id, order_number, ns_order_number, title, service_name, package_name,
+              product_id, section_id, qty, amount_syp, status,
+              dynamic_fields, digital_code, refunded
+            )
+            VALUES ($1, '', $2, $3, $4, $5, $6, $7, $8, $9, 'processing', $10::jsonb, NULL, FALSE)
+            `,
+            [
+              userId,
+              nsOrderNumber,
+              fallbackTitle,
+              fallbackServiceName,
+              fallbackPackageName,
+              productId,
+              String(pkgRow.section_id ?? ''),
+              qtyRaw,
+              totalCostSyp,
+              JSON.stringify({...cleanDynamicFields, _reconciliation: 'upstream_timeout'}),
+            ],
+          );
+          await client.query(
+            `INSERT INTO transactions (user_id, amount_syp, type, note) VALUES ($1, $2, 'order', $3)`,
+            [userId, -totalCostSyp, `طلب بانتظار التحقق (${nsOrderNumber})`],
+          );
+        }).catch((saveErr) => {
+          console.error(
+            `CRITICAL: Order timeout reconciliation record failed (userId=${userId}, productId=${productId}, totalCostSyp=${totalCostSyp}):`,
+            saveErr,
+          );
+        });
+
+        res.status(504).json({
+          error: pendingOrderNumber
+            ? `انتهت مهلة استجابة المزود. تم تسجيل الطلب (${pendingOrderNumber}) قيد التحقق لدى الإدارة لتجنب التكرار أو الخصم المزدوج.`
+            : 'انتهت مهلة استجابة المزود. جارٍ مراجعة الطلب ومطابقته مع المزود لتجنب الخصم المزدوج.',
         });
         return;
       }
@@ -3916,13 +4277,16 @@ async function startServer() {
         !payload.order.orderId
       ) {
         await refundReservedBalance();
-        const errMsg =
-          typeof payload?.message === 'string' && payload.message.trim()
-            ? payload.message.trim()
+        if (payload?.message) {
+          console.warn('SC create order rejected:', upstreamRes.status, payload.message);
+        }
+        const safeErrMsg =
+          upstreamRes.status >= 400 && upstreamRes.status < 500
+            ? 'تعذر قبول الطلب من المزود، يرجى التأكد من البيانات المدخلة. لم يتم خصم الرصيد.'
             : 'تعذر إرسال الطلب لدى المزود، لم يتم خصم الرصيد.';
         res
           .status(upstreamRes.status >= 400 && upstreamRes.status < 500 ? 400 : 502)
-          .json({error: errMsg});
+          .json({error: safeErrMsg});
         return;
       }
 
@@ -4099,8 +4463,16 @@ async function startServer() {
           };
         });
       } catch (persistErr) {
-        await refundReservedBalance();
-        throw persistErr;
+        // Upstream already accepted & created scOrderNumber: NEVER blindly refund here!
+        console.error(
+          `CRITICAL: Upstream order succeeded (${scOrderNumber}) for userId=${userId}, totalCostSyp=${totalCostSyp} but local DB finalization failed:`,
+          persistErr,
+        );
+        res.status(503).json({
+          error:
+            'تم إرسال الطلب إلى المزود بنجاح وجارٍ تثبيت سجله وتحديث رصيدك. يرجى عدم إعادة المحاولة ومراجعة سجل الطلبات بعد قليل.',
+        });
+        return;
       }
 
       if (finalized.pendingDispatches.length > 0) {
@@ -4171,6 +4543,7 @@ async function startServer() {
                       'X-Api-Key': apiKey,
                       Accept: 'application/json',
                     },
+                    redirect: 'error',
                     signal: AbortSignal.timeout(15_000),
                   },
                 );
@@ -4597,6 +4970,15 @@ async function startServer() {
         const matchedCachedMethod = cachedMethods?.paymentMethods.find(
           (m) => m.id === methodId,
         );
+        if (
+          cachedMethods &&
+          Array.isArray(cachedMethods.paymentMethods) &&
+          cachedMethods.paymentMethods.length > 0 &&
+          !matchedCachedMethod
+        ) {
+          res.status(400).json({error: 'طريقة الإيداع المختارة غير متاحة أو غير صالحة'});
+          return;
+        }
 
         const upstreamRes = await fetch(`${baseUrl}/deposits`, {
           method: 'POST',
@@ -4610,6 +4992,7 @@ async function startServer() {
             amount: rawAmount,
             txId,
           }),
+          redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         });
 
@@ -4628,15 +5011,18 @@ async function startServer() {
         }
 
         if (!upstreamRes.ok || payload?.error || !payload?.deposit) {
-          const upstreamMsg =
-            typeof payload?.message === 'string' && payload.message.trim()
-              ? payload.message.trim()
-              : 'تعذر إرسال طلب الإيداع، يرجى التأكد من البيانات والمحاولة لاحقاً.';
+          if (payload?.message) {
+            console.warn('SC create deposit rejected:', upstreamRes.status, payload.message);
+          }
+          const safeMsg =
+            upstreamRes.status >= 400 && upstreamRes.status < 500
+              ? 'تعذر إرسال طلب الإيداع، يرجى التأكد من البيانات ورقم العملية.'
+              : 'تعذر الاتصال بمزود الإيداع حالياً، يرجى المحاولة لاحقاً.';
           const status =
             upstreamRes.status >= 400 && upstreamRes.status < 500
               ? upstreamRes.status
               : 502;
-          res.status(status).json({error: upstreamMsg});
+          res.status(status).json({error: safeMsg});
           return;
         }
 
@@ -4649,24 +5035,51 @@ async function startServer() {
           return;
         }
 
+        const rawUpstreamAmount =
+          d.amount !== undefined && d.amount !== null ? Number(d.amount) : NaN;
+        if (!Number.isFinite(rawUpstreamAmount) || rawUpstreamAmount <= 0) {
+          res.status(502).json({
+            error: 'استجابة غير صالحة من مزود الإيداع (المبلغ غير صالح أو مفقود).',
+          });
+          return;
+        }
+
+        const rawUpstreamCurrency =
+          typeof d.currency === 'string' && d.currency.trim()
+            ? d.currency.trim().toUpperCase()
+            : '';
+        const currency =
+          rawUpstreamCurrency ||
+          (typeof matchedCachedMethod?.currency === 'string' &&
+          matchedCachedMethod.currency.trim()
+            ? matchedCachedMethod.currency.trim().toUpperCase()
+            : '');
+        if (!currency) {
+          res.status(502).json({
+            error: 'استجابة غير صالحة من مزود الإيداع (العملة مفقودة).',
+          });
+          return;
+        }
+
         const depositNumber = String(d.depositNumber ?? `#${depositId}`);
         const confirmedMethodId = String(d.methodId ?? methodId);
         const methodName = String(
           d.method ?? matchedCachedMethod?.name ?? confirmedMethodId,
         );
-        const currency = String(
-          d.currency ?? matchedCachedMethod?.currency ?? 'SYP',
-        )
-          .trim()
-          .toUpperCase();
-        const confirmedAmount = Number(d.amount ?? rawAmount);
+        const confirmedAmount = rawUpstreamAmount;
         const feesEnabled = Boolean(d.feesEnabled);
         const feePercent = Number(d.feePercent ?? 0);
         const rate =
           d.rate !== null && d.rate !== undefined && Number(d.rate) > 0
             ? Number(d.rate)
             : null;
-        const netAmount = Number(d.netAmount ?? confirmedAmount);
+        const netAmount =
+          d.netAmount !== undefined &&
+          d.netAmount !== null &&
+          Number.isFinite(Number(d.netAmount)) &&
+          Number(d.netAmount) > 0
+            ? Number(d.netAmount)
+            : confirmedAmount;
         const confirmedTxId = String(d.txId ?? txId).trim();
         const upstreamCreatedAt = d.createdAt
           ? new Date(String(d.createdAt))
@@ -4699,10 +5112,7 @@ async function startServer() {
         });
 
         res.status(201).json({
-          message:
-            typeof payload.message === 'string' && payload.message.trim()
-              ? payload.message.trim()
-              : `تم إرسال طلب الإيداع بنجاح — رقم الإيداع ${depositNumber}`,
+          message: `تم إرسال طلب الإيداع بنجاح — رقم الإيداع ${depositNumber}`,
           deposit: savedDeposit,
         });
       } catch (err) {
@@ -4780,9 +5190,9 @@ async function startServer() {
           : typeof req.body?.passcode === 'string'
             ? req.body.passcode.trim()
             : '';
-      if (rawPin.length < 4 || rawPin.length > 32) {
+      if (rawPin.length < ADMIN_PIN_MIN_LENGTH || rawPin.length > 32) {
         res.status(400).json({
-          error: 'رمز PIN للوحة التحكم يجب أن يكون بين 4 و32 محرفاً.',
+          error: `رمز PIN للوحة التحكم يجب أن يكون بين ${ADMIN_PIN_MIN_LENGTH} و32 محرفاً.`,
         });
         return;
       }
@@ -4790,7 +5200,7 @@ async function startServer() {
       const pinHash = hashPassword(rawPin);
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashToken(rawToken);
-      const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+      const expiresAt = new Date(Date.now() + ADMIN_SESSION_TTL_MS);
 
       const claimed = await withTransaction(async (client) => {
         const existingRes = await client.query(
@@ -4815,8 +5225,8 @@ async function startServer() {
         }
 
         await client.query(
-          `INSERT INTO admin_sessions (token_hash, expires_at) VALUES ($1, $2)`,
-          [tokenHash, expiresAt],
+          `INSERT INTO admin_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
+          [tokenHash, req.user!.id, expiresAt],
         );
         return true;
       });
@@ -4842,8 +5252,9 @@ async function startServer() {
       }
 
       const userId = req.user!.id;
+      const lockKey = `admin_pin_attempts:${userId}`;
       const now = Date.now();
-      const attemptInfo = adminPinAttemptMap.get(userId);
+      const attemptInfo = await getPersistedLockState(lockKey);
       if (attemptInfo && attemptInfo.lockedUntil > now) {
         res.status(429).json({
           error:
@@ -4880,30 +5291,26 @@ async function startServer() {
       }
 
       if (!valid) {
-        const nextCount =
-          attemptInfo && attemptInfo.lockedUntil <= now
-            ? attemptInfo.count + 1
-            : 1;
-        adminPinAttemptMap.set(userId, {
-          count: nextCount,
-          lockedUntil:
-            nextCount >= ADMIN_PIN_MAX_ATTEMPTS ? now + ADMIN_PIN_LOCK_MS : 0,
-        });
+        await recordPersistedFailedAttempt(
+          lockKey,
+          ADMIN_PIN_MAX_ATTEMPTS,
+          ADMIN_PIN_LOCK_MS,
+        );
         res.status(401).json({error: 'رمز PIN غير صحيح'});
         return;
       }
 
-      adminPinAttemptMap.delete(userId);
+      await clearPersistedLockState(lockKey);
 
       const rawToken = crypto.randomBytes(32).toString('hex');
       const tokenHash = hashToken(rawToken);
-      const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+      const expiresAt = new Date(Date.now() + ADMIN_SESSION_TTL_MS);
 
       const db = await getDb();
       await db.query(`DELETE FROM admin_sessions WHERE expires_at <= NOW()`);
       await db.query(
-        `INSERT INTO admin_sessions (token_hash, expires_at) VALUES ($1, $2)`,
-        [tokenHash, expiresAt],
+        `INSERT INTO admin_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)`,
+        [tokenHash, userId, expiresAt],
       );
 
       res.setHeader('Cache-Control', 'no-store');
@@ -5329,6 +5736,7 @@ async function startServer() {
                 'X-Api-Key': apiKey,
                 Accept: 'application/json',
               },
+              redirect: 'error',
               signal: AbortSignal.timeout(10_000),
             });
             const scBody = (await scRes.json().catch(() => ({}))) as {
@@ -5337,6 +5745,9 @@ async function startServer() {
               user?: {email?: string};
             };
             const ok = scRes.ok && !scBody.error && Boolean(scBody.user);
+            if (!ok && scBody.message) {
+              console.warn('[AdminTestConnection] SC upstream message:', scBody.message);
+            }
             scApiCheck = {
               ok,
               statusCode: scRes.status,
@@ -5346,17 +5757,14 @@ async function startServer() {
                   : null,
               message: ok
                 ? 'تم الاتصال بـ SC - STORE API بنجاح والتحقق من مفتاح SC_API.'
-                : scBody.message ||
-                  `استجاب SC - STORE API بالحالة HTTP ${scRes.status}`,
+                : `استجاب SC - STORE API بالحالة HTTP ${scRes.status}`,
             };
           } catch (err) {
+            console.error('[AdminTestConnection] SC connection error:', err);
             scApiCheck = {
               ok: false,
               statusCode: null,
-              message:
-                err instanceof Error
-                  ? `تعذر الاتصال بـ SC - STORE API: ${err.message}`
-                  : 'تعذر الاتصال بـ SC - STORE API',
+              message: 'تعذر الاتصال بـ SC - STORE API، يرجى التحقق من الشبكة والإعدادات.',
             };
           }
         }
@@ -5365,7 +5773,6 @@ async function startServer() {
         res.json({
           checkedAt: new Date().toISOString(),
           scApiConfigured: Boolean(apiKey),
-          scApiBaseUrl: baseUrl,
           scApiCheck,
         });
       } catch (err) {
@@ -5448,6 +5855,7 @@ async function startServer() {
             'X-Api-Key': apiKey,
             Accept: 'application/json',
           },
+          redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         });
 
@@ -5464,11 +5872,11 @@ async function startServer() {
             });
             return;
           }
+          if (typeof payload?.message === 'string' && payload.message.trim()) {
+            console.warn('[AdminMerchantAccount] SC upstream error:', payload.message.trim());
+          }
           res.status(502).json({
-            error:
-              typeof payload?.message === 'string' && payload.message.trim()
-                ? payload.message.trim()
-                : 'تعذر جلب بيانات الحساب التجاري حالياً.',
+            error: 'تعذر جلب بيانات الحساب التجاري حالياً.',
           });
           return;
         }
@@ -6570,6 +6978,30 @@ async function startServer() {
           );
           if (targetId !== req.user!.id) {
             await revokeUserAuthTokens(client, targetId);
+          } else {
+            await client.query(`DELETE FROM admin_sessions WHERE user_id = $1`, [
+              targetId,
+            ]);
+            if (req.tokenHash) {
+              await client.query(
+                `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`,
+                [targetId, req.tokenHash],
+              );
+              await client.query(
+                `
+                UPDATE refresh_tokens
+                SET revoked_at = NOW()
+                WHERE user_id = $1
+                  AND revoked_at IS NULL
+                  AND id NOT IN (
+                    SELECT refresh_token_id
+                    FROM sessions
+                    WHERE token_hash = $2 AND refresh_token_id IS NOT NULL
+                  )
+                `,
+                [targetId, req.tokenHash],
+              );
+            }
           }
           await client.query(
             `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
@@ -7107,12 +7539,7 @@ async function startServer() {
       );
 
       if (existing.rows.length > 0) {
-        const match = existing.rows[0];
-        if (match.username_lower === usernameLower) {
-          res.status(409).json({error: 'اسم المستخدم مستخدم بالفعل، اختر اسماً آخر'});
-          return;
-        }
-        res.status(409).json({error: 'البريد الإلكتروني مسجل مسبقاً'});
+        res.status(409).json({error: 'اسم المستخدم أو البريد الإلكتروني مسجل مسبقاً'});
         return;
       }
 
@@ -7207,6 +7634,7 @@ async function startServer() {
             AND expires_at > NOW()
           ORDER BY created_at DESC
           LIMIT 1
+          FOR UPDATE
           `,
           [email],
         );
@@ -7369,10 +7797,7 @@ async function startServer() {
       const row = result.rows[0];
       if (!Boolean(row.password_enabled) || !row.password_hash) {
         crypto.scryptSync(password, 'dummy_salt_nexin_store', 64);
-        res.status(401).json({
-          error:
-            'هذا الحساب مسجل عبر Google ولم يتم تفعيل الدخول بكلمة المرور بعد. سجّل الدخول عبر Google ثم عيّن كلمة مرور من صفحة حسابي.',
-        });
+        res.status(401).json({error: 'بيانات الدخول غير صحيحة'});
         return;
       }
 
@@ -7695,9 +8120,14 @@ async function startServer() {
       const adminHeaderToken = String(req.headers['x-admin-token'] ?? '').trim();
       const adminCookieToken = extractNamedCookieToken(req, ADMIN_COOKIE_NAME);
 
+      const fcmToken =
+        typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+      const deviceId =
+        typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim() : '';
+
       if (
         !bearerToken &&
-        (cookieToken || cookieRefreshToken) &&
+        (cookieToken || cookieRefreshToken || adminCookieToken || fcmToken) &&
         !hasValidCookieMutationOrigin(req)
       ) {
         res.status(403).json({error: 'طلب غير مصرح به'});
@@ -7734,6 +8164,8 @@ async function startServer() {
         ),
       );
 
+      let resolvedLogoutUserId: number | null = null;
+
       if (
         accessTokenHashes.length > 0 ||
         refreshTokenHashes.length > 0 ||
@@ -7741,6 +8173,13 @@ async function startServer() {
       ) {
         const db = await getDb();
         if (accessTokenHashes.length > 0) {
+          const ownerRes = await db.query(
+            `SELECT user_id FROM sessions WHERE token_hash = ANY($1::text[]) LIMIT 1`,
+            [accessTokenHashes],
+          );
+          if (ownerRes.rows.length > 0) {
+            resolvedLogoutUserId = Number(ownerRes.rows[0].user_id);
+          }
           await db.query(
             `
             UPDATE refresh_tokens
@@ -7757,6 +8196,15 @@ async function startServer() {
           ]);
         }
         if (refreshTokenHashes.length > 0) {
+          if (resolvedLogoutUserId === null) {
+            const ownerRes = await db.query(
+              `SELECT user_id FROM refresh_tokens WHERE token_hash = ANY($1::text[]) LIMIT 1`,
+              [refreshTokenHashes],
+            );
+            if (ownerRes.rows.length > 0) {
+              resolvedLogoutUserId = Number(ownerRes.rows[0].user_id);
+            }
+          }
           await db.query(
             `
             DELETE FROM sessions
@@ -7783,13 +8231,23 @@ async function startServer() {
         }
       }
 
-      const fcmToken =
-        typeof req.body?.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
       if (fcmToken.length >= 20 && fcmToken.length <= 512) {
         const db = await getDb();
-        await db
-          .query(`DELETE FROM user_fcm_tokens WHERE token = $1`, [fcmToken])
-          .catch(() => {});
+        if (resolvedLogoutUserId !== null) {
+          await db
+            .query(
+              `DELETE FROM user_fcm_tokens WHERE token = $1 AND user_id = $2`,
+              [fcmToken, resolvedLogoutUserId],
+            )
+            .catch(() => {});
+        } else if (fcmToken.length >= 64 && deviceId.length >= 8 && deviceId.length <= 160) {
+          await db
+            .query(
+              `DELETE FROM user_fcm_tokens WHERE token = $1 AND device_id = $2`,
+              [fcmToken, deviceId],
+            )
+            .catch(() => {});
+        }
       }
 
       res.setHeader('Cache-Control', 'no-store');
@@ -7887,6 +8345,9 @@ async function startServer() {
 
     clearGoogleStateNonceCookie(req, res);
 
+    const scriptNonce =
+      typeof res.locals.cspNonce === 'string' ? res.locals.cspNonce : undefined;
+
     if (errorParam) {
       const friendlyError =
         errorParam === 'access_denied'
@@ -7899,6 +8360,7 @@ async function startServer() {
           renderGoogleOAuthCallbackHtml(false, {
             errorMessage: friendlyError,
             intent: 'login',
+            scriptNonce,
           }),
         );
       return;
@@ -7914,6 +8376,7 @@ async function startServer() {
             errorMessage:
               'انتهت صلاحية جلسة التحقق أو أن الرابط غير صالح، يرجى المحاولة مجدداً.',
             intent: 'login',
+            scriptNonce,
           }),
         );
       return;
@@ -8044,6 +8507,7 @@ async function startServer() {
               renderGoogleOAuthCallbackHtml(false, {
                 errorMessage: linkOutcome.message,
                 intent: 'link',
+                scriptNonce,
               }),
             );
           return;
@@ -8053,7 +8517,7 @@ async function startServer() {
         res
           .status(200)
           .type('html')
-          .send(renderGoogleOAuthCallbackHtml(true, {intent: 'link'}));
+          .send(renderGoogleOAuthCallbackHtml(true, {intent: 'link', scriptNonce}));
         return;
       }
 
@@ -8177,6 +8641,7 @@ async function startServer() {
             renderGoogleOAuthCallbackHtml(false, {
               errorMessage: loginOutcome.message,
               intent: 'login',
+              scriptNonce,
             }),
           );
         return;
@@ -8187,20 +8652,17 @@ async function startServer() {
       res
         .status(200)
         .type('html')
-        .send(renderGoogleOAuthCallbackHtml(true, {intent: 'login'}));
+        .send(renderGoogleOAuthCallbackHtml(true, {intent: 'login', scriptNonce}));
     } catch (err) {
       console.error('Google OAuth callback error:', err);
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : 'تعذر إتمام تسجيل الدخول عبر Google';
       res
         .status(500)
         .type('html')
         .send(
           renderGoogleOAuthCallbackHtml(false, {
-            errorMessage: message,
+            errorMessage: 'تعذر إتمام تسجيل الدخول عبر Google، يرجى المحاولة مجدداً.',
             intent,
+            scriptNonce,
           }),
         );
     }
@@ -8240,6 +8702,15 @@ async function startServer() {
         res.status(400).json({
           code: 'MALFORMED_ID_TOKEN',
           error: 'رمز هوية Google غير صالح.',
+        });
+        return;
+      }
+
+      if (!expectedNonce || expectedNonce.length < 16 || expectedNonce.length > 256) {
+        console.warn('[GoogleNativeAuth] stage=native_verify code=NONCE_REQUIRED');
+        res.status(400).json({
+          code: 'NONCE_REQUIRED',
+          error: 'رمز أمان الجلسة (nonce) مطلوب.',
         });
         return;
       }
@@ -8617,6 +9088,10 @@ async function startServer() {
         res.status(400).json({error: 'جلسة ربط الحساب غير صالحة.'});
         return;
       }
+      if (!expectedNonce || expectedNonce.length < 16 || expectedNonce.length > 256) {
+        res.status(400).json({error: 'رمز أمان الجلسة (nonce) مطلوب.'});
+        return;
+      }
 
       let profile;
       try {
@@ -8930,6 +9405,7 @@ async function startServer() {
             AND prt.expires_at > NOW()
           ORDER BY prt.created_at DESC
           LIMIT 1
+          FOR UPDATE OF prt
           `,
           [email],
         );
@@ -9123,6 +9599,92 @@ async function startServer() {
   );
 
   app.post(
+    '/api/account/password/request-enable-code',
+    requireAuth,
+    async (req: AuthedRequest, res, next) => {
+      try {
+        const currentUser = req.user!;
+        if (currentUser.hasPassword) {
+          res.status(400).json({
+            error:
+              'الدخول بكلمة المرور مفعّل بالفعل، يمكنك استخدام خيار تغيير كلمة المرور.',
+          });
+          return;
+        }
+
+        if (!getResendApiKey()) {
+          throw new EmailServiceNotConfiguredError();
+        }
+
+        const db = await getDb();
+        const recentRes = await db.query(
+          `
+          SELECT id
+          FROM password_change_tokens
+          WHERE user_id = $1
+            AND used_at IS NULL
+            AND created_at > NOW() - INTERVAL '45 seconds'
+          LIMIT 1
+          `,
+          [currentUser.id],
+        );
+        if (recentRes.rows.length > 0) {
+          res.status(429).json({
+            error:
+              'تم إرسال رمز التحقق مؤخراً، يرجى الانتظار 45 ثانية قبل طلب رمز جديد.',
+          });
+          return;
+        }
+
+        const code = generateSixDigitCode();
+        const codeHash = hashToken(code);
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+
+        const tokenId = await withTransaction(async (client) => {
+          await client.query(
+            `UPDATE password_change_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL`,
+            [currentUser.id],
+          );
+          const inserted = await client.query(
+            `INSERT INTO password_change_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3) RETURNING id`,
+            [currentUser.id, codeHash, expiresAt],
+          );
+          return Number(inserted.rows[0].id);
+        });
+
+        try {
+          await sendResendEmail({
+            to: currentUser.email,
+            subject: 'رمز تأكيد تفعيل كلمة المرور - Nexin-Store',
+            text: `مرحباً ${currentUser.username}، رمز تأكيد تفعيل كلمة المرور لحسابك في Nexin-Store هو: ${code} (صالح لمدة 10 دقائق).`,
+            html: buildCodeEmailHtml({
+              heading: 'تأكيد تفعيل كلمة المرور',
+              intro: `مرحباً ${currentUser.username}، أدخل الرمز التالي لتفعيل تسجيل الدخول بكلمة المرور لحسابك:`,
+              code,
+              expiryText:
+                'هذا الرمز صالح لمدة 10 دقائق فقط. إذا لم تطلب تفعيل كلمة المرور فتجاهل هذه الرسالة.',
+            }),
+            idempotencyKey: `enable-password-${tokenId}`,
+          });
+        } catch (mailErr) {
+          await db
+            .query(`DELETE FROM password_change_tokens WHERE id = $1`, [tokenId])
+            .catch(() => {});
+          throw mailErr;
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          message:
+            'تم إرسال رمز التحقق المكون من 6 أرقام إلى بريدك الإلكتروني.',
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  app.post(
     '/api/account/password/enable',
     requireAuth,
     async (req: AuthedRequest, res, next) => {
@@ -9132,6 +9694,15 @@ async function startServer() {
           typeof req.body?.newPassword === 'string'
             ? req.body.newPassword
             : '';
+        const code =
+          typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+
+        if (!SIX_DIGIT_CODE_REGEX.test(code)) {
+          res.status(400).json({
+            error: 'يرجى إدخال رمز التحقق المكون من 6 أرقام المرسل إلى بريدك الإلكتروني.',
+          });
+          return;
+        }
 
         if (newPassword.length < 8 || newPassword.length > 128) {
           res.status(400).json({
@@ -9141,6 +9712,7 @@ async function startServer() {
         }
 
         const passwordHash = hashPassword(newPassword);
+        const providedCodeHash = hashToken(code);
         const outcome = await withTransaction(async (client) => {
           const userRes = await client.query(
             `
@@ -9160,6 +9732,42 @@ async function startServer() {
           if (Boolean(row.password_enabled) && Boolean(row.has_password_hash)) {
             return {status: 'already_enabled' as const};
           }
+
+          const tokenRes = await client.query(
+            `
+            SELECT id, token_hash, attempts
+            FROM password_change_tokens
+            WHERE user_id = $1
+              AND used_at IS NULL
+              AND expires_at > NOW()
+            ORDER BY created_at DESC
+            LIMIT 1
+            FOR UPDATE
+            `,
+            [currentUser.id],
+          );
+          if (tokenRes.rows.length === 0) {
+            return {status: 'invalid_code' as const};
+          }
+          const tokenRow = tokenRes.rows[0];
+          if (Number(tokenRow.attempts) >= MAX_CODE_ATTEMPTS) {
+            await client.query(
+              `UPDATE password_change_tokens SET used_at = NOW() WHERE id = $1`,
+              [tokenRow.id],
+            );
+            return {status: 'too_many_attempts' as const};
+          }
+          if (!constantTimeHashEquals(providedCodeHash, tokenRow.token_hash)) {
+            await client.query(
+              `UPDATE password_change_tokens SET attempts = attempts + 1 WHERE id = $1`,
+              [tokenRow.id],
+            );
+            return {status: 'invalid_code' as const};
+          }
+          await client.query(
+            `UPDATE password_change_tokens SET used_at = NOW() WHERE id = $1`,
+            [tokenRow.id],
+          );
 
           const updated = await client.query(
             `
@@ -9198,6 +9806,18 @@ async function startServer() {
           res.status(400).json({
             error:
               'الدخول بكلمة المرور مفعّل بالفعل، يمكنك استخدام خيار تغيير كلمة المرور.',
+          });
+          return;
+        }
+        if (outcome.status === 'too_many_attempts') {
+          res.status(429).json({
+            error: 'تم تجاوز عدد المحاولات المسموح به، يرجى طلب رمز جديد.',
+          });
+          return;
+        }
+        if (outcome.status === 'invalid_code') {
+          res.status(400).json({
+            error: 'رمز التحقق غير صحيح أو منتهي الصلاحية.',
           });
           return;
         }
@@ -9353,6 +9973,18 @@ async function startServer() {
           return;
         }
 
+        const pwLockKey = `password_change_attempts:${currentUser.id}`;
+        if (explicitMethod === 'current-password') {
+          const lockState = await getPersistedLockState(pwLockKey);
+          if (lockState && lockState.lockedUntil > Date.now()) {
+            res.status(429).json({
+              error:
+                'تم تجاوز عدد محاولات إدخال كلمة المرور الحالية، يرجى الانتظار 10 دقائق أو استخدام رمز البريد الإلكتروني.',
+            });
+            return;
+          }
+        }
+
         const newPasswordHash = hashPassword(newPassword);
         const providedCodeHash = code ? hashToken(code) : '';
 
@@ -9422,6 +10054,11 @@ async function startServer() {
             [newPasswordHash, currentUser.id],
           );
 
+          await client.query(
+            `DELETE FROM admin_sessions WHERE user_id = $1`,
+            [currentUser.id],
+          );
+
           if (req.tokenHash) {
             await client.query(
               `DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2`,
@@ -9464,8 +10101,16 @@ async function startServer() {
           return;
         }
         if (outcome.status === 'wrong_password') {
+          await recordPersistedFailedAttempt(
+            pwLockKey,
+            PASSWORD_VERIFY_MAX_ATTEMPTS,
+            PASSWORD_VERIFY_LOCK_MS,
+          );
           res.status(400).json({error: 'كلمة المرور الحالية غير صحيحة.'});
           return;
+        }
+        if (outcome.status === 'ok' && explicitMethod === 'current-password') {
+          await clearPersistedLockState(pwLockKey);
         }
         if (outcome.status === 'too_many_attempts') {
           res.status(429).json({
@@ -9863,22 +10508,25 @@ async function startServer() {
       if (resolved?.user) {
         if (token.length >= 20 && token.length <= 512) {
           await db.query(
-            `DELETE FROM user_fcm_tokens WHERE token = $1`,
-            [token],
+            `DELETE FROM user_fcm_tokens WHERE token = $1 AND user_id = $2`,
+            [token, resolved.user.id],
           );
         } else if (deviceId.length > 0) {
           await db.query(
             `DELETE FROM user_fcm_tokens WHERE user_id = $1 AND device_id = $2`,
             [resolved.user.id, deviceId],
           );
+        } else {
+          res.status(400).json({error: 'رمز الجهاز غير صالح.'});
+          return;
         }
-      } else if (token.length >= 32 && token.length <= 512) {
+      } else if (token.length >= 64 && token.length <= 512 && deviceId.length > 0) {
         await db.query(
-          `DELETE FROM user_fcm_tokens WHERE token = $1`,
-          [token],
+          `DELETE FROM user_fcm_tokens WHERE token = $1 AND device_id = $2`,
+          [token, deviceId],
         );
       } else {
-        res.status(400).json({error: 'رمز الجهاز غير صالح.'});
+        res.status(401).json({error: 'يرجى تسجيل الدخول لإلغاء ربط الجهاز.'});
         return;
       }
 

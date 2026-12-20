@@ -14,6 +14,7 @@ import {
   changeAccountPassword,
   enableAccountPassword,
   requestPasswordChangeCode,
+  requestPasswordEnableCode,
 } from '../api';
 import {runGoogleOAuthPopup} from '../lib/googlePopup';
 import type {UserProfile} from '../types';
@@ -42,6 +43,9 @@ export function AccountSecuritySection({
   const googleCleanupRef = useRef<(() => void) | null>(null);
 
   const [enableOpen, setEnableOpen] = useState(false);
+  const [enableCode, setEnableCode] = useState('');
+  const [enableCodeSent, setEnableCodeSent] = useState(false);
+  const [sendingEnableCode, setSendingEnableCode] = useState(false);
   const [enablePassword, setEnablePassword] = useState('');
   const [enableConfirm, setEnableConfirm] = useState('');
   const [showEnablePassword, setShowEnablePassword] = useState(false);
@@ -103,10 +107,38 @@ export function AccountSecuritySection({
     googleCleanupRef.current = cancel;
   }
 
+  async function handleRequestEnableCode() {
+    if (sendingEnableCode) return;
+    setFeedback(null);
+    setSendingEnableCode(true);
+    try {
+      const res = await requestPasswordEnableCode(authToken);
+      setEnableCodeSent(true);
+      setFeedback({type: 'success', text: res.message});
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'تعذر إرسال رمز التحقق إلى بريدك الإلكتروني.',
+      });
+    } finally {
+      setSendingEnableCode(false);
+    }
+  }
+
   async function handleEnablePasswordSubmit(event: FormEvent) {
     event.preventDefault();
     setFeedback(null);
 
+    if (!SIX_DIGIT_PATTERN.test(enableCode.trim())) {
+      setFeedback({
+        type: 'error',
+        text: 'يرجى إدخال رمز التحقق المكون من 6 أرقام المرسل إلى بريدك الإلكتروني.',
+      });
+      return;
+    }
     if (enablePassword.length < 8 || enablePassword.length > 128) {
       setFeedback({
         type: 'error',
@@ -124,8 +156,14 @@ export function AccountSecuritySection({
 
     setEnablingPassword(true);
     try {
-      const res = await enableAccountPassword(authToken, enablePassword);
+      const res = await enableAccountPassword(
+        authToken,
+        enablePassword,
+        enableCode.trim(),
+      );
       onUserUpdated(res.user);
+      setEnableCode('');
+      setEnableCodeSent(false);
       setEnablePassword('');
       setEnableConfirm('');
       setEnableOpen(false);
@@ -391,6 +429,43 @@ export function AccountSecuritySection({
                 className="px-5 sm:px-6 pb-6 pt-5 border-t border-[#efe7d4] dark:border-[#d4af37]/15 bg-[#faf7ef]/60 dark:bg-[#16130f]/80 space-y-4"
                 noValidate
               >
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="security-enable-code"
+                      className="block text-xs font-medium text-[#655942] dark:text-[#b7ae9c]"
+                    >
+                      رمز التحقق عبر البريد
+                    </label>
+                    <button
+                      type="button"
+                      disabled={sendingEnableCode}
+                      onClick={() => void handleRequestEnableCode()}
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#9a6f1a] dark:text-[#d4af37] hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      <Mail className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>
+                        {sendingEnableCode
+                          ? 'جارٍ الإرسال...'
+                          : enableCodeSent
+                            ? 'إعادة إرسال الرمز'
+                            : 'إرسال رمز التحقق'}
+                      </span>
+                    </button>
+                  </div>
+                  <input
+                    id="security-enable-code"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    dir="ltr"
+                    value={enableCode}
+                    onChange={(e) => setEnableCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="w-full h-11 px-3.5 rounded-lg border border-[#e3d7b8] dark:border-[#d4af37]/25 bg-white dark:bg-[#13110e] text-sm tracking-[0.25em] text-[#161410] dark:text-[#f6f2e9] placeholder:tracking-normal placeholder:text-xs placeholder:text-[#8c7f67] focus:outline-none focus:ring-2 focus:ring-[#9c6f19] dark:focus:ring-[#d4af37]"
+                  />
+                </div>
+
                 <div className="space-y-1.5">
                   <label
                     htmlFor="security-enable-password"

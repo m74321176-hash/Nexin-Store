@@ -112,8 +112,8 @@ export function AdminView({
     event.preventDefault();
     if (authBusy) return;
     const trimmed = pin.trim();
-    if (trimmed.length < 4 || trimmed.length > 32) {
-      setAuthError('رمز PIN يجب أن يكون بين 4 و32 محرفاً');
+    if (trimmed.length < 6 || trimmed.length > 32) {
+      setAuthError('رمز PIN يجب أن يكون بين 6 و32 محرفاً');
       return;
     }
     if (trimmed !== confirmPin.trim()) {
@@ -326,7 +326,7 @@ export function AdminView({
                   inputMode="numeric"
                   autoComplete="one-time-code"
                   required
-                  minLength={needsSetup ? 4 : 1}
+                  minLength={needsSetup ? 6 : 1}
                   maxLength={32}
                   dir="ltr"
                   value={pin}
@@ -349,7 +349,7 @@ export function AdminView({
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     required
-                    minLength={4}
+                    minLength={6}
                     maxLength={32}
                     dir="ltr"
                     value={confirmPin}

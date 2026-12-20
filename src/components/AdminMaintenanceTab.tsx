@@ -1,4 +1,4 @@
-import {FormEvent, useCallback, useEffect, useState} from 'react';
+import {FormEvent, useCallback, useEffect, useRef, useState} from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -17,7 +17,7 @@ interface AdminMaintenanceTabProps {
 }
 
 const DEFAULT_MAINTENANCE_MESSAGE =
-  'الموقع قيد الصيانة حالياً لتطوير وتحسين الخدمات، يرجى المحاولة بعد قليل.';
+  'الخدمة قيد الصيانة حالياً لتطوير وتحسين الخدمات، يرجى المحاولة بعد قليل.';
 
 function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -49,14 +49,22 @@ export function AdminMaintenanceTab({
     text: string;
   } | null>(null);
 
+  const onMaintenanceChangedRef = useRef(onMaintenanceChanged);
+  onMaintenanceChangedRef.current = onMaintenanceChanged;
+
+  const onSessionExpiredRef = useRef(onSessionExpired);
+  onSessionExpiredRef.current = onSessionExpired;
+
   const applySettings = useCallback(
-    (settings: MaintenanceSettings) => {
+    (settings: MaintenanceSettings, notifyParent: boolean) => {
       setEnabled(settings.enabled);
       setMessage(settings.message || DEFAULT_MAINTENANCE_MESSAGE);
       setSavedSettings(settings);
-      onMaintenanceChanged?.(settings);
+      if (notifyParent) {
+        onMaintenanceChangedRef.current?.(settings);
+      }
     },
-    [onMaintenanceChanged],
+    [],
   );
 
   const loadSettings = useCallback(async () => {
@@ -64,39 +72,39 @@ export function AdminMaintenanceTab({
     setNotice(null);
     try {
       const res = await fetchAdminMaintenance(authToken, adminToken);
-      applySettings(res.settings);
+      applySettings(res.settings, false);
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'تعذر جلب إعدادات وضع الصيانة';
       setNotice({type: 'error', text: msg});
       if (msg.includes('PIN') || msg.includes('جلسة')) {
-        onSessionExpired();
+        onSessionExpiredRef.current();
       }
     } finally {
       setLoading(false);
     }
-  }, [adminToken, applySettings, authToken, onSessionExpired]);
+  }, [adminToken, applySettings, authToken]);
 
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
 
-  async function saveState(nextEnabled: boolean, nextMessage: string) {
-    if (saving) return;
+  async function saveState(nextEnabled: boolean, nextMessage: string): Promise<boolean> {
+    if (saving) return false;
     const cleaned = nextMessage.replace(/\s+/g, ' ').trim();
     if (nextEnabled && !cleaned) {
       setNotice({
         type: 'error',
         text: 'يرجى كتابة رسالة صيانة واضحة قبل تفعيل وضع الصيانة.',
       });
-      return;
+      return false;
     }
     if (cleaned.length > 500) {
       setNotice({
         type: 'error',
         text: 'رسالة الصيانة يجب ألا تتجاوز 500 حرف.',
       });
-      return;
+      return false;
     }
 
     setSaving(true);
@@ -110,18 +118,20 @@ export function AdminMaintenanceTab({
         authToken,
         adminToken,
       );
-      applySettings(res.settings);
+      applySettings(res.settings, true);
       setNotice({
         type: 'success',
         text: res.message || 'تم حفظ إعدادات وضع الصيانة.',
       });
+      return true;
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'تعذر تحديث إعدادات وضع الصيانة';
       setNotice({type: 'error', text: msg});
       if (msg.includes('PIN') || msg.includes('جلسة')) {
-        onSessionExpired();
+        onSessionExpiredRef.current();
       }
+      return false;
     } finally {
       setSaving(false);
     }
@@ -132,10 +142,15 @@ export function AdminMaintenanceTab({
     void saveState(enabled, message);
   }
 
-  function handleToggleSwitch() {
+  async function handleToggleSwitch() {
+    if (saving) return;
+    const prevEnabled = enabled;
     const nextEnabled = !enabled;
     setEnabled(nextEnabled);
-    void saveState(nextEnabled, message);
+    const ok = await saveState(nextEnabled, message);
+    if (!ok) {
+      setEnabled(savedSettings?.enabled ?? prevEnabled);
+    }
   }
 
   return (
@@ -284,7 +299,7 @@ export function AdminMaintenanceTab({
                 <Wrench className="w-5 h-5" aria-hidden="true" />
               </div>
               <h3 className="text-base font-semibold text-[#161410] dark:text-[#f6f2e9]">
-                الموقع في وضع الصيانة حالياً
+                الخدمة في وضع الصيانة حالياً
               </h3>
               <p className="text-xs sm:text-sm text-[#655942] dark:text-[#c7bc9f] leading-relaxed max-w-sm whitespace-pre-wrap">
                 {message.trim() || DEFAULT_MAINTENANCE_MESSAGE}

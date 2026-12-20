@@ -1083,6 +1083,10 @@ export class DepositVerificationService {
       };
     }
 
+    await client.query(
+      `SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+      [userId],
+    );
     const creditedUserRes = await client.query(
       `UPDATE users SET balance_syp = balance_syp + $1 WHERE id = $2 RETURNING balance_syp`,
       [addedBalance, userId],
@@ -1243,6 +1247,7 @@ export class DepositVerificationService {
             'X-Api-Key': apiKey,
             Accept: 'application/json',
           },
+          redirect: 'error',
           signal: AbortSignal.timeout(settings.apiTimeoutMs),
         });
         rawText = await upstreamRes.text().catch(() => '');
@@ -1252,9 +1257,10 @@ export class DepositVerificationService {
           (err instanceof Error &&
             (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
           /timeout|timed out|abort/i.test(msg);
+        console.warn(`[DepositVerification] upstream network error for deposit ${depositId}: ${msg}`);
         networkErrorMsg = isTimeout
-          ? 'انتهت مهلة الاتصال بـ SC - STORE API (Timeout).'
-          : `تعذر الاتصال بـ SC - STORE API: ${msg}`;
+          ? 'انتهت مهلة الاتصال بمزود التحقق من الإيداعات (Timeout).'
+          : 'تعذر الاتصال بمزود التحقق من الإيداعات، يرجى المحاولة لاحقاً.';
       }
 
       let payload: Record<string, unknown> = {};
@@ -1528,13 +1534,13 @@ export class DepositVerificationService {
           };
         }
 
-        // Case 3: Validate depositId, amount, and currency match from payloadDeposit
+        // Case 3: Strictly validate depositId, amount, and currency match from payloadDeposit (fail closed if missing)
         const returnedDepositIdRaw =
           payloadDeposit.depositId ?? payloadDeposit.id ?? payload.depositId;
         const returnedDepositId =
           returnedDepositIdRaw !== undefined && returnedDepositIdRaw !== null
             ? Number(returnedDepositIdRaw)
-            : depositId;
+            : null;
         const returnedAmount =
           payloadDeposit.amount !== undefined && payloadDeposit.amount !== null
             ? Number(payloadDeposit.amount)
@@ -1550,16 +1556,19 @@ export class DepositVerificationService {
           current.original_currency ?? current.currency ?? 'SYP',
         ).toUpperCase();
 
-        const idMismatch = returnedDepositId !== depositId;
+        const idMismatch =
+          returnedDepositId === null ||
+          !Number.isSafeInteger(returnedDepositId) ||
+          returnedDepositId !== depositId;
         const amountMismatch =
-          returnedAmount !== null &&
-          (!Number.isFinite(returnedAmount) ||
-            Math.abs(returnedAmount - expectedAmount) > 0.0001);
+          returnedAmount === null ||
+          !Number.isFinite(returnedAmount) ||
+          Math.abs(returnedAmount - expectedAmount) > 0.0001;
         const currencyMismatch =
-          returnedCurrency !== null && returnedCurrency !== expectedCurrency;
+          returnedCurrency === null || returnedCurrency !== expectedCurrency;
 
         if (idMismatch || amountMismatch || currencyMismatch) {
-          const mismatchMsg = `تعارض في البيانات المسترجعة من API: متوقع (${depositId}, ${expectedAmount} ${expectedCurrency})، مستلم (${returnedDepositId}, ${returnedAmount ?? '?'} ${returnedCurrency ?? '?'})`;
+          const mismatchMsg = `تعارض أو نقص في البيانات المسترجعة من API: متوقع (${depositId}, ${expectedAmount} ${expectedCurrency})، مستلم (${returnedDepositId ?? '?'}, ${returnedAmount ?? '?'} ${returnedCurrency ?? '?'})`;
           if (!isFinalApproved && !isFinalRejected) {
             await client.query(
               `

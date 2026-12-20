@@ -424,7 +424,7 @@ export default function App() {
   const [maintenance, setMaintenance] = useState<MaintenanceSettings>({
     enabled: false,
     message:
-      'الموقع قيد الصيانة حالياً لتطوير وتحسين الخدمات، يرجى المحاولة بعد قليل.',
+      'الخدمة قيد الصيانة حالياً لتطوير وتحسين الخدمات، يرجى المحاولة بعد قليل.',
     updatedAt: null,
   });
 
@@ -854,6 +854,15 @@ export default function App() {
     setIsAdminPanelOpen(false);
   }, []);
 
+  const handleAdminMaintenanceChanged = useCallback(
+    (nextSettings: MaintenanceSettings) => {
+      if (nextSettings && typeof nextSettings.enabled === 'boolean') {
+        setMaintenance(nextSettings);
+      }
+    },
+    [],
+  );
+
   async function handleAuthSuccess(
     token: string,
     loggedInUser: UserProfile,
@@ -1064,11 +1073,7 @@ export default function App() {
           theme={theme}
           authToken={authToken}
           onToggleTheme={() => setTheme(isDark ? 'light' : 'dark')}
-          onMaintenanceChanged={(nextSettings) => {
-            if (nextSettings && typeof nextSettings.enabled === 'boolean') {
-              setMaintenance(nextSettings);
-            }
-          }}
+          onMaintenanceChanged={handleAdminMaintenanceChanged}
           onUnauthorized={handleAdminUnauthorized}
           onAllNotificationsCleared={() => setNotifications([])}
           onExitAdmin={closeAdminPanel}

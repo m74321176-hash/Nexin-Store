@@ -16,7 +16,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
 class NexinWebView @JvmOverloads constructor(
@@ -101,7 +100,9 @@ fun configureSecureWebView(webView: WebView) {
     }
 
     if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
-        WebViewCompat.getCurrentWebViewPackage(webView.context)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            webView.settings.safeBrowsingEnabled = true
+        }
     }
 }
 

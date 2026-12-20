@@ -24,9 +24,20 @@ function createPool(): PgPool {
     connectionString.includes('127.0.0.1') ||
     connectionString.includes('/cloudsql/');
 
+  const rejectUnauthorized =
+    String(process.env.DB_SSL_REJECT_UNAUTHORIZED ?? '')
+      .trim()
+      .toLowerCase() !== 'false';
+  const sslCa = process.env.DB_SSL_CA?.trim() || undefined;
+
   const nextPool = new Pool({
     connectionString,
-    ssl: isLocal ? false : {rejectUnauthorized: false},
+    ssl: isLocal
+      ? false
+      : {
+          rejectUnauthorized,
+          ...(sslCa ? {ca: sslCa} : {}),
+        },
     max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
@@ -595,9 +606,13 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
 
     CREATE TABLE IF NOT EXISTS admin_sessions (
       token_hash TEXT PRIMARY KEY,
+      user_id BIGINT REFERENCES users(id) ON DELETE CASCADE,
       expires_at TIMESTAMPTZ NOT NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE admin_sessions
+      ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE CASCADE;
 
     ALTER TABLE admin_sessions
       ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -856,6 +871,53 @@ async function runSchemaMigrations(targetPool: PgPool): Promise<void> {
       ) THEN
         ALTER TABLE deposits ALTER COLUMN credit_amount_syp TYPE NUMERIC(24, 10);
       END IF;
+    END $$;
+
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'chk_users_balance_non_negative'
+      ) THEN
+        ALTER TABLE users
+          ADD CONSTRAINT chk_users_balance_non_negative CHECK (balance_syp >= 0) NOT VALID;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM users WHERE balance_syp < 0) THEN
+        ALTER TABLE users VALIDATE CONSTRAINT chk_users_balance_non_negative;
+      END IF;
+    END $$;
+
+    DO $$
+    DECLARE
+      tbl TEXT;
+      protected_tables TEXT[] := ARRAY[
+        'users',
+        'email_verification_codes',
+        'refresh_tokens',
+        'sessions',
+        'password_reset_tokens',
+        'password_change_tokens',
+        'account_deletion_tokens',
+        'transactions',
+        'orders',
+        'notifications',
+        'deposits',
+        'deposit_audit_logs',
+        'admin_sessions',
+        'support_conversations',
+        'support_messages',
+        'native_auth_exchanges',
+        'user_fcm_tokens',
+        'user_notification_preferences'
+      ];
+    BEGIN
+      FOREACH tbl IN ARRAY protected_tables LOOP
+        IF EXISTS (
+          SELECT 1 FROM information_schema.tables
+          WHERE table_schema = 'public' AND table_name = tbl
+        ) THEN
+          EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);
+        END IF;
+      END LOOP;
     END $$;
   `);
 }
